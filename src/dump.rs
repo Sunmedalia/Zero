@@ -187,6 +187,7 @@ impl DumpOptions {
     }
 }
 pub(crate) fn directory(path: &Path) -> Result<()> {
+    crate::yara_library::validate_registry_export(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(m) => ensure!(
             m.is_dir() && !m.file_type().is_symlink(),
@@ -215,6 +216,7 @@ pub(crate) fn write_nested_artifact<T>(
     use std::path::Component;
 
     job.check()?;
+    crate::store::validate_export_destination(&root.join(relative), job)?;
     directory(root)?;
     let absolute = std::path::absolute(root)?;
     let open_root = || match (absolute.parent(), absolute.file_name()) {
@@ -293,6 +295,7 @@ fn write_region(
     target: &Path,
     job: &Job,
 ) -> Result<String> {
+    crate::store::validate_export_destination(target, job)?;
     let mut temp = tempfile::NamedTempFile::new_in(target.parent().context("输出文件缺少目录")?)?;
     let mut hash = Sha256::new();
     let size = end - start;
@@ -464,7 +467,7 @@ pub(crate) fn write_stream_artifact(
     job: &Job,
     produce: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<(u64, String)> {
-    job.check()?;
+    crate::store::validate_export_destination(target, job)?;
     let mut temp = tempfile::NamedTempFile::new_in(target.parent().context("输出文件缺少目录")?)?;
     struct Writer<'a> {
         file: &'a mut std::fs::File,
