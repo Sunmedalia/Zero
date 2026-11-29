@@ -428,6 +428,10 @@ impl App {
                     if let Some(name) = target_name {
                         yara_library.toggle_set(&name);
                         error.clear();
+                        if *field >= YARA_LIB_SET_FIELD_BASE + yara_library.display_entries().len()
+                        {
+                            *field = YARA_LIB_MODE_FIELD;
+                        }
                     }
                 } else {
                     *cursor = fields.get(index).map_or(0, String::len);

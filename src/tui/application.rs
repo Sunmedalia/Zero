@@ -414,7 +414,7 @@ impl App {
             self.refresh_rules_page();
         }
         if page == Page::Analysis {
-            self.schedule_yara_freshness_check(None);
+            self.schedule_current_yara_freshness_check();
         }
         if page != Page::Analysis && page != Page::Rules {
             self.refresh_assets();
@@ -1270,6 +1270,9 @@ impl App {
     pub(super) fn select_plugin(&mut self, plugin: Plugin) {
         self.save_view();
         self.select_plugin_after_save(plugin);
+        if plugin.is_yara_scan() {
+            self.schedule_current_yara_freshness_check();
+        }
     }
     pub(super) fn select_plugin_after_save(&mut self, plugin: Plugin) {
         self.history_source = None;
@@ -1308,9 +1311,6 @@ impl App {
         self.history_revision += 1;
         self.history = None;
         self.restore_request_view();
-        if plugin.is_yara_scan() {
-            self.schedule_yara_freshness_check(None);
-        }
         self.detail_scroll = 0;
         self.focus = Focus::Content;
         self.refresh_plugin_status(plugin);
@@ -1373,38 +1373,19 @@ impl App {
                 .pending_execution
                 .as_ref()
                 .is_some_and(|pending| pending.plugin == plugin);
-        if plugin.is_yara_scan() && self.analysis_options.yara_library.is_some() {
-            let has_usable_memory = self
-                .results
-                .shared(&draft_key)
-                .is_some_and(|result| self.result_matches_symbol(result))
-                && self.yara_result_snapshots.contains_key(&draft_key);
-            if has_usable_memory
-                && self.yara_freshness.get(&draft_key) != Some(&YaraFreshness::Stale)
-            {
-                // Never treat a rule-library result as current before the background
-                // manifest check confirms no selected rule/include changed.
-                self.schedule_yara_freshness_check(Some((plugin, draft_key)));
-                if self.job.is_none() {
-                    self.status = "正在后台检查 YARA 规则库是否变化…".into();
-                }
-                return;
-            }
-            if self.image.is_some() {
-                self.request_analysis(false);
-            } else {
-                self.status = "尚未选用镜像；1 资源库选用".into();
-            }
-            return;
-        }
         let cached = match self.results.shared(&draft_key).cloned() {
             Some(result) if self.result_matches_symbol(&result) => {
                 if !plugin_in_flight {
                     self.results.insert(plugin.name().into(), result);
                     self.result_requests
                         .insert(plugin.name().into(), self.parameter_summary());
-                    self.bind_plugin_request(plugin, draft_key);
+                    self.bind_plugin_request(plugin, draft_key.clone());
                     self.refresh_plugin_status(plugin);
+                }
+                if plugin.is_yara_scan() && self.yara_result_snapshots.contains_key(&draft_key) {
+                    self.yara_freshness
+                        .insert(draft_key, YaraFreshness::Checking);
+                    self.schedule_current_yara_freshness_check();
                 }
                 return;
             }
@@ -1419,6 +1400,11 @@ impl App {
                         .is_none_or(|parameters| *parameters == self.parameter_summary())
             }
         };
+        if cached && plugin.is_yara_scan() && self.yara_result_snapshots.contains_key(&draft_key) {
+            self.yara_freshness
+                .insert(draft_key, YaraFreshness::Checking);
+            self.schedule_current_yara_freshness_check();
+        }
         if !cached && self.image.is_some() {
             self.request_analysis(false);
         } else if !cached && self.image.is_none() {

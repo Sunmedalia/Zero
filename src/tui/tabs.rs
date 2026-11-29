@@ -86,6 +86,9 @@ return;
         match tab {
             OpenTab::Plugin(plugin) => {
                 self.select_plugin_after_save(plugin);
+                if plugin.is_yara_scan() {
+                    self.schedule_current_yara_freshness_check();
+                }
             }
             OpenTab::Detail { .. } => {
                 self.history = None;

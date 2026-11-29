@@ -435,7 +435,11 @@ impl App {
                         self.save_view();
                         self.analysis_options = options;
                         self.restore_view();
-                        self.schedule_yara_freshness_check(None);
+                        if self.plugin.is_yara_scan()
+                            && self.analysis_options.yara_library.is_some()
+                        {
+                            self.schedule_current_yara_freshness_check();
+                        }
                         self.status = "参数已保存；Ctrl+R 明确运行".into();
                         return;
                     }

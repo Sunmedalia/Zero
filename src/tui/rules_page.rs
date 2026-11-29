@@ -11,17 +11,13 @@ pub(super) struct RulesMutationOutcome {
     pub(super) select_name: Option<String>,
 }
 
-#[derive(Clone)]
-pub(super) struct PendingYaraActivation {
-    pub(super) plugin: Plugin,
-    pub(super) request_key: String,
-    pub(super) check_version: u64,
-}
-
 type RulesQueryEvent = (u64, u64, Result<Vec<crate::yara_library::RuleSet>, String>);
 type RulesMutationEvent = (u64, u64, Result<RulesMutationOutcome, String>);
-type FreshnessCheckOutcome = Vec<(String, Result<crate::yara_library::SourceManifest, String>)>;
-type FreshnessBatchEvent = (u64, FreshnessCheckOutcome);
+type FreshnessBatchEvent = (
+    u64,
+    String,
+    Result<crate::yara_library::SourceManifest, String>,
+);
 
 pub(super) struct RulesPage {
     pub(super) sets: Vec<crate::yara_library::RuleSet>,
@@ -34,7 +30,8 @@ pub(super) struct RulesPage {
     pub(super) revision: u64,
     pub(super) version: u64,
     pub(super) freshness_version: u64,
-    pub(super) pending_activation: Option<PendingYaraActivation>,
+    #[cfg(test)]
+    pub(super) freshness_dispatch_count: usize,
     state: RefCell<ListState>,
     query_id: u64,
     query_rx: Option<mpsc::Receiver<RulesQueryEvent>>,
@@ -42,6 +39,7 @@ pub(super) struct RulesPage {
     mutation_id: u64,
     mutation_rx: Option<mpsc::Receiver<RulesMutationEvent>>,
     mutation_worker: Option<thread::JoinHandle<()>>,
+    freshness_in_flight: Option<(String, crate::yara_library::YaraLibrarySelection)>,
     freshness_cancel: Option<Arc<AtomicBool>>,
     freshness_rx: Option<mpsc::Receiver<FreshnessBatchEvent>>,
     freshness_worker: Option<thread::JoinHandle<()>>,
@@ -60,7 +58,8 @@ impl Default for RulesPage {
             revision: 0,
             version: 0,
             freshness_version: 0,
-            pending_activation: None,
+            #[cfg(test)]
+            freshness_dispatch_count: 0,
             state: RefCell::new(ListState::default()),
             query_id: 0,
             query_rx: None,
@@ -68,6 +67,7 @@ impl Default for RulesPage {
             mutation_id: 0,
             mutation_rx: None,
             mutation_worker: None,
+            freshness_in_flight: None,
             freshness_cancel: None,
             freshness_rx: None,
             freshness_worker: None,
@@ -76,6 +76,26 @@ impl Default for RulesPage {
 }
 
 impl RulesPage {
+    pub(super) fn cancel_freshness_check(&mut self) {
+        if let Some(cancel) = self.freshness_cancel.as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn release_workers(&mut self, limit: Duration) {
+        self.cancel_freshness_check();
+        let started = Instant::now();
+        while let Some(worker) = self.freshness_worker.as_ref()
+            && !worker.is_finished()
+        {
+            if started.elapsed() >= limit {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.detach_workers();
+    }
+
     pub(super) fn detach_workers(&mut self) {
         self.query_rx = None;
         if let Some(worker) = self.query_worker.take()
@@ -92,6 +112,7 @@ impl RulesPage {
         if let Some(cancel) = self.freshness_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.freshness_in_flight = None;
         self.freshness_rx = None;
         if let Some(worker) = self.freshness_worker.take()
             && worker.is_finished()
@@ -235,11 +256,11 @@ impl App {
     pub(super) fn clear_yara_result_state(&mut self) {
         self.yara_result_snapshots.clear();
         self.yara_freshness.clear();
-        self.rules_page.pending_activation = None;
         self.rules_page.freshness_version = self.rules_page.freshness_version.wrapping_add(1);
         if let Some(cancel) = self.rules_page.freshness_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.rules_page.freshness_in_flight = None;
         self.rules_page.freshness_rx = None;
     }
 
@@ -252,19 +273,50 @@ impl App {
             .retain(|key, _| key != name && !key.starts_with(&prefix));
         if self
             .rules_page
-            .pending_activation
+            .freshness_in_flight
             .as_ref()
-            .is_some_and(|pending| pending.plugin == plugin)
+            .is_some_and(|(key, _)| key == name || key.starts_with(&prefix))
         {
-            self.rules_page.pending_activation = None;
+            if let Some(cancel) = self.rules_page.freshness_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.rules_page.freshness_in_flight = None;
+            self.rules_page.freshness_rx = None;
         }
     }
 
-    pub(super) fn schedule_yara_freshness_check(&mut self, activation: Option<(Plugin, String)>) {
-        if self.yara_result_snapshots.is_empty() {
+    fn current_yara_check_target(
+        &self,
+    ) -> Option<(String, crate::yara_library::YaraLibrarySelection)> {
+        if self.history.is_some() || self.active_detail().is_some() {
+            return None;
+        }
+        let key = self.displayed_request_key();
+        self.yara_result_snapshots
+            .get(&key)
+            .map(|snap| (key, snap.selection.clone()))
+    }
+
+    pub(super) fn schedule_current_yara_freshness_check(&mut self) {
+        self.schedule_yara_freshness_check_inner(false);
+    }
+
+    pub(super) fn schedule_yara_freshness_check_force(&mut self) {
+        self.schedule_yara_freshness_check_inner(true);
+    }
+
+    fn schedule_yara_freshness_check_inner(&mut self, force_restart: bool) {
+        let Some((key, selection)) = self.current_yara_check_target() else {
+            return;
+        };
+        if !force_restart
+            && self.rules_page.freshness_rx.is_some()
+            && self.rules_page.freshness_in_flight.as_ref().is_some_and(
+                |(active_key, active_sel)| *active_key == key && *active_sel == selection,
+            )
+        {
             return;
         }
-        // Cancel any superseded check so repeated triggers coalesce into one latest check.
         if let Some(cancel) = self.rules_page.freshness_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -275,23 +327,12 @@ impl App {
             let _ = worker.join();
         }
         self.rules_page.freshness_version = self.rules_page.freshness_version.wrapping_add(1);
-        let version = self.rules_page.freshness_version;
-        if let Some((plugin, request_key)) = activation {
-            self.yara_freshness
-                .insert(request_key.clone(), YaraFreshness::Checking);
-            self.rules_page.pending_activation = Some(PendingYaraActivation {
-                plugin,
-                request_key,
-                check_version: version,
-            });
-        } else if let Some(pending) = self.rules_page.pending_activation.as_mut() {
-            pending.check_version = version;
+        #[cfg(test)]
+        {
+            self.rules_page.freshness_dispatch_count += 1;
         }
-        let targets: Vec<(String, crate::yara_library::YaraLibrarySelection)> = self
-            .yara_result_snapshots
-            .iter()
-            .map(|(key, snap)| (key.clone(), snap.selection.clone()))
-            .collect();
+        let version = self.rules_page.freshness_version;
+        self.rules_page.freshness_in_flight = Some((key.clone(), selection.clone()));
         let cache = self.cache.clone();
         let job = Job::default();
         let cancel = job.cancel.clone();
@@ -299,36 +340,18 @@ impl App {
         self.rules_page.freshness_cancel = Some(cancel);
         self.rules_page.freshness_rx = Some(receiver);
         self.rules_page.freshness_worker = Some(thread::spawn(move || {
-            let mut computed: Vec<(
-                crate::yara_library::YaraLibrarySelection,
-                Result<crate::yara_library::SourceManifest, String>,
-            )> = Vec::new();
-            let mut outcomes = Vec::with_capacity(targets.len());
-            for (key, selection) in targets {
-                if job.cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let result = if let Some((_, existing)) =
-                    computed.iter().find(|(seen, _)| *seen == selection)
-                {
-                    existing.clone()
-                } else {
-                    let res =
-                        crate::engine_service::yara_library_manifest(&cache, &selection, &job)
-                            .map_err(|err| format!("{err:#}"));
-                    computed.push((selection, res.clone()));
-                    res
-                };
-                outcomes.push((key, result));
+            if job.cancel.load(Ordering::Relaxed) {
+                return;
             }
+            let result = crate::engine_service::yara_library_manifest(&cache, &selection, &job)
+                .map_err(|err| format!("{err:#}"));
             if !job.cancel.load(Ordering::Relaxed) {
-                let _ = sender.send((version, outcomes));
+                let _ = sender.send((version, key, result));
             }
         }));
     }
 
     pub(super) fn refresh_rules_page(&mut self) {
-        self.schedule_yara_freshness_check(None);
         if self.rules_page.query_rx.is_some() {
             return;
         }
@@ -354,8 +377,7 @@ impl App {
             self.status = "规则库操作进行中，请稍候".into();
             return;
         }
-        // Bump version before starting mutation so any earlier in-flight list query or check is dropped.
-        self.rules_page.version = self.rules_page.version.wrapping_add(1);
+        // Only increment `rules_page.version` once a mutation actually changes the registry.
         self.rules_page.mutation_id = self.rules_page.mutation_id.wrapping_add(1);
         let id = self.rules_page.mutation_id;
         let version = self.rules_page.version;
@@ -466,10 +488,12 @@ impl App {
                                         }
                                     }
                                 }
-                                self.schedule_yara_freshness_check(None);
+                                if outcome.mutated {
+                                    self.schedule_yara_freshness_check_force();
+                                }
                             }
                             Err(error) => {
-                                // Keep existing displayed rule sets intact on error.
+                                // Keep existing displayed rule sets intact and do not bump version.
                                 self.rules_page.error = Some(error.clone());
                                 self.last_error = Some(error.clone());
                                 if self.job.is_none() {
@@ -496,101 +520,45 @@ impl App {
         }
         if let Some(receiver) = &self.rules_page.freshness_rx {
             match receiver.try_recv() {
-                Ok((version, outcomes)) => {
+                Ok((version, key, outcome)) => {
                     self.rules_page.freshness_rx = None;
                     self.rules_page.freshness_cancel = None;
+                    self.rules_page.freshness_in_flight = None;
                     if let Some(worker) = self.rules_page.freshness_worker.take() {
                         let _ = worker.join();
                     }
-                    if version == self.rules_page.freshness_version {
+                    // Marker-only update: never start/cancel tasks or touch status/focus/tabs/page.
+                    if version == self.rules_page.freshness_version
+                        && let Some(snapshot) = self.yara_result_snapshots.get(&key)
+                    {
                         changed = true;
-                        let displayed = self.displayed_request_key();
-                        for (key, outcome) in outcomes {
-                            let Some(snapshot) = self.yara_result_snapshots.get(&key) else {
-                                continue;
-                            };
-                            let next = match outcome {
-                                Ok(current) if current == snapshot.manifest => YaraFreshness::Fresh,
-                                Ok(_) => YaraFreshness::Stale,
-                                Err(err) => YaraFreshness::Unconfirmed(err),
-                            };
-                            if key == displayed
-                                && self.page == Page::Analysis
-                                && self.job.is_none()
-                                && let YaraFreshness::Unconfirmed(err) = &next
-                            {
-                                self.status = format!("无法确认 YARA 规则是否变化：{err}");
-                            }
-                            self.yara_freshness.insert(key, next);
-                        }
-                        if let Some(pending) = self.rules_page.pending_activation.take()
-                            && pending.check_version == version
-                        {
-                            self.complete_pending_yara_activation(pending);
-                        }
+                        let next = match outcome {
+                            Ok(current) if current == snapshot.manifest => YaraFreshness::Fresh,
+                            Ok(_) => YaraFreshness::Stale,
+                            Err(err) => YaraFreshness::Unconfirmed(err),
+                        };
+                        self.yara_freshness.insert(key, next);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.rules_page.freshness_rx = None;
                     self.rules_page.freshness_cancel = None;
+                    let in_flight = self.rules_page.freshness_in_flight.take();
                     if let Some(worker) = self.rules_page.freshness_worker.take() {
                         let _ = worker.join();
                     }
-                    changed = true;
-                    let err = "规则变化检查线程已结束".to_string();
-                    for key in self
-                        .yara_result_snapshots
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
+                    if let Some((key, _)) = in_flight
+                        && self.yara_result_snapshots.contains_key(&key)
                     {
+                        changed = true;
                         self.yara_freshness
-                            .insert(key, YaraFreshness::Unconfirmed(err.clone()));
-                    }
-                    if let Some(pending) = self.rules_page.pending_activation.take() {
-                        self.complete_pending_yara_activation(pending);
+                            .insert(key, YaraFreshness::Unconfirmed("规则变化检查已中断".into()));
                     }
                 }
             }
         }
         changed
-    }
-
-    fn complete_pending_yara_activation(&mut self, pending: PendingYaraActivation) {
-        if self.plugin != pending.plugin || self.request_key() != pending.request_key {
-            return;
-        }
-        let plugin_in_flight = (self.job.is_some()
-            && self
-                .active_request
-                .as_ref()
-                .is_some_and(|request| request.plugin == pending.plugin))
-            || self
-                .pending_execution
-                .as_ref()
-                .is_some_and(|queued| queued.plugin == pending.plugin);
-        let freshness = self.yara_freshness.get(&pending.request_key).cloned();
-        if freshness == Some(YaraFreshness::Fresh)
-            && let Some(result) = self.results.shared(&pending.request_key).cloned()
-            && self.result_matches_symbol(&result)
-        {
-            if !plugin_in_flight {
-                self.results.insert(pending.plugin.name().into(), result);
-                self.result_requests
-                    .insert(pending.plugin.name().into(), self.parameter_summary());
-                self.bind_plugin_request(pending.plugin, pending.request_key);
-                self.refresh_plugin_status(pending.plugin);
-            }
-            return;
-        }
-        if self.image.is_some() {
-            self.request_analysis(false);
-        } else if let Some(YaraFreshness::Unconfirmed(err)) = freshness {
-            self.status = format!("无法确认 YARA 规则是否变化：{err}");
-        } else {
-            self.status = "尚未选用镜像；1 资源库选用".into();
-        }
     }
 
     pub(super) fn apply_rule_sets(
@@ -637,7 +605,11 @@ impl App {
         full_list: Result<Vec<crate::yara_library::RuleSet>, String>,
     ) {
         if rules_version != self.rules_page.version {
-            // A newer mutation superseded this check; ignore stale check payload.
+            // A newer mutation superseded this check; refresh from disk so UI matches disk.
+            self.refresh_rules_page();
+            if self.job.is_none() {
+                self.status = "规则校验期间规则库已变更，正在刷新最新列表…".into();
+            }
             return;
         }
         self.rules_page.revision = self.rules_page.revision.wrapping_add(1);
@@ -662,7 +634,7 @@ impl App {
                 self.rules_page.error = Some(err);
             }
         }
-        self.schedule_yara_freshness_check(None);
+        self.schedule_yara_freshness_check_force();
         if checked.len() == 1
             && let Some(only) = checked.first()
         {
@@ -864,8 +836,7 @@ impl App {
             };
             Some(set.name.clone())
         };
-        // Bump version so any older in-flight list query cannot overwrite this check's result.
-        self.rules_page.version = self.rules_page.version.wrapping_add(1);
+        // Capture current version; only bump once check actually writes results.
         let rules_version = self.rules_page.version;
         self.start_work(Work::CheckYaraRules(target, rules_version));
     }

@@ -104,9 +104,10 @@ impl App {
             Some("旧符号结果 · Ctrl+R 重新分析")
         } else if let Some(freshness) = self.yara_freshness.get(&self.displayed_request_key()) {
             match freshness {
+                YaraFreshness::Checking => Some("正在确认规则"),
                 YaraFreshness::Stale => Some("旧规则结果 · Ctrl+R 重新分析"),
-                YaraFreshness::Unconfirmed(_) => Some("规则状态无法确认 · Ctrl+R 重新分析"),
-                YaraFreshness::Fresh | YaraFreshness::Checking => self
+                YaraFreshness::Unconfirmed(_) => Some("无法确认规则是否变化 · Ctrl+R 重新分析"),
+                YaraFreshness::Fresh => self
                     .result_origins
                     .get(&self.displayed_request_key())
                     .or_else(|| self.result_origins.get(self.plugin.name()))

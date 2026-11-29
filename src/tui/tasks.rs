@@ -91,12 +91,25 @@ impl App {
     }
     pub(super) fn export_result(&mut self, path: PathBuf) {
         if let Some(result) = self.result_shared().cloned() {
+            let yara_note = if self.history.is_none() && self.active_detail().is_none() {
+                match self.yara_freshness.get(&self.displayed_request_key()) {
+                    Some(YaraFreshness::Checking) => {
+                        Some("注意：导出时规则仍在确认中，可能包含旧规则结果")
+                    }
+                    Some(YaraFreshness::Stale) => Some("注意：导出的是旧规则结果"),
+                    Some(YaraFreshness::Unconfirmed(_)) => Some("注意：导出时无法确认规则是否变化"),
+                    Some(YaraFreshness::Fresh) | None => None,
+                }
+            } else {
+                None
+            };
             self.start_work(Work::Export {
                 path,
                 result,
                 query: self.query.clone(),
                 sort: self.sort,
                 descending: self.descending,
+                yara_note,
             });
         }
     }
@@ -416,6 +429,7 @@ impl App {
                         query,
                         sort,
                         descending,
+                        yara_note,
                     } => {
                         use crate::result_view::Index;
 
@@ -436,7 +450,7 @@ impl App {
                             store::record_export(&cache, &path, &metadata, count, &worker_job)
                                 .err()
                                 .map(|e| format!("{e:#}"));
-                        Ok(WorkerEvent::Exported(path, count, error))
+                        Ok(WorkerEvent::Exported(path, count, error, yara_note))
                     }
 
                     Work::Verify => context
@@ -704,11 +718,12 @@ impl App {
                     self.finish_worker();
                     self.open_history_tab(path, result);
                 }
-                WorkerEvent::Exported(path, rows, error) => {
+                WorkerEvent::Exported(path, rows, error, yara_note) => {
                     self.finish_worker();
                     self.status = format!(
-                        "已导出 {rows} 条: {}{}",
+                        "已导出 {rows} 条: {}{}{}",
                         path.display(),
+                        yara_note.map(|n| format!(" · {n}")).unwrap_or_default(),
                         error
                             .map(|e| format!(" · 记录失败: {e}"))
                             .unwrap_or_default()
@@ -1153,7 +1168,7 @@ impl App {
                 if should_check_yara {
                     // Verify asynchronously against current disk state so edits made
                     // during the scan are detected without false positives from baseline writes.
-                    self.schedule_yara_freshness_check(None);
+                    self.schedule_yara_freshness_check_force();
                 }
                 if active && self.page == Page::Analysis {
                     self.status = label;
@@ -1185,6 +1200,7 @@ impl App {
     /// Join a cancelled worker for at most `limit`, then detach it. Used on
     /// exit, after the terminal has been restored.
     pub(super) fn release_worker(&mut self, limit: Duration) {
+        self.rules_page.cancel_freshness_check();
         let started = Instant::now();
         let mut announced = false;
         while let Some(worker) = self.worker.as_ref()
@@ -1203,7 +1219,8 @@ impl App {
         }
         self.finish_worker();
         self.cache_page.detach_query();
-        self.rules_page.detach_workers();
+        self.rules_page
+            .release_workers(limit.saturating_sub(started.elapsed()));
     }
     pub(super) fn finish_worker(&mut self) {
         if let Some(worker) = self.worker.take() {

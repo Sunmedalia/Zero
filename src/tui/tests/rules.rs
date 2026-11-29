@@ -634,8 +634,20 @@ fn yara_library_changes_invalidate_in_memory_results_and_show_diagnostics() {
     settle_rules(&mut app);
     assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
 
-    // Activating the plugin must NOT reuse the stale in-memory result; it re-runs and gets new hits + source-change diagnostic.
+    // Activating the plugin with an in-memory result displays it immediately as Checking,
+    // does NOT auto-start analysis, and marks it Stale once the background check finishes.
     app.activate_plugin(Plugin::LinuxYarascan);
+    assert!(
+        app.job.is_none(),
+        "activation with cached result must not auto-start analysis"
+    );
+    assert_eq!(app.current_origin(), Some("正在确认规则"));
+    settle_rules(&mut app);
+    assert!(app.job.is_none());
+    assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+
+    // User explicitly triggers Ctrl+R -> re-analyzes and gets new hits + source-change diagnostic.
+    ctrl_key(&mut app, KeyCode::Char('r'));
     settle_rules(&mut app);
     let second = app.result().expect("re-analyzed yarascan result").clone();
     assert_eq!(second.rows.len(), 1);
@@ -754,8 +766,8 @@ fn s1_detects_unchecked_inc_edit_during_scan_edit_and_dir_add_delete() {
     settle_rules(&mut app);
     assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
 
-    // Activating re-runs and picks up hit_second.
-    app.activate_plugin(Plugin::LinuxYarascan);
+    // Explicit Ctrl+R re-runs and picks up hit_second.
+    ctrl_key(&mut app, KeyCode::Char('r'));
     settle_rules(&mut app);
     let r2 = app.result().expect("updated inc scan").clone();
     assert_eq!(r2.rows.len(), 1);
@@ -801,7 +813,7 @@ fn s1_detects_unchecked_inc_edit_during_scan_edit_and_dir_add_delete() {
     );
 
     // 1c) Directory file add and delete.
-    app.activate_plugin(Plugin::LinuxYarascan);
+    ctrl_key(&mut app, KeyCode::Char('r'));
     settle_rules(&mut app);
     assert_ne!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
     let extra = rules_dir.join("extra.yar");
@@ -810,8 +822,15 @@ fn s1_detects_unchecked_inc_edit_during_scan_edit_and_dir_add_delete() {
         r#"rule hit_third { strings: $c = "TUI_YARA_THIRD" condition: $c }"#,
     )
     .unwrap();
-    // Trigger activation without visiting Rules page -> async check must detect added file and re-run!
+    // Activating without visiting Rules page shows Checking, then marks Stale (never auto-runs).
     app.activate_plugin(Plugin::LinuxYarascan);
+    assert!(app.job.is_none());
+    assert_eq!(app.current_origin(), Some("正在确认规则"));
+    settle_rules(&mut app);
+    assert!(app.job.is_none());
+    assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+    // Explicit Ctrl+R picks up added file.
+    ctrl_key(&mut app, KeyCode::Char('r'));
     settle_rules(&mut app);
     let r_added = app.result().expect("dir add scan").clone();
     assert_eq!(r_added.rows.len(), 2);
@@ -821,14 +840,14 @@ fn s1_detects_unchecked_inc_edit_during_scan_edit_and_dir_add_delete() {
             .iter()
             .any(|row| row.iter().any(|c| c.contains("hit_third")))
     );
-    // Delete extra.yar -> must detect removal and re-run.
+    // Delete extra.yar -> returning to Analysis detects removal and marks Stale; Ctrl+R updates rows.
     std::fs::remove_file(&extra).unwrap();
     app.switch_page(Page::Rules);
     settle_rules(&mut app);
     app.switch_page(Page::Analysis);
     settle_rules(&mut app);
     assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
-    app.activate_plugin(Plugin::LinuxYarascan);
+    ctrl_key(&mut app, KeyCode::Char('r'));
     settle_rules(&mut app);
     let r_removed = app.result().expect("dir delete scan").clone();
     assert_eq!(r_removed.rows.len(), 1);
@@ -841,7 +860,7 @@ fn s1_detects_unchecked_inc_edit_during_scan_edit_and_dir_add_delete() {
     settle_rules(&mut app);
     assert_eq!(
         app.current_origin(),
-        Some("规则状态无法确认 · Ctrl+R 重新分析")
+        Some("无法确认规则是否变化 · Ctrl+R 重新分析")
     );
 }
 
@@ -951,7 +970,7 @@ fn s2_zero_false_positives_for_unrelated_sets_check_baseline_and_draft_change() 
         Some(crate::yara_library::YaraLibrarySelection::Named(vec![
             "beta".into(),
         ]));
-    app.schedule_yara_freshness_check(None);
+    app.schedule_current_yara_freshness_check();
     settle_rules(&mut app);
     assert_eq!(
         app.yara_freshness.get(&alpha_key),
@@ -1125,21 +1144,23 @@ fn g2_real_production_version_drops_stale_list_and_check_events() {
     settle_rules(&mut app);
     assert!(app.rules_page.sets[0].enabled);
 
-    // Start a real list refresh (captures old version V), then IMMEDIATELY toggle via Space
-    // (production code bumps version to V+1 before spawning mutation).
+    // Start a real list refresh (captures old version V), then toggle via Space.
+    // Version only increments once the mutation actually completes, and stale queries do not revert it.
     app.refresh_rules_page();
     let version_before = app.rules_page.version;
     key(&mut app, KeyCode::Char(' '));
-    assert!(app.rules_page.version > version_before);
     settle_rules(&mut app);
+    assert!(app.rules_page.version > version_before);
     assert!(
         !app.rules_page.sets[0].enabled,
         "stale pre-mutation list refresh must not revert the toggle"
     );
 
-    // Stale check event with pre-mutation rules_version is ignored by production apply_yara_rules_checked.
+    // Stale check event with pre-mutation rules_version triggers a refresh and notifies the user.
     let stale_version = app.rules_page.version.wrapping_sub(1);
     app.apply_yara_rules_checked(stale_version, vec![], Ok(vec![]));
+    assert!(app.status.contains("已变更"));
+    settle_rules(&mut app);
     assert_eq!(app.rules_page.sets.len(), 1);
     assert!(!app.rules_page.sets[0].enabled);
 }
@@ -1203,5 +1224,365 @@ fn g4_os_switch_source_invalidation_and_tab_close_clean_yara_state() {
     assert!(matches!(
         &app.dialog,
         Some(Dialog::Detail { text, .. }) if text.contains("4 规则") && text.contains("规则库")
+    ));
+}
+
+#[test]
+fn n1_freshness_completion_is_marker_only_across_esc_pages_tabs_and_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let image = dir.path().join("mem.raw");
+    let rule = dir.path().join("scan.yar");
+    std::fs::write(
+        &image,
+        b"prefix TUI_YARA_SENTINEL middle TUI_YARA_SECOND suffix",
+    )
+    .unwrap();
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "scan", &rule).unwrap();
+
+    let mut app = App::new(
+        Some(image),
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings {
+            remote_symbols: false,
+            ..Settings::default()
+        },
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library = Some(crate::yara_library::YaraLibrarySelection::AllEnabled);
+
+    // Initial scan without in-memory result starts analysis directly.
+    app.activate_plugin(Plugin::LinuxYarascan);
+    assert!(app.job.is_some());
+    settle_rules(&mut app);
+    let yara_key = app.displayed_request_key();
+    let first_result = app.result().expect("initial result").clone();
+    assert_eq!(
+        app.yara_freshness.get(&yara_key),
+        Some(&YaraFreshness::Fresh)
+    );
+
+    // Export while Checking attaches explicit note to status without changing exported file format.
+    app.yara_freshness
+        .insert(yara_key.clone(), YaraFreshness::Checking);
+    let export_path = dir.path().join("exports/yara-checking.json");
+    app.export_result(export_path.clone());
+    settle_rules(&mut app);
+    assert!(app.status.contains("注意：导出时规则仍在确认中"));
+    assert_eq!(
+        store::exported(&export_path).unwrap().rows,
+        first_result.rows
+    );
+
+    // Helper: run a freshness check against current disk state (Fresh, Stale, or Err)
+    // and assert task, tab, page, focus, and footer status are untouched.
+    let assert_marker_only =
+        |app: &mut App, expected_freshness_kind: &str, setup: &dyn Fn(&mut App)| {
+            setup(app);
+            let page_before = app.page;
+            let focus_before = app.focus;
+            let tab_before = app.active_tab;
+            let job_before = app.job.is_some();
+            let task_before = app.task_id;
+            let status_before = app.status.clone();
+
+            // Trigger check directly (targeting the displayed result when live, or via switch/force).
+            app.schedule_yara_freshness_check_force();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.rules_page.has_background_work() {
+                app.drain();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            assert_eq!(app.page, page_before, "page must not change");
+            assert_eq!(app.focus, focus_before, "focus must not change");
+            assert_eq!(app.active_tab, tab_before, "active_tab must not change");
+            assert_eq!(
+                app.job.is_some(),
+                job_before,
+                "job presence must not change"
+            );
+            assert_eq!(app.task_id, task_before, "task_id must not change");
+            assert_eq!(app.status, status_before, "footer status must not change");
+            match expected_freshness_kind {
+                "fresh" => assert_eq!(
+                    app.yara_freshness.get(&yara_key),
+                    Some(&YaraFreshness::Fresh)
+                ),
+                "stale" => assert_eq!(
+                    app.yara_freshness.get(&yara_key),
+                    Some(&YaraFreshness::Stale)
+                ),
+                "unconfirmed" => assert!(matches!(
+                    app.yara_freshness.get(&yara_key),
+                    Some(YaraFreshness::Unconfirmed(_))
+                )),
+                _ => {}
+            }
+        };
+
+    // 1) After Esc while Checking, Fresh result only updates marker.
+    assert_marker_only(&mut app, "fresh", &|app| {
+        app.yara_freshness
+            .insert(yara_key.clone(), YaraFreshness::Checking);
+        app.status = "用户状态保留".into();
+        key(app, KeyCode::Esc);
+    });
+
+    // 2) While on another page (Page::Assets), Stale result only updates marker.
+    std::fs::write(&rule, ALT_RULE).unwrap();
+    assert_marker_only(&mut app, "stale", &|app| {
+        app.switch_page(Page::Assets);
+        app.status = "资源库状态保留".into();
+    });
+
+    // 3) While an analysis/check Job is running, Stale/Fresh/Error never cancels or replaces it.
+    let (_tx_job, rx_job) = mpsc::channel::<WorkerEvent>();
+    let running_job = Job::default();
+    let cancel_flag = running_job.cancel.clone();
+    app.task_id += 1;
+    app.job = Some(running_job);
+    app.receiver = Some(rx_job);
+    app.page = Page::Analysis;
+    app.status = "后台校验运行中".into();
+    assert_marker_only(&mut app, "stale", &|_| {});
+    assert!(!cancel_flag.load(Ordering::Relaxed));
+
+    // Corrupt registry -> Unconfirmed marker only; running job and status untouched!
+    let backup = std::fs::read(cache.join("yara-library.json")).unwrap();
+    std::fs::write(cache.join("yara-library.json"), b"{bad").unwrap();
+    assert_marker_only(&mut app, "unconfirmed", &|_| {});
+    assert!(!cancel_flag.load(Ordering::Relaxed));
+    std::fs::write(cache.join("yara-library.json"), backup).unwrap();
+    app.job = None;
+    app.receiver = None;
+
+    // 4) Switching to Detail tab or History tab while a check is already in flight:
+    // check completion must NOT steal tab, page, focus, or status.
+    app.yara_freshness
+        .insert(yara_key.clone(), YaraFreshness::Checking);
+    app.schedule_yara_freshness_check_force();
+    app.open_titled_detail_tab("详情页".into(), "detail body".into());
+    let detail_tab = app.active_tab;
+    let detail_status = app.status.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.rules_page.has_background_work() {
+        app.drain();
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.active_tab, detail_tab);
+    assert_eq!(app.status, detail_status);
+    assert_eq!(
+        app.yara_freshness.get(&yara_key),
+        Some(&YaraFreshness::Stale)
+    );
+
+    // Switch back to YARA tab and verify Ctrl+R re-run isn't disturbed by in-flight check.
+    app.switch_result_tab(0);
+    app.schedule_yara_freshness_check_force();
+    ctrl_key(&mut app, KeyCode::Char('r'));
+    assert!(app.job.is_some());
+    settle_rules(&mut app);
+    assert_eq!(
+        app.yara_freshness.get(&yara_key),
+        Some(&YaraFreshness::Fresh)
+    );
+    assert!(
+        app.result().unwrap().rows[0]
+            .iter()
+            .any(|c| c.contains("hit_second"))
+    );
+
+    // 5) History tab open while check finishes: history tab stays active, status untouched.
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    app.schedule_yara_freshness_check_force();
+    app.open_history_tab(PathBuf::from("history.json"), first_result);
+    let hist_tab = app.active_tab;
+    let hist_status = app.status.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.rules_page.has_background_work() {
+        app.drain();
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.active_tab, hist_tab);
+    assert_eq!(app.status, hist_status);
+    assert!(app.history.is_some());
+}
+
+#[test]
+fn n2_failed_lock_conflict_mutation_preserves_concurrent_check_and_stale_check_refreshes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let rule = dir.path().join("ok.yar");
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "ok", &rule).unwrap();
+
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings::default(),
+    );
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    let check_version = app.rules_page.version;
+
+    // Hold exclusive lock on yara-library.lock so toggle mutation fails with lock conflict.
+    let lock_file = std::fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(cache.join("yara-library.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    key(&mut app, KeyCode::Char(' '));
+    settle_rules(&mut app);
+    assert!(
+        app.rules_page
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("正在更新")),
+        "expected lock conflict error: {:?}",
+        app.rules_page.error
+    );
+    assert_eq!(
+        app.rules_page.version, check_version,
+        "failed lock-conflict mutation must NOT bump version"
+    );
+    drop(lock_file);
+
+    // Concurrent check captured at `check_version` MUST still be accepted!
+    let checked =
+        crate::engine_service::yara_library_check(&cache, Some("ok"), &Job::default()).unwrap();
+    app.apply_yara_rules_checked(check_version, checked.clone(), Ok(checked));
+    assert!(
+        app.rules_page.sets[0].last_check.is_some(),
+        "valid check must not be dropped after a failed mutation"
+    );
+
+    // Now test stale check dropped after a real mutation: must trigger refresh + notify user.
+    let stale_version = app.rules_page.version.wrapping_sub(1);
+    app.rules_page.sets[0].enabled = false; // deliberately out of sync with disk (enabled=true)
+    app.apply_yara_rules_checked(stale_version, vec![], Ok(vec![]));
+    assert!(app.status.contains("已变更"));
+    assert!(app.rules_page.has_background_work());
+    settle_rules(&mut app);
+    assert!(
+        app.rules_page.sets[0].enabled,
+        "dropped stale check must refresh list from disk"
+    );
+}
+
+#[test]
+fn n3_freshness_dispatch_deduplicates_skips_non_yara_and_rules_page_and_joins_on_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let image = dir.path().join("mem.raw");
+    let rule = dir.path().join("scan.yar");
+    std::fs::write(&image, b"prefix TUI_YARA_SENTINEL suffix").unwrap();
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "scan", &rule).unwrap();
+
+    let mut app = App::new(
+        Some(image),
+        dir.path().join("symbols"),
+        cache,
+        Settings {
+            remote_symbols: false,
+            ..Settings::default()
+        },
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library = Some(crate::yara_library::YaraLibrarySelection::AllEnabled);
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+
+    // 1) Entering Rules page and refreshing Rules page must NOT dispatch freshness checks.
+    app.rules_page.freshness_dispatch_count = 0;
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    key(&mut app, KeyCode::Char('r'));
+    settle_rules(&mut app);
+    assert_eq!(
+        app.rules_page.freshness_dispatch_count, 0,
+        "entering or refreshing Rules page must not hash rule files"
+    );
+
+    // 2) Saving parameters for a non-YARA plugin must NOT dispatch freshness checks.
+    app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
+    app.select_plugin(Plugin::Pslist);
+    app.rules_page.freshness_dispatch_count = 0;
+    app.windows_parameters();
+    ctrl_key(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    assert_eq!(
+        app.rules_page.freshness_dispatch_count, 0,
+        "non-YARA parameter save must not dispatch freshness check"
+    );
+
+    // 3) Activating a YARA plugin with an in-memory result dispatches EXACTLY ONE check,
+    // and duplicate trigger before completion coalesces into the in-flight check.
+    app.rules_page.freshness_dispatch_count = 0;
+    app.activate_plugin(Plugin::LinuxYarascan);
+    assert_eq!(
+        app.rules_page.freshness_dispatch_count, 1,
+        "one activation must dispatch exactly one freshness check"
+    );
+    // Duplicate trigger before check finishes must coalesce (still 1).
+    app.schedule_current_yara_freshness_check();
+    assert_eq!(
+        app.rules_page.freshness_dispatch_count, 1,
+        "duplicate request while check is running must coalesce"
+    );
+
+    // 4) release_worker cancels and joins the freshness worker cleanly on exit.
+    app.release_worker(Duration::from_secs(2));
+    assert!(!app.rules_page.has_background_work());
+}
+
+#[test]
+fn n4_mouse_uncheck_missing_set_resets_field_to_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        dir.path().join("cache"),
+        Settings::default(),
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.rules_page.loaded = true;
+    app.analysis_options.yara_library =
+        Some(crate::yara_library::YaraLibrarySelection::Named(vec![
+            "deleted_set".into(),
+        ]));
+    app.windows_parameters();
+    let _frame = render(&app, 120, 32);
+    let missing_rect = app
+        .hits
+        .borrow()
+        .dump_fields
+        .iter()
+        .find(|(_, idx)| *idx == YARA_LIB_SET_FIELD_BASE)
+        .expect("missing set hitbox")
+        .0;
+    click(&mut app, missing_rect.x + 1, missing_rect.y);
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::WindowsParameters {
+            field: YARA_LIB_MODE_FIELD,
+            yara_library,
+            ..
+        }) if yara_library.selected_sets.is_empty()
     ));
 }
