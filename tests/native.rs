@@ -1556,8 +1556,8 @@ fn cli_yara_library_management_and_namespaced_scan() -> Result<()> {
     assert_eq!(windows.rows, all.rows);
     assert_eq!(scan(&["--yara-file", "sample.yara"])?.rows[0][1], "shared");
     let conflicting = command(&[
-        "--yara-library",
         "analyze",
+        "--yara-library",
         "--image",
         "image.raw",
         "--plugin",
@@ -1589,6 +1589,81 @@ fn cli_yara_library_management_and_namespaced_scan() -> Result<()> {
             .unwrap()
             .contains("nope")
     );
+    Ok(())
+}
+
+#[test]
+fn cli_and_mcp_exports_protect_includes_and_registry() -> Result<()> {
+    use std::process::Command;
+    use zero_tui::yara_library::{yara_library_add, yara_library_list};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let cache = root.join(".zero/rust");
+    let rule = r#"rule sentinel { strings: $a = "EXPORT_SENTINEL" condition: $a }"#;
+    fs::write(
+        root.join("rule.yar"),
+        "include \"source.json\"\ninclude \"source.csv\"",
+    )?;
+    fs::write(root.join("source.json"), rule)?;
+    fs::write(root.join("source.csv"), "// extra included source")?;
+    fs::write(root.join("image.raw"), b"EXPORT_SENTINEL")?;
+    yara_library_add(&cache, "safe", &root.join("rule.yar"))?;
+    let registry = fs::read(cache.join("yara-library.json"))?;
+    for (file, error) in [
+        (".zero/rust/yara-library.json", "登记文件或锁"),
+        (".zero/rust/yara-library.lock", "登记文件或锁"),
+        ("source.json", "规则源文件"),
+        ("source.csv", "规则源文件"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zero"))
+            .current_dir(root)
+            .args([
+                "--offline",
+                "analyze",
+                "--image",
+                "image.raw",
+                "--plugin",
+                "linux.yarascan",
+                "--os",
+                "linux",
+                "--yara-library",
+                "--output",
+                file,
+            ])
+            .output()?;
+        assert!(!out.status.success(), "{file}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(error),
+            "{out:?}"
+        );
+        let request = mcp_call(
+            1,
+            "zero_analyze",
+            json!({
+                "image": "image.raw", "plugin": "linux.yarascan", "os": "linux",
+                "offline": true, "yara_library": true, "output": file
+            }),
+        );
+        let replies = mcp_exchange(root, &request.to_string())?;
+        let response = &replies[0]["result"];
+        assert_eq!(response["isError"], true, "{file}: {response}");
+        assert!(
+            response["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(error)
+        );
+        if error == "登记文件或锁" {
+            assert_eq!(fs::read(cache.join("yara-library.json"))?, registry);
+        }
+    }
+    assert_eq!(fs::read_to_string(root.join("source.json"))?, rule);
+    assert_eq!(
+        fs::read_to_string(root.join("source.csv"))?,
+        "// extra included source"
+    );
+    assert_eq!(yara_library_list(&cache)?[0].name, "safe");
+    assert_eq!(fs::metadata(cache.join("yara-library.lock"))?.len(), 0);
     Ok(())
 }
 
@@ -2310,6 +2385,96 @@ fn mcp_busy_ping_cancel_and_worker_recovery() -> Result<()> {
     drop(stdin);
     assert!(process.wait()?.success());
     reader.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn mcp_yara_check_reports_progress_and_can_be_cancelled() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("rules");
+    let cache = dir.path().join(".zero/rust");
+    fs::create_dir(&root)?;
+    let filler = vec![b'a'; 8 * 1024 * 1024];
+    for idx in 0..6 {
+        let mut file = fs::File::create(root.join(format!("{idx}.yar")))?;
+        file.write_all(b"/*")?;
+        file.write_all(&filler)?;
+        writeln!(file, "*/ rule r{idx} {{ condition: true }}")?;
+    }
+    zero_tui::yara_library::yara_library_add(&cache, "slow", &root)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zero"))
+        .arg("mcp")
+        .env("ZERO_ROOT", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let progress_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stderr)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            let _ = progress_tx.send(line);
+        }
+    });
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let reply_thread = std::thread::spawn(move || {
+        for line in BufReader::new(stdout)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            let _ = reply_tx.send(line);
+        }
+    });
+    let exercise = (|| -> Result<()> {
+        writeln!(
+            stdin,
+            "{}",
+            mcp_call(1, "zero_yara_library_check", json!({"name": "slow"}))
+        )?;
+        stdin.flush()?;
+        let progress = progress_rx.recv_timeout(Duration::from_secs(15))?;
+        assert!(progress.contains("正在校验 YARA 规则集 slow"), "{progress}");
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"}))?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+        )?;
+        stdin.flush()?;
+        for id in [2, 1] {
+            let reply: serde_json::Value =
+                serde_json::from_str(&reply_rx.recv_timeout(Duration::from_secs(15))?)?;
+            assert_eq!(reply["id"], id, "{reply}");
+            if id == 1 {
+                assert_eq!(reply["result"]["isError"], true);
+                assert!(reply.to_string().contains("任务已取消"));
+            }
+        }
+        Ok(())
+    })();
+    drop(stdin);
+    if exercise.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    progress_thread.join().unwrap();
+    reply_thread.join().unwrap();
+    exercise?;
+    assert!(status.success());
+    assert!(
+        zero_tui::yara_library::yara_library_list(&cache)?[0]
+            .last_check
+            .is_none()
+    );
     Ok(())
 }
 

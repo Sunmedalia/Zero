@@ -98,7 +98,7 @@ pub struct CompiledRules {
     source: String,
     digest: String,
     file_count: usize,
-    library: bool,
+    library: Option<LibraryInput>,
 }
 impl std::fmt::Debug for CompiledRules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,7 +141,7 @@ impl YaraSpec {
             source: "inline".into(),
             digest,
             file_count: 1,
-            library: false,
+            library: None,
         }))
     }
 
@@ -209,7 +209,7 @@ impl YaraSpec {
             source: format!("file:{}", path.display()),
             digest,
             file_count: files.len(),
-            library: false,
+            library: None,
         }))
     }
 
@@ -248,7 +248,10 @@ impl YaraSpec {
     pub fn cache_identity(&self) -> String {
         match self {
             Self::Pattern(p) => format!("pattern:{}", p.source()),
-            Self::Rules(r) => format!("yara:{}", r.digest),
+            Self::Rules(r) => match &r.library {
+                Some(library) => format!("yara:{}:sources:{}", r.digest, library.digest),
+                None => format!("yara:{}", r.digest),
+            },
         }
     }
 
@@ -897,6 +900,14 @@ pub fn physical_results(
     })
 }
 
+use crate::yara_library::{FileIdentity, SourceFingerprint, file_identity};
+
+#[derive(Clone)]
+struct LibraryInput {
+    digest: String,
+    sources: Vec<SourceFingerprint>,
+}
+
 #[derive(Default)]
 pub(crate) struct LibrarySourceLimits {
     files: usize,
@@ -906,13 +917,15 @@ pub(crate) struct LibrarySourceLimits {
 pub(crate) struct LibrarySources {
     name: String,
     root: PathBuf,
-    entries: Vec<PathBuf>,
-    files: std::collections::BTreeMap<PathBuf, LibrarySource>,
+    entries: Vec<FileIdentity>,
+    files: std::collections::BTreeMap<FileIdentity, LibrarySource>,
 }
 
 struct LibrarySource {
     bytes: Vec<u8>,
-    includes: Vec<(std::ops::Range<usize>, PathBuf)>,
+    includes: Vec<(std::ops::Range<usize>, FileIdentity)>,
+    fingerprint: SourceFingerprint,
+    stamp: crate::file_io::FileStamp,
 }
 
 pub(crate) struct CompiledLibrary {
@@ -984,14 +997,19 @@ fn collect_library_entries(
 
 fn library_include_path(parent: &Path, target: &str) -> Result<PathBuf> {
     use std::path::Component;
+    ensure!(
+        !target.starts_with(['/', '\\']) && !target.contains(':'),
+        "YARA include 必须使用相对路径：{target}"
+    );
+    ensure!(
+        !target.split(['/', '\\']).any(|part| part == ".."),
+        "YARA include 路径不能包含 ..，也不能跳出规则集根目录：{target}"
+    );
     let mut resolved = parent.to_path_buf();
     for part in Path::new(target).components() {
         match part {
             Component::Normal(name) => resolved.push(name),
             Component::CurDir => (),
-            Component::ParentDir => {
-                ensure!(resolved.pop(), "YARA include 跳出规则集根目录：{target}")
-            }
             _ => bail!("YARA include 必须使用相对路径：{target}"),
         }
     }
@@ -1006,23 +1024,20 @@ fn library_include_path(parent: &Path, target: &str) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn open_library_file(root: &cap_std::fs::Dir, file: &Path) -> std::io::Result<std::fs::File> {
+fn open_library_file(
+    root: &cap_std::fs::Dir,
+    file: &Path,
+) -> std::io::Result<(std::fs::File, FileIdentity)> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
-    let invalid =
-        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "YARA 规则必须是普通文件");
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "YARA 规则必须是普通文件，不能是符号链接",
+        )
+    };
     let parent = file.parent().ok_or_else(invalid)?;
     let name = file.file_name().ok_or_else(invalid)?;
     let parent = open_library_dir(root.try_clone()?, parent)?;
-    let metadata = parent.symlink_metadata(name)?;
-    if metadata.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "YARA 规则文件不能是符号链接",
-        ));
-    }
-    if !metadata.is_file() {
-        return Err(invalid());
-    }
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -1034,7 +1049,14 @@ fn open_library_file(root: &cap_std::fs::Dir, file: &Path) -> std::io::Result<st
     if !file.metadata()?.is_file() {
         return Err(invalid());
     }
-    Ok(file)
+    let (identity, links) = file_identity(&file)?;
+    if links != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "YARA 规则文件不能有多个硬链接或已解除链接",
+        ));
+    }
+    Ok((file, identity))
 }
 
 impl LibrarySources {
@@ -1044,9 +1066,8 @@ impl LibrarySources {
         path: &Path,
         depth: usize,
         limits: &mut LibrarySourceLimits,
-        sources: &mut Vec<crate::yara_library::SourceFingerprint>,
         job: &Job,
-    ) -> Result<()> {
+    ) -> Result<FileIdentity> {
         use std::io::Read as _;
         use yara_x_parser::ast::{AST, Item, WithSpan as _};
 
@@ -1055,43 +1076,52 @@ impl LibrarySources {
             depth <= MAX_RULE_DIR_DEPTH,
             "YARA include 嵌套超过 {MAX_RULE_DIR_DEPTH} 层"
         );
-        if self.files.contains_key(path) {
-            return Ok(());
-        }
         let absolute = self.root.join(path);
-        let mut file = open_library_file(root, path)
+        let (mut file, identity) = open_library_file(root, path)
             .with_context(|| format!("无法读取 YARA 规则文件 {}", absolute.display()))?;
-        let fingerprint =
-            crate::yara_library::SourceFingerprint::new(&absolute, &file.metadata()?)?;
+        let stamp = crate::file_io::file_stamp(&file)?;
+        let meta = file.metadata()?;
+        let unchanged = || {
+            format!(
+                "YARA 规则文件 {} 在读取期间发生变化，请重试",
+                absolute.display()
+            )
+        };
+        if let Some(previous) = self.files.get(&identity) {
+            ensure!(previous.stamp == stamp, "{}", unchanged());
+            return Ok(identity);
+        }
         ensure!(
             limits.files < MAX_RULE_FILES,
             "YARA 规则文件数量超过 {MAX_RULE_FILES} 上限"
         );
         ensure!(
-            fingerprint.size <= MAX_RULE_FILE_BYTES,
+            stamp.len <= MAX_RULE_FILE_BYTES,
             "YARA 规则文件 {} 超过 {} MiB 上限",
             absolute.display(),
             MAX_RULE_FILE_BYTES >> 20
         );
         limits.files += 1;
-        limits.bytes += fingerprint.size;
+        limits.bytes += stamp.len;
         ensure!(
             limits.bytes <= MAX_TOTAL_RULE_BYTES,
             "YARA 规则总大小超过 {} MiB 上限",
             MAX_TOTAL_RULE_BYTES >> 20
         );
         let mut bytes = Vec::new();
-        (&mut file)
-            .take(fingerprint.size + 1)
-            .read_to_end(&mut bytes)?;
+        (&mut file).take(stamp.len + 1).read_to_end(&mut bytes)?;
+        job.check()?;
+        let (current, current_identity) = open_library_file(root, path).with_context(unchanged)?;
         ensure!(
-            bytes.len() as u64 == fingerprint.size
-                && crate::yara_library::SourceFingerprint::new(&absolute, &file.metadata()?)?
-                    == fingerprint,
-            "YARA 规则文件 {} 在读取期间发生变化，请重试",
-            absolute.display()
+            bytes.len() as u64 == stamp.len
+                && file_identity(&file)? == (identity, 1)
+                && crate::file_io::file_stamp(&file)? == stamp
+                && current_identity == identity
+                && crate::file_io::file_stamp(&current)? == stamp,
+            "{}",
+            unchanged()
         );
-        sources.push(fingerprint);
+        let fingerprint = SourceFingerprint::new(&absolute, &meta, identity, &bytes)?;
 
         let mut includes = Vec::new();
         // Extract complete directives and leave other syntax to the compiler.
@@ -1121,11 +1151,21 @@ impl LibrarySources {
                 }
             }
         }
-        let dependencies: Vec<_> = includes.iter().map(|(_, path)| path.clone()).collect();
-        self.files
-            .insert(path.to_path_buf(), LibrarySource { bytes, includes });
-        for target in dependencies {
-            self.load(root, &target, depth + 1, limits, sources, job)
+        // Publish the identity before descending so an alias back to this file
+        // produces a graph edge that the compiler can detect as a cycle.
+        self.files.insert(
+            identity,
+            LibrarySource {
+                bytes,
+                includes: Vec::new(),
+                fingerprint,
+                stamp,
+            },
+        );
+        let mut dependencies = Vec::new();
+        for (span, target) in includes {
+            let target_id = self
+                .load(root, &target, depth + 1, limits, job)
                 .with_context(|| {
                     format!(
                         "处理 {} 的 YARA include {} 失败",
@@ -1133,8 +1173,13 @@ impl LibrarySources {
                         target.display()
                     )
                 })?;
+            dependencies.push((span, target_id));
         }
-        Ok(())
+        self.files
+            .get_mut(&identity)
+            .context("YARA include 源文件缺失")?
+            .includes = dependencies;
+        Ok(identity)
     }
 }
 
@@ -1194,53 +1239,67 @@ pub(crate) fn prepare_library_sources(
         entries: Vec::new(),
         files: std::collections::BTreeMap::new(),
     };
-    for entry in &entries {
-        source.load(&dir, entry, 0, limits, fingerprint, job)?;
-    }
-    source.entries = entries;
+    let loaded = (|| -> Result<()> {
+        let mut seen = HashSet::new();
+        for entry in &entries {
+            let id = source.load(&dir, entry, 0, limits, job)?;
+            if seen.insert(id) {
+                source.entries.push(id);
+                // Use the spelling returned by the directory enumeration.
+                source
+                    .files
+                    .get_mut(&id)
+                    .context("YARA 规则文件缺失")?
+                    .fingerprint
+                    .path = source.root.join(entry);
+            }
+        }
+        Ok(())
+    })();
+    fingerprint.extend(source.files.values().map(|file| file.fingerprint.clone()));
     fingerprint.sort_by(|a, b| a.path.cmp(&b.path));
+    loaded?;
     Ok(source)
 }
 
 struct LibraryCompiler<'a, 'compiler> {
     compiler: &'a mut yara_x::Compiler<'compiler>,
     source: &'a LibrarySources,
-    stack: Vec<PathBuf>,
-    compiled_files: HashSet<PathBuf>,
+    stack: Vec<FileIdentity>,
+    compiled_files: HashSet<FileIdentity>,
     line_padding: &'a mut u64,
     job: &'a Job,
 }
 
 impl LibraryCompiler<'_, '_> {
-    fn add(&mut self, path: &Path) -> Result<()> {
+    fn add(&mut self, id: FileIdentity) -> Result<()> {
         self.job.check()?;
+        let file = self
+            .source
+            .files
+            .get(&id)
+            .context("YARA include 源文件缺失")?;
+        let origin = file.fingerprint.path.display().to_string();
         ensure!(
-            !self.stack.iter().any(|active| active == path),
-            "YARA 规则集 {} 存在循环 include：{}",
-            self.source.name,
-            path.display()
+            !self.stack.contains(&id),
+            "YARA 规则集 {} 存在循环 include：{origin}",
+            self.source.name
         );
         ensure!(
             self.stack.len() <= MAX_RULE_DIR_DEPTH,
             "YARA include 嵌套超过 {MAX_RULE_DIR_DEPTH} 层"
         );
-        if !self.compiled_files.insert(path.to_path_buf()) {
+        if !self.compiled_files.insert(id) {
             return Ok(());
         }
-        let file = self
-            .source
-            .files
-            .get(path)
-            .context("YARA include 源文件缺失")?;
-        let origin = self.source.root.join(path).display().to_string();
         self.job.report(format!("正在编译 YARA 规则文件 {origin}"));
-        self.stack.push(path.to_path_buf());
+        self.stack.push(id);
         let mut start = 0;
         let mut line_offset = 0;
         for (span, target) in &file.includes {
             self.add_chunk(file.bytes.at(start..span.start)?, line_offset, &origin)?;
             line_offset += memchr::memchr_iter(b'\n', file.bytes.at(start..span.end)?).count();
-            self.add(target)?;
+            self.add(*target)?;
             start = span.end;
         }
         self.add_chunk(file.bytes.at(start..)?, line_offset, &origin)?;
@@ -1287,11 +1346,18 @@ pub(crate) fn compile_library_sources(
     let mut line_padding = 0;
     for source in sources {
         compiler.new_namespace(&source.name);
-        let dependencies: HashSet<&Path> = source
-            .files
-            .values()
-            .flat_map(|file| file.includes.iter().map(|(_, path)| path.as_path()))
-            .collect();
+        job.report(format!(
+            "正在整理 YARA 规则集 {} 的 include 关系",
+            source.name
+        ));
+        let mut dependencies = HashSet::new();
+        for file in source.files.values() {
+            job.check()?;
+            for (_, target) in &file.includes {
+                job.check()?;
+                dependencies.insert(*target);
+            }
+        }
         let mut set_compiler = LibraryCompiler {
             compiler: &mut compiler,
             source,
@@ -1301,13 +1367,13 @@ pub(crate) fn compile_library_sources(
             job,
         };
         for entry in &source.entries {
-            if !dependencies.contains(entry.as_path()) {
-                set_compiler.add(entry)?;
+            if !dependencies.contains(entry) {
+                set_compiler.add(*entry)?;
             }
         }
         // A cycle can hide every entry in an include graph from the root pass.
         for entry in &source.entries {
-            set_compiler.add(entry)?;
+            set_compiler.add(*entry)?;
         }
     }
     job.check()?;
@@ -1315,11 +1381,14 @@ pub(crate) fn compile_library_sources(
     job.check()?;
     let mut namespaces = HashSet::new();
     let mut rule_count = 0;
+    job.report("正在统计已编译的 YARA 规则");
     for rule in rules.iter() {
+        job.check()?;
         namespaces.insert(rule.namespace());
         rule_count += 1;
     }
     for source in sources {
+        job.check()?;
         ensure!(
             namespaces.contains(source.name.as_str()),
             "YARA 规则集 {} 没有可用规则",
@@ -1337,7 +1406,31 @@ pub(crate) fn compile_library_sources(
         .map(|source| source.name.as_str())
         .collect::<Vec<_>>();
     let source = format!("规则库：{}", names.join("、"));
-    let file_count = sources.iter().map(|source| source.files.len()).sum();
+    let mut manifest = Sha256::new();
+    manifest.update(b"zero-yara-library-sources\0");
+    let mut fingerprints = Vec::new();
+    for set in sources {
+        job.check()?;
+        let mut files: Vec<_> = set.files.values().map(|file| &file.fingerprint).collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        // Length-prefix the set and file fields so any valid path remains unambiguous.
+        manifest.update((set.name.len() as u64).to_le_bytes());
+        manifest.update(set.name.as_bytes());
+        manifest.update((files.len() as u64).to_le_bytes());
+        for file in files {
+            job.check()?;
+            let relative = file
+                .path
+                .strip_prefix(&set.root)?
+                .as_os_str()
+                .as_encoded_bytes();
+            manifest.update((relative.len() as u64).to_le_bytes());
+            manifest.update(relative);
+            manifest.update(file.sha256.as_bytes());
+            fingerprints.push(file.clone());
+        }
+    }
+    let file_count = fingerprints.len();
     Ok(CompiledLibrary {
         rule_count,
         warnings,
@@ -1347,27 +1440,48 @@ pub(crate) fn compile_library_sources(
             source,
             digest: sha256,
             file_count,
-            library: true,
+            library: Some(LibraryInput {
+                digest: format!("{:x}", manifest.finalize()),
+                sources: fingerprints,
+            }),
         }),
     })
 }
 
 impl YaraSpec {
-    pub(crate) fn annotate_library_result(&self, result: &mut crate::store::Results) {
-        if !matches!(self, Self::Rules(rules) if rules.library) {
-            return;
+    pub(crate) fn library_sources(&self) -> &[SourceFingerprint] {
+        match self {
+            Self::Rules(rules) => rules
+                .library
+                .as_ref()
+                .map_or(&[], |library| &library.sources),
+            Self::Pattern(_) => &[],
         }
+    }
+
+    pub(crate) fn annotate_library_result(
+        &self,
+        result: &mut crate::store::Results,
+        job: &Job,
+    ) -> Result<()> {
+        if self.library_sources().is_empty() {
+            return Ok(());
+        }
+        job.check()?;
         if let Some(identity) = result.kernel_identity.as_object_mut() {
             identity.insert("yara".into(), self.source_summary().into());
         }
         // The common scanner omits the default namespace prefix for legacy inputs.
         if let Some(column) = result.columns.iter().position(|column| column == "Rule") {
+            job.report("正在整理 YARA 规则库命中");
             for row in &mut result.rows {
+                job.check()?;
                 if let Some(rule) = row.get_mut(column).filter(|rule| !rule.contains(':')) {
                     rule.insert_str(0, "default:");
                 }
             }
         }
+        Ok(())
     }
 }
 

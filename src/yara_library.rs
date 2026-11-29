@@ -8,7 +8,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::{self, File},
+    io::{self, Read as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -23,15 +24,65 @@ pub enum YaraLibrarySelection {
     Named(Vec<String>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub(crate) struct FileIdentity {
+    volume: u64,
+    index: u64,
+}
+
+// Query the open handle so the type, identity and link count refer to the file we read.
+#[cfg(unix)]
+pub(crate) fn file_identity(file: &File) -> io::Result<(FileIdentity, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    Ok((
+        FileIdentity {
+            volume: meta.dev(),
+            index: meta.ino(),
+        },
+        meta.nlink(),
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(file: &File) -> io::Result<(FileIdentity, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The borrowed handle and the correctly sized output buffer live through the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        FileIdentity {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        },
+        u64::from(info.nNumberOfLinks),
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceFingerprint {
     pub path: PathBuf,
     pub size: u64,
     pub modified: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub(crate) identity: Option<FileIdentity>,
 }
 
 impl SourceFingerprint {
-    pub(crate) fn new(path: &Path, meta: &fs::Metadata) -> Result<Self> {
+    pub(crate) fn new(
+        path: &Path,
+        meta: &fs::Metadata,
+        identity: FileIdentity,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        use sha2::{Digest as _, Sha256};
         let modified = meta.modified()?;
         let modified = match modified.duration_since(UNIX_EPOCH) {
             Ok(age) => age.as_nanos().to_string(),
@@ -41,7 +92,13 @@ impl SourceFingerprint {
             path: path.into(),
             size: meta.len(),
             modified,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            identity: Some(identity),
         })
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        self.path == other.path && self.identity == other.identity && self.sha256 == other.sha256
     }
 }
 
@@ -68,6 +125,8 @@ pub struct RuleSet {
 #[derive(Default, Serialize, Deserialize)]
 struct Registry {
     sets: BTreeMap<String, RuleSet>,
+    #[serde(default)]
+    observed: BTreeMap<String, Vec<SourceFingerprint>>,
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -87,21 +146,65 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn open_registry_file(cache: &Path, name: &str, create: bool) -> io::Result<File> {
+    use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions},
+    };
+    let absolute = std::path::absolute(cache)?;
+    let dir = match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => {
+            Dir::open_ambient_dir(parent, ambient_authority())?.open_dir_nofollow(name)?
+        }
+        _ => Dir::open_ambient_dir(&absolute, ambient_authority())?,
+    };
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(create)
+        .create(create)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options)?.into_std();
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "YARA 规则库登记和锁必须是普通文件",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_registry(mut reader: impl io::Read) -> Result<Registry> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_REGISTRY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_REGISTRY_BYTES,
+        "YARA 规则库登记超过 16 MiB"
+    );
+    serde_json::from_slice(&bytes).context("YARA 规则库登记格式无效")
+}
+
 impl Registry {
     fn load(cache: &Path) -> Result<Self> {
-        let path = cache.join(REGISTRY_FILE);
-        let meta = match path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+        let file = match open_registry_file(cache, REGISTRY_FILE, false) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err).context("读取 YARA 规则库失败"),
         };
-        ensure!(meta.is_file(), "YARA 规则库登记必须是普通文件");
         ensure!(
-            meta.len() <= MAX_REGISTRY_BYTES,
+            file.metadata()?.len() <= MAX_REGISTRY_BYTES,
             "YARA 规则库登记超过 16 MiB"
         );
-        let registry: Self =
-            serde_json::from_slice(&fs::read(path)?).context("YARA 规则库登记格式无效")?;
+        let registry = read_registry(file)?;
         for (name, set) in &registry.sets {
             validate_name(name)?;
             ensure!(&set.name == name, "YARA 规则集名称与登记键不一致");
@@ -128,19 +231,7 @@ impl Registry {
     ) -> Result<T> {
         job.check()?;
         fs::create_dir_all(cache)?;
-        ensure!(cache.symlink_metadata()?.is_dir(), "缓存目录必须是普通目录");
-        let path = cache.join(LOCK_FILE);
-        match path.symlink_metadata() {
-            Ok(meta) => ensure!(meta.is_file(), "YARA 规则库锁必须是普通文件"),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err).context("读取 YARA 规则库锁失败"),
-        }
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let lock = open_registry_file(cache, LOCK_FILE, true).context("打开 YARA 规则库锁失败")?;
         lock.try_lock().context("YARA 规则库正在更新，请稍后重试")?;
         let mut registry = Self::load(cache)?;
         let result = change(&mut registry)?;
@@ -187,6 +278,7 @@ pub(crate) fn add(cache: &Path, name: &str, path: &Path) -> Result<RuleSet> {
 
 pub(crate) fn remove(cache: &Path, name: &str) -> Result<RuleSet> {
     Registry::update(cache, &Job::default(), |registry| {
+        registry.observed.remove(name);
         registry
             .sets
             .remove(name)
@@ -240,11 +332,22 @@ pub(crate) fn check(cache: &Path, name: Option<&str>, job: &Job) -> Result<Vec<R
             };
             match compiled {
                 Ok(compiled) => {
+                    registry.observed.remove(&name);
                     report.rule_count = Some(compiled.rule_count);
                     report.sha256 = Some(compiled.sha256);
                     report.warnings = compiled.warnings;
                 }
-                Err(error) => report.error = Some(format!("{error:#}")),
+                Err(error) => {
+                    report.error = Some(format!("{error:#}"));
+                    if let Some(previous) = &set.last_check
+                        && previous.error.is_none()
+                    {
+                        registry
+                            .observed
+                            .entry(name)
+                            .or_insert_with(|| previous.fingerprint.clone());
+                    }
+                }
             }
             set.last_check = Some(report);
             checked.push(set.clone());
@@ -277,26 +380,140 @@ pub(crate) fn compile(
     ensure!(!sets.is_empty(), "YARA 规则库没有已启用的规则集");
     let mut diagnostics = Vec::new();
     let mut sources = Vec::new();
+    let mut observations = Vec::new();
     let mut limits = crate::yara::LibrarySourceLimits::default();
     for set in sets {
         job.check()?;
         let mut fingerprint = Vec::new();
         let source = crate::yara::prepare_library_sources(set, &mut limits, &mut fingerprint, job)
             .with_context(|| format!("读取 YARA 规则集 {} 失败", set.name))?;
-        if set
-            .last_check
-            .as_ref()
-            .is_some_and(|checked| checked.fingerprint != fingerprint)
-        {
+        let previous = registry.observed.get(&set.name);
+        let baseline = previous
+            .or_else(|| {
+                set.last_check
+                    .as_ref()
+                    .filter(|checked| checked.error.is_none())
+                    .map(|checked| &checked.fingerprint)
+            })
+            .filter(|files| !files.is_empty() && files.iter().all(|file| !file.sha256.is_empty()));
+        if baseline.is_some_and(|files| {
+            files.len() != fingerprint.len()
+                || files
+                    .iter()
+                    .zip(&fingerprint)
+                    .any(|(before, after)| !before.same_source(after))
+        }) {
             let message = format!("YARA 规则集 {} 的源文件已变化，重新编译", set.name);
             job.report(&message);
             diagnostics.push(message);
         }
+        if baseline != Some(&fingerprint) {
+            observations.push((set, previous, fingerprint));
+        }
         sources.push(source);
     }
     let compiled = crate::yara::compile_library_sources(&sources, job)?;
+    if !observations.is_empty() {
+        Registry::update(cache, job, |current| {
+            for (set, previous, fingerprint) in observations {
+                job.check()?;
+                if current.sets.get(&set.name) == Some(set)
+                    && current.observed.get(&set.name) == previous
+                {
+                    if set.last_check.as_ref().is_some_and(|check| {
+                        check.error.is_none() && check.fingerprint == fingerprint
+                    }) {
+                        current.observed.remove(&set.name);
+                    } else {
+                        current.observed.insert(set.name.clone(), fingerprint);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
     diagnostics.extend(compiled.warnings);
     Ok((compiled.spec, diagnostics))
+}
+
+// Resolve existing ancestors as well as a destination that is about to be created.
+fn canonical_destination(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(error)?;
+            let mut resolved = canonical_destination(parent)?;
+            match path.components().next_back() {
+                Some(std::path::Component::ParentDir) => {
+                    resolved.pop();
+                }
+                Some(std::path::Component::Normal(name)) => resolved.push(name),
+                _ => (),
+            }
+            Ok(resolved)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn existing_identity(path: &Path) -> Result<Option<FileIdentity>> {
+    use std::io::ErrorKind;
+    let _meta = match path.metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Some(FileIdentity {
+            volume: _meta.dev(),
+            index: _meta.ino(),
+        }))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = File::options()
+            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES)
+            .open(path)?;
+        Ok(Some(file_identity(&file)?.0))
+    }
+}
+
+pub(crate) fn validate_export(
+    path: &Path,
+    cache: &Path,
+    sources: &[SourceFingerprint],
+    job: &Job,
+) -> Result<()> {
+    job.check()?;
+    let output = canonical_destination(&std::path::absolute(path)?)?;
+    let identity = existing_identity(&output)?;
+    let cache = canonical_destination(&std::path::absolute(cache)?)?;
+    for name in [REGISTRY_FILE, LOCK_FILE] {
+        let reserved = cache.join(name);
+        let reserved_name = output.parent() == Some(cache.as_path())
+            && output
+                .file_name()
+                .is_some_and(|file| file.eq_ignore_ascii_case(name));
+        ensure!(
+            !reserved_name && (identity.is_none() || identity != existing_identity(&reserved)?),
+            "分析输出不能覆盖 YARA 规则库登记文件或锁：{}",
+            path.display()
+        );
+    }
+    for source in sources {
+        job.check()?;
+        ensure!(
+            output != canonical_destination(&source.path)?
+                && !(identity.is_some() && identity == source.identity),
+            "分析输出不能覆盖本次使用的 YARA 规则源文件：{}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -309,6 +526,305 @@ mod tests {
     };
 
     const RULE: &str = r#"rule same { strings: $a = "LIBRARY_SENTINEL" condition: $a }"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn include_rejects_hard_link_to_file_outside_rule_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let outside = dir.path().join("outside.inc");
+        fs::write(&outside, RULE)?;
+        let root = dir.path().join("rules");
+        fs::create_dir(&root)?;
+        fs::hard_link(&outside, root.join("linked.inc"))?;
+        fs::write(root.join("main.yar"), "include \"linked.inc\"")?;
+        add(&cache, "sample", &root)?;
+        let checked = check(&cache, None, &Job::default())?;
+        assert!(
+            checked[0]
+                .last_check
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("硬链接")
+        );
+        assert_eq!(fs::read_to_string(outside)?, RULE);
+        Ok(())
+    }
+
+    #[test]
+    fn include_rejects_parent_even_inside_root_and_windows_prefixes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("rules");
+        fs::create_dir_all(root.join("subdir"))?;
+        fs::write(root.join("shared.inc"), RULE)?;
+        let entry = root.join("subdir/main.yar");
+        fs::write(&entry, RULE)?;
+        add(&cache, "sample", &root)?;
+        for path in [
+            "/shared.inc",
+            "../shared.inc",
+            "C:shared.inc",
+            "C:/shared.inc",
+            "//host/share/file.inc",
+        ] {
+            fs::write(&entry, format!("include \"{path}\""))?;
+            let checked = check(&cache, None, &Job::default())?;
+            let error = checked[0]
+                .last_check
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap();
+            assert!(
+                error.contains("相对路径") || error.contains("不能包含 .."),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn include_aliases_deduplicate_and_detect_cycles_by_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("rules");
+        fs::create_dir(&root)?;
+        let base = root.join("Base.yar");
+        fs::write(&base, RULE)?;
+        if !root.join("base.yar").exists() {
+            // A case-sensitive filesystem cannot supply a distinct spelling for this file.
+            return Ok(());
+        }
+        let entry = root.join("A-entry.yar");
+        fs::write(
+            entry,
+            "include \"base.yar\"\nrule derived { condition: same }",
+        )?;
+        add(&cache, "sample", &root)?;
+        let checked = check(&cache, None, &Job::default())?;
+        let report = checked[0].last_check.as_ref().unwrap();
+        assert_eq!(
+            (report.file_count, report.rule_count),
+            (2, Some(2)),
+            "{report:?}"
+        );
+        fs::write(base, "include \"base.yar\"")?;
+        let checked = check(&cache, None, &Job::default())?;
+        let report = checked[0].last_check.as_ref().unwrap();
+        assert_eq!(report.file_count, 2);
+        assert!(report.error.as_deref().unwrap().contains("循环 include"));
+        Ok(())
+    }
+
+    #[test]
+    fn library_cache_tracks_comment_only_additions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("rules");
+        fs::create_dir(&root)?;
+        fs::write(root.join("a.yar"), RULE)?;
+        let image = dir.path().join("sample.raw");
+        fs::write(&image, b"start LIBRARY_SENTINEL end")?;
+        add(&cache, "example", &root)?;
+        let req = Request {
+            image: &image,
+            symbols: dir.path(),
+            choice: None,
+            plugin: Plugin::LinuxYarascan,
+            cache: &cache,
+            use_cache: true,
+            network: false,
+        };
+        let options = Options {
+            os: analysis::Os::Linux,
+            yara_library: Some(YaraLibrarySelection::AllEnabled),
+            ..Options::default()
+        };
+        let mut session = Session::default();
+        let mut scan = |job: &Job| -> Result<store::Results> {
+            match analysis::analyze(&mut session, &req, None, &options, job)? {
+                Outcome::Ready(result) => Ok(result),
+                Outcome::Choose(_) => anyhow::bail!("未获得扫描结果"),
+            }
+        };
+        let before = scan(&Job::default())?;
+        assert!(
+            before.kernel_identity["yara"]
+                .as_str()
+                .unwrap()
+                .contains("1 files")
+        );
+        fs::write(root.join("comment.yar"), "// comment only")?;
+        let job = Job::default();
+        let after = scan(&job)?;
+        assert!(!job.served_from_cache());
+        assert!(
+            after.kernel_identity["yara"]
+                .as_str()
+                .unwrap()
+                .contains("2 files")
+        );
+        assert_eq!(after.rows, before.rows);
+        let cached = Job::default();
+        assert_eq!(scan(&cached)?.kernel_identity, after.kernel_identity);
+        assert!(cached.served_from_cache());
+        Ok(())
+    }
+
+    #[test]
+    fn equal_size_equal_mtime_change_is_reported_without_explicit_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("sample.yar");
+        fs::write(&file, RULE)?;
+        add(&cache, "sample", &file)?;
+        let effects_before = compile(&cache, &YaraLibrarySelection::AllEnabled, &Job::default())?;
+        assert!(effects_before.1.is_empty());
+        assert!(list(&cache)?[0].last_check.is_none());
+        let stamp = file.metadata()?.modified()?;
+        fs::write(&file, RULE.replace("LIBRARY_SENTINEL", "ALTERED_SENTINEL"))?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)?
+            .set_times(fs::FileTimes::new().set_modified(stamp))?;
+        assert_eq!(file.metadata()?.modified()?, stamp);
+        assert_eq!(file.metadata()?.len(), RULE.len() as u64);
+        let (spec, messages) = compile(&cache, &YaraLibrarySelection::AllEnabled, &Job::default())?;
+        assert_ne!(effects_before.0.cache_identity(), spec.cache_identity());
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("源文件已变化"))
+        );
+        assert_ne!(
+            effects_before.0.library_sources()[0].sha256,
+            spec.library_sources()[0].sha256
+        );
+        assert!(
+            compile(&cache, &YaraLibrarySelection::AllEnabled, &Job::default())?
+                .1
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_never_follows_cache_directory_or_lock_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real");
+        fs::create_dir(&real)?;
+        let alternate = dir.path().join("alternate");
+        fs::write(real.join(REGISTRY_FILE), br#"{"sets":{}}"#)?;
+        std::os::unix::fs::symlink(&real, &alternate)?;
+        assert!(list(&alternate).is_err());
+        let link_target = dir.path().join("never_open_lock");
+        fs::write(&link_target, "保留")?;
+        std::os::unix::fs::symlink(&link_target, real.join(LOCK_FILE))?;
+        let source = dir.path().join("a.yar");
+        fs::write(&source, RULE)?;
+        let error = add(&real, "sample", &source).unwrap_err();
+        assert!(format!("{error:#}").contains("打开 YARA 规则库锁失败"));
+        assert_eq!(fs::read_to_string(link_target)?, "保留");
+        Ok(())
+    }
+
+    #[test]
+    fn registry_read_is_bounded_even_when_the_stream_keeps_growing() {
+        let mut stream = io::repeat(b' ');
+        let mut consumed = 0;
+        struct Counted<'a>(&'a mut io::Repeat, &'a mut u64);
+        impl io::Read for Counted<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let bytes = self.0.read(buffer)?;
+                *self.1 += bytes as u64;
+                Ok(bytes)
+            }
+        }
+        let result = read_registry(Counted(&mut stream, &mut consumed));
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "YARA 规则库登记超过 16 MiB"
+        );
+        assert_eq!(consumed, MAX_REGISTRY_BYTES + 1);
+    }
+
+    #[test]
+    fn library_row_annotation_respects_cancellation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("sample.yar");
+        fs::write(&file, RULE)?;
+        add(&cache, "default", &file)?;
+        let job = Job::default();
+        let (spec, _) = compile(&cache, &YaraLibrarySelection::AllEnabled, &job)?;
+        let mut image = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut image, b"LIBRARY_SENTINEL")?;
+        let image = crate::image::Image::from_file(image, "synthetic".into())?;
+        let mut result = crate::yara::physical_results(&image, Plugin::LinuxYarascan, &spec, &job)?;
+        result.rows.resize(100_000, result.rows[0].clone());
+        job.cancel.store(true, Ordering::Relaxed);
+        assert!(spec.annotate_library_result(&mut result, &job).is_err());
+        assert_eq!(result.rows[0][1], "same");
+        Ok(())
+    }
+
+    #[test]
+    fn library_include_graph_rule_count_and_result_rewrite_can_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let entry = dir.path().join("a.yar");
+        let image = dir.path().join("image.raw");
+        fs::write(&entry, "include \"shared.inc\"")?;
+        fs::write(dir.path().join("shared.inc"), RULE)?;
+        fs::write(&image, b"LIBRARY_SENTINEL")?;
+        add(&cache, "default", &entry)?;
+        let request = Request {
+            image: &image,
+            symbols: dir.path(),
+            choice: None,
+            plugin: Plugin::LinuxYarascan,
+            cache: &cache,
+            use_cache: true,
+            network: false,
+        };
+        let options = Options {
+            os: analysis::Os::Linux,
+            yara_library: Some(YaraLibrarySelection::AllEnabled),
+            ..Options::default()
+        };
+        for phase in [
+            "正在整理 YARA 规则集 default 的 include 关系",
+            "正在统计已编译的 YARA 规则",
+            "正在整理 YARA 规则库命中",
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let observed = flag.clone();
+            let mut job = Job::new(move |progress| {
+                if progress == phase {
+                    observed.store(true, Ordering::Relaxed);
+                }
+            });
+            job.cancel = flag;
+            let outcome =
+                analysis::analyze(&mut Session::default(), &request, None, &options, &job);
+            assert!(
+                matches!(outcome, Err(error) if error.to_string().contains("任务已取消")),
+                "{phase}"
+            );
+            assert!(
+                !crate::cache::inventory(&cache)?
+                    .iter()
+                    .any(|entry| entry.scope == crate::cache::Scope::Results)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn registration_and_checks_round_trip_without_changing_sources() -> Result<()> {

@@ -582,7 +582,8 @@ fn call(
             } else {
                 None
             };
-            let outcome = zero_tui::analysis::analyze(
+            let output = a.output.as_deref().map(|p| path(root, p));
+            let outcome = zero_tui::analysis::analyze_with_export(
                 session,
                 &linux::Request {
                     image: &path(root, &a.image),
@@ -660,6 +661,7 @@ fn call(
                     maxsize: a.maxsize,
                     unresolved: a.unresolved.unwrap_or(false),
                 },
+                output.as_deref(),
                 job,
             )?;
             match outcome {
@@ -667,10 +669,6 @@ fn call(
                     Ok(json!({"symbol_choices":labels,"needs_symbol_choice":true}))
                 }
                 Outcome::Ready(result) => {
-                    let output = a.output.as_deref().map(|p| path(root, p));
-                    if let Some(output) = &output {
-                        store::export_rows(output, &result, result.rows.iter(), job)?;
-                    }
                     let id = zero_tui::snapshots::Snapshots::insert_shared(snapshots, result, job)?;
                     let mut snapshots = snapshots
                         .lock()
@@ -1140,6 +1138,7 @@ pub fn run() -> Result<()> {
                                 | "zero_symbols"
                                 | "zero_symbols_generate"
                                 | "zero_diagnose"
+                                | "zero_yara_library_check"
                         )
                     );
                 if expensive {

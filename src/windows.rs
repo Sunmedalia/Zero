@@ -329,7 +329,19 @@ impl Windows<'_> {
         r.diagnostics.push(format!("{context}: {error}"));
     }
     pub fn run(&self, p: Plugin, options: &Options, job: &Job) -> Result<Results> {
-        self.run_with_yara(p, options, None, job)
+        if !matches!(p, Plugin::WinYarascan | Plugin::WinVadyarascan) {
+            return self.run_with_yara(p, options, None, job);
+        }
+        let compiled = crate::analysis::validate_and_compile_pattern(
+            p,
+            options,
+            std::path::Path::new(".zero/rust"),
+            job,
+        )?
+        .context("YARA 扫描缺少预编译的规则或字节模式")?;
+        let mut result = self.run_with_yara(p, options, Some(&compiled.spec), job)?;
+        compiled.annotate_result(&mut result);
+        Ok(result)
     }
     pub fn run_with_yara(
         &self,
@@ -416,7 +428,7 @@ impl Windows<'_> {
                 } else {
                     self.process_plugin_with_yara(p, options, Some(spec), job)?
                 };
-                spec.annotate_library_result(&mut result);
+                spec.annotate_library_result(&mut result, job)?;
                 Ok(result)
             }
             // File exports go through run_dump with atomic publishing.
@@ -804,3 +816,60 @@ impl Windows<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod yara_wrapper_tests {
+    use super::*;
+
+    #[test]
+    fn windows_run_keeps_all_legacy_yara_inputs() -> Result<()> {
+        let (mut bytes, isf) = super::tests::fixture();
+        bytes[0x200..0x206].copy_from_slice(b"NEEDLE");
+        let image = super::tests::image(&bytes);
+        let engine = Windows {
+            vm: Memory::new(&image, 0x1000, &isf, None),
+            base: super::tests::K,
+            pdb: PdbIdentity::from_isf(&isf)?,
+        };
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("example.yar");
+        let rule = r#"rule legacy { strings: $a = "NEEDLE" condition: $a }"#;
+        std::fs::write(&file, rule)?;
+        for options in [
+            Options {
+                pattern: Some("NEEDLE".into()),
+                ..Options::default()
+            },
+            Options {
+                yara_file: Some(file),
+                ..Options::default()
+            },
+            Options {
+                yara_rules: Some(rule.into()),
+                ..Options::default()
+            },
+        ] {
+            let job = Job::default();
+            let result = engine.run(Plugin::WinYarascan, &options, &job)?;
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(
+                result.rows[0][1],
+                if options.pattern.is_some() {
+                    "pattern"
+                } else {
+                    "legacy"
+                }
+            );
+            let result = engine.run(
+                Plugin::WinVadyarascan,
+                &Options {
+                    pid: Some(1000),
+                    ..options
+                },
+                &job,
+            )?;
+            assert!(result.rows.is_empty());
+        }
+        Ok(())
+    }
+}

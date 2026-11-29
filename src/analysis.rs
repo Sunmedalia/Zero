@@ -148,23 +148,31 @@ pub fn validate_pattern(plugin: Plugin, options: &Options) -> Result<()> {
 }
 
 fn validate_inputs(plugin: Plugin, options: &Options) -> Result<()> {
-    let yara_inputs = usize::from(options.yara_file.is_some())
-        + usize::from(options.yara_rules.is_some())
-        + usize::from(options.yara_library.is_some());
-    if plugin.is_yara_scan() {
-        ensure!(
-            yara_inputs + usize::from(options.pattern.is_some()) == 1,
-            "YARA 扫描插件必须且只能指定一种输入：--pattern、--yara-file、--yara-rules 或规则库（--yara-library / --yara-set）"
-        );
+    let legacy_rules = options.yara_file.is_some() || options.yara_rules.is_some();
+    if options.yara_library.is_some() {
+        if plugin.is_yara_scan() {
+            ensure!(
+                !legacy_rules && options.pattern.is_none(),
+                "YARA 扫描插件必须且只能指定一种输入：--pattern、--yara-file、--yara-rules 或规则库（--yara-library / --yara-set）"
+            );
+        } else {
+            anyhow::bail!("规则库（--yara-library / --yara-set）仅用于 YARA 扫描插件");
+        }
+    } else if plugin.is_yara_scan() {
+        crate::yara::YaraSpec::validate_inputs(
+            options.pattern.as_deref(),
+            options.yara_file.as_deref(),
+            options.yara_rules.as_deref(),
+        )?;
     } else if plugin.is_regex_scan() {
         ensure!(
-            yara_inputs == 0,
-            "--yara-file、--yara-rules 和规则库仅用于 YARA 扫描插件"
+            !legacy_rules,
+            "--yara-file / --yara-rules 仅用于 YARA 扫描插件"
         );
     } else {
         ensure!(
-            yara_inputs == 0 && options.pattern.is_none(),
-            "--pattern、--yara-file、--yara-rules 和规则库仅用于 YARA 或正则扫描插件"
+            !legacy_rules && options.pattern.is_none(),
+            "--pattern / --yara-file / --yara-rules 仅用于 YARA 或正则扫描插件"
         );
     }
     Ok(())
@@ -178,8 +186,12 @@ pub(crate) struct CompiledYaraScan {
 impl CompiledYaraScan {
     pub(crate) fn annotate(&self, outcome: &mut Outcome) {
         if let Outcome::Ready(result) = outcome {
-            result.diagnostics.extend(self.diagnostics.iter().cloned());
+            self.annotate_result(result);
         }
+    }
+
+    pub(crate) fn annotate_result(&self, result: &mut crate::store::Results) {
+        result.diagnostics.extend(self.diagnostics.iter().cloned());
     }
 }
 
@@ -221,6 +233,18 @@ pub fn analyze(
     options: &Options,
     job: &Job,
 ) -> Result<Outcome> {
+    analyze_with_export(session, request, dump, options, None, job)
+}
+
+/// Run an analysis and export its final rows after checking the exact rule source snapshot.
+pub fn analyze_with_export(
+    session: &mut Session,
+    request: &Request<'_>,
+    dump: Option<&DumpOptions>,
+    options: &Options,
+    output: Option<&std::path::Path>,
+    job: &Job,
+) -> Result<Outcome> {
     options.pe.validate(request.plugin)?;
     ensure!(
         options.min_length.is_none() || request.plugin == Plugin::WinTruecryptPassphrase,
@@ -241,8 +265,22 @@ pub fn analyze(
         options.strings_file.is_some() == (request.plugin == Plugin::WinStrings),
         "windows.strings.Strings 需要 strings-file；其他插件不接受该参数"
     );
+    if let Some(output) = output {
+        crate::yara_library::validate_export(output, request.cache, &[], job)?;
+    }
     let compiled_yara = validate_and_compile_pattern(request.plugin, options, request.cache, job)?;
     let yara_spec = compiled_yara.as_ref().map(|compiled| &compiled.spec);
+    let finish = |mut outcome: Outcome| -> Result<Outcome> {
+        if let Some(compiled) = &compiled_yara {
+            compiled.annotate(&mut outcome);
+        }
+        if let (Some(output), Outcome::Ready(result)) = (output, &outcome) {
+            let sources = yara_spec.map_or(&[][..], crate::yara::YaraSpec::library_sources);
+            crate::yara_library::validate_export(output, request.cache, sources, job)?;
+            crate::store::export_rows(output, result, result.rows.iter(), job)?;
+        }
+        Ok(outcome)
+    };
     ensure!(options.pids.len() <= 4096, "PID 列表超过 4096 项");
     ensure!(
         options.pids.is_empty() || request.plugin.accepts_pid_list(),
@@ -394,12 +432,7 @@ pub fn analyze(
             request.plugin.is_windows(),
             "Windows 镜像请使用 windows.* 插件"
         );
-        let mut outcome =
-            session.analyze_windows(&image, request, dump, options, yara_spec, job)?;
-        if let Some(compiled) = &compiled_yara {
-            compiled.annotate(&mut outcome);
-        }
-        return Ok(outcome);
+        return finish(session.analyze_windows(&image, request, dump, options, yara_spec, job)?);
     }
     ensure!(
         !request.plugin.is_windows(),
@@ -419,12 +452,9 @@ pub fn analyze(
         options.pagefiles.is_empty() && options.swapfile.is_none(),
         "分页附件仅用于 Windows 镜像"
     );
-    let mut outcome =
+    let outcome =
         session.analyze_linux_options(request, dump, pattern.as_ref(), yara_spec, options, job)?;
-    if let Some(compiled) = &compiled_yara {
-        compiled.annotate(&mut outcome);
-    }
-    Ok(match outcome {
+    finish(match outcome {
         Outcome::Ready(mut r) => {
             if let Some(pid) = options.pid
                 && !request.plugin.accepts_pid_list()
@@ -455,6 +485,39 @@ pub fn plugins(os: Os) -> impl Iterator<Item = &'static Descriptor> {
 mod pe_query_tests {
     use super::*;
     #[test]
+    fn legacy_yara_validation_keeps_original_error_messages() {
+        let legacy = "YARA 扫描插件必须且只能指定 --pattern、--yara-file 或 --yara-rules 之一";
+        let none = Options::default();
+        let file = Options {
+            yara_file: Some("example.yar".into()),
+            ..Options::default()
+        };
+        let several = Options {
+            pattern: Some("needle".into()),
+            ..file.clone()
+        };
+        for (plugin, options, expected) in [
+            (Plugin::LinuxYarascan, &none, legacy),
+            (Plugin::WinVadyarascan, &several, legacy),
+            (
+                Plugin::VmaRegExScan,
+                &file,
+                "--yara-file / --yara-rules 仅用于 YARA 扫描插件",
+            ),
+            (
+                Plugin::Banners,
+                &file,
+                "--pattern / --yara-file / --yara-rules 仅用于 YARA 或正则扫描插件",
+            ),
+        ] {
+            assert_eq!(
+                validate_inputs(plugin, options).unwrap_err().to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn yara_inputs_are_four_way_exclusive() {
         for flags in 0_u8..16 {
             let options = Options {
@@ -467,7 +530,7 @@ mod pe_query_tests {
             let result = validate_inputs(Plugin::LinuxYarascan, &options);
             assert_eq!(result.is_ok(), flags.count_ones() == 1, "{flags:04b}");
             if let Err(error) = result {
-                assert!(error.to_string().contains("--yara-library"));
+                assert_eq!(error.to_string().contains("--yara-library"), flags & 8 != 0);
             }
             assert_eq!(
                 validate_inputs(Plugin::VmaRegExScan, &options).is_ok(),

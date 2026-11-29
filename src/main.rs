@@ -98,17 +98,6 @@ struct Cli {
     /// Inline YARA rule source text for linux.yarascan / windows.yarascan / linux.vmayarascan / windows.vadyarascan.
     #[arg(help_heading = "Scan plugins", long = "yara-rules", global = true)]
     yara_rules: Option<String>,
-    /// 使用规则库中全部已启用的 YARA 规则集。
-    #[arg(
-        help_heading = "Scan plugins",
-        long,
-        global = true,
-        conflicts_with = "yara_set"
-    )]
-    yara_library: bool,
-    /// 使用指定的已启用 YARA 规则集，可重复指定。
-    #[arg(help_heading = "Scan plugins", long, global = true)]
-    yara_set: Vec<String>,
     /// Local strings output with decimal physical offsets (windows.strings).
     #[arg(help_heading = "Scan plugins", long, global = true)]
     strings_file: Option<PathBuf>,
@@ -385,6 +374,12 @@ enum Command {
         plugin: Plugin,
         #[arg(long)]
         output: PathBuf,
+        /// 使用规则库中全部已启用的 YARA 规则集。
+        #[arg(long)]
+        yara_library: bool,
+        /// 使用指定的已启用 YARA 规则集，可重复指定。
+        #[arg(long)]
+        yara_set: Vec<String>,
         /// Exact candidate label printed when more than one ISF matches.
         #[arg(long)]
         symbol_choice: Option<String>,
@@ -485,10 +480,6 @@ fn run_yara_command(cache: &std::path::Path, action: &YaraAction, json: bool) ->
 
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
-    anyhow::ensure!(
-        !cli.yara_library || cli.yara_set.is_empty(),
-        "--yara-library 与 --yara-set 互斥"
-    );
     if matches!(cli.command, Some(Command::Mcp)) {
         return mcp::run();
     }
@@ -885,18 +876,32 @@ fn main() -> Result<()> {
             dump_dir,
             start,
             end,
-        }) => Some((
-            image,
-            symbols,
-            plugin,
-            output,
-            symbol_choice,
-            no_cache,
-            pid,
-            dump_dir,
-            start,
-            end,
-        )),
+            yara_library,
+            yara_set,
+        }) => {
+            anyhow::ensure!(
+                !yara_library || yara_set.is_empty(),
+                "--yara-library 与 --yara-set 互斥"
+            );
+            let selection = if yara_library {
+                Some(YaraLibrarySelection::AllEnabled)
+            } else {
+                (!yara_set.is_empty()).then_some(YaraLibrarySelection::Named(yara_set))
+            };
+            Some((
+                image,
+                symbols,
+                plugin,
+                output,
+                symbol_choice,
+                no_cache,
+                pid,
+                dump_dir,
+                start,
+                end,
+                selection,
+            ))
+        }
         Some(Command::Dump {
             image,
             symbols,
@@ -918,6 +923,7 @@ fn main() -> Result<()> {
             Some(dump_dir),
             start,
             end,
+            None,
         )),
         _ => None,
     };
@@ -932,6 +938,7 @@ fn main() -> Result<()> {
         dump_dir,
         start,
         end,
+        yara_library,
     )) = analysis
     {
         let job = Job::new(|s| eprintln!("{s}"));
@@ -973,6 +980,7 @@ fn main() -> Result<()> {
             None
         };
         let mut options = cli.analysis_options();
+        options.yara_library = yara_library;
         options.pid = if dump.is_some() && !plugin.dump_uses_analysis_pid() {
             None
         } else {
@@ -981,7 +989,7 @@ fn main() -> Result<()> {
         if matches!(plugin, Plugin::LinuxMaps | Plugin::WinVadinfo) {
             options.vma_addresses = std::mem::take(&mut options.pe.addresses);
         }
-        match zero_tui::analysis::analyze(
+        match zero_tui::analysis::analyze_with_export(
             &mut session,
             &linux::Request {
                 image: &image,
@@ -994,6 +1002,7 @@ fn main() -> Result<()> {
             },
             dump.as_ref(),
             &options,
+            Some(&output),
             &job,
         )? {
             Outcome::Choose(labels) => bail!(
@@ -1001,7 +1010,6 @@ fn main() -> Result<()> {
                 labels.join("\n")
             ),
             Outcome::Ready(result) => {
-                store::export_rows(&output, &result, result.rows.iter(), &Job::default())?;
                 if settings.enable_cache
                     && let Err(e) = store::record_export(
                         &cache,
@@ -1065,13 +1073,7 @@ impl Cli {
             pattern: self.pattern.clone(),
             yara_file: self.yara_file.clone(),
             yara_rules: self.yara_rules.clone(),
-            yara_library: if self.yara_library {
-                Some(YaraLibrarySelection::AllEnabled)
-            } else if self.yara_set.is_empty() {
-                None
-            } else {
-                Some(YaraLibrarySelection::Named(self.yara_set.clone()))
-            },
+            yara_library: None,
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
             pids: self.pids.clone(),
@@ -1139,6 +1141,36 @@ fn launch_tui(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    #[test]
+    fn yara_library_switches_are_local_to_analyze() {
+        for args in [
+            vec!["zero", "--yara-library"],
+            vec!["zero", "--yara-set", "example"],
+            vec!["zero", "yara", "list", "--yara-library"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.yarascan",
+            "--output",
+            "hits.json",
+            "--yara-set",
+            "first",
+            "--yara-set",
+            "second",
+        ])
+        .unwrap();
+        assert!(cli.analysis_options().yara_library.is_none());
+        assert!(
+            matches!(cli.command, Some(Command::Analyze { yara_set, .. }) if yara_set == ["first", "second"])
+        );
+    }
+
     #[test]
     fn regex_compatibility_maxsize_accepts_signed_integer_parameters() {
         for size in [

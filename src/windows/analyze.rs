@@ -49,7 +49,7 @@ pub(crate) fn analyze_with_yara(
             return Ok(Outcome::Ready(result));
         }
         let mut result = crate::yara::physical_results(image, request.plugin, spec, job)?;
-        spec.annotate_library_result(&mut result);
+        spec.annotate_library_result(&mut result, job)?;
         if request.use_cache && !image.digest.is_empty() {
             store::save_any(
                 request.cache,
