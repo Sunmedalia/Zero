@@ -21,6 +21,7 @@ use zero_tui::{
     Job, cache,
     linux::{self, Outcome, Plugin},
     store, symbols,
+    yara_library::{self, YaraLibrarySelection},
 };
 
 #[derive(Parser)]
@@ -197,6 +198,22 @@ struct Cli {
     command: Option<Command>,
 }
 #[derive(Subcommand)]
+enum YaraAction {
+    /// 列出已登记的规则集。
+    List,
+    /// 登记本地规则文件或目录并启用规则集。
+    Add { name: String, path: PathBuf },
+    /// 移除规则集的登记信息。
+    Remove { name: String },
+    /// 启用规则集。
+    Enable { name: String },
+    /// 停用规则集。
+    Disable { name: String },
+    /// 编译校验指定规则集或全部规则集。
+    Check { name: Option<String> },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run the newline-delimited JSON-RPC MCP server over stdio.
     Mcp,
@@ -219,6 +236,13 @@ enum Command {
     Cache {
         #[command(subcommand)]
         action: CacheAction,
+    },
+    /// 管理本地 YARA 规则库。
+    Yara {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: YaraAction,
     },
     /// Generate and save exact Linux symbols from debug ELF/config or official packages.
     SymbolsGenerate {
@@ -350,6 +374,12 @@ enum Command {
         plugin: Plugin,
         #[arg(long)]
         output: PathBuf,
+        /// 使用规则库中全部已启用的 YARA 规则集。
+        #[arg(long)]
+        yara_library: bool,
+        /// 使用指定的已启用 YARA 规则集，可重复指定。
+        #[arg(long)]
+        yara_set: Vec<String>,
         /// Exact candidate label printed when more than one ISF matches.
         #[arg(long)]
         symbol_choice: Option<String>,
@@ -385,6 +415,69 @@ enum CacheAction {
         yes: bool,
     },
 }
+fn run_yara_command(cache: &std::path::Path, action: &YaraAction, json: bool) -> Result<()> {
+    use yara_library::*;
+    let sets = match action {
+        YaraAction::List => yara_library_list(cache)?,
+        YaraAction::Add { name, path } => vec![yara_library_add(cache, name, path)?],
+        YaraAction::Remove { name } => vec![yara_library_remove(cache, name)?],
+        YaraAction::Enable { name } => vec![yara_library_set_enabled(cache, name, true)?],
+        YaraAction::Disable { name } => vec![yara_library_set_enabled(cache, name, false)?],
+        YaraAction::Check { name } => yara_library_check(
+            cache,
+            name.as_deref(),
+            &Job::new(|progress| eprintln!("{progress}")),
+        )?,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sets)?);
+    } else if sets.is_empty() {
+        println!("规则库中没有已登记的 YARA 规则集");
+    } else {
+        println!(
+            "名称\t状态\t路径\t添加时间（Unix 秒）\t规则数\t文件数\t编译 SHA-256\t校验时间（Unix 秒）"
+        );
+        for set in &sets {
+            let report = set.last_check.as_ref();
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                set.name,
+                if matches!(action, YaraAction::Remove { .. }) {
+                    "已移除"
+                } else if set.enabled {
+                    "启用"
+                } else {
+                    "停用"
+                },
+                set.path.display(),
+                set.added_at,
+                report
+                    .and_then(|r| r.rule_count)
+                    .map_or("—".into(), |n| n.to_string()),
+                report.map_or("—".into(), |r| r.file_count.to_string()),
+                report.and_then(|r| r.sha256.as_deref()).unwrap_or("—"),
+                report.map_or("—".into(), |r| r.checked_at.to_string()),
+            );
+            if let Some(report) = report {
+                if let Some(error) = &report.error {
+                    println!("  校验错误：{error}");
+                }
+                for warning in &report.warnings {
+                    println!("  校验警告：{warning}");
+                }
+            }
+        }
+    }
+    if matches!(action, YaraAction::Check { .. }) {
+        anyhow::ensure!(
+            sets.iter()
+                .all(|set| set.last_check.as_ref().is_some_and(|r| r.error.is_none())),
+            "部分 YARA 规则集校验失败"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
     if matches!(cli.command, Some(Command::Mcp)) {
@@ -422,6 +515,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cache = PathBuf::from(".zero/rust");
+    if let Some(Command::Yara { json, action }) = &cli.command {
+        return run_yara_command(&cache, action, *json);
+    }
     if let Some(Command::Cache { action }) = &cli.command {
         match action {
             CacheAction::List => println!(
@@ -480,6 +576,7 @@ fn main() -> Result<()> {
             &job,
         )?;
         if let Some(path) = output {
+            store::validate_export_destination(path, &job)?;
             report.export(path, &job)?;
             eprintln!("诊断报告已导出: {}", path.display());
         } else {
@@ -780,18 +877,32 @@ fn main() -> Result<()> {
             dump_dir,
             start,
             end,
-        }) => Some((
-            image,
-            symbols,
-            plugin,
-            output,
-            symbol_choice,
-            no_cache,
-            pid,
-            dump_dir,
-            start,
-            end,
-        )),
+            yara_library,
+            yara_set,
+        }) => {
+            anyhow::ensure!(
+                !yara_library || yara_set.is_empty(),
+                "--yara-library 与 --yara-set 互斥"
+            );
+            let selection = if yara_library {
+                Some(YaraLibrarySelection::AllEnabled)
+            } else {
+                (!yara_set.is_empty()).then_some(YaraLibrarySelection::Named(yara_set))
+            };
+            Some((
+                image,
+                symbols,
+                plugin,
+                output,
+                symbol_choice,
+                no_cache,
+                pid,
+                dump_dir,
+                start,
+                end,
+                selection,
+            ))
+        }
         Some(Command::Dump {
             image,
             symbols,
@@ -813,6 +924,7 @@ fn main() -> Result<()> {
             Some(dump_dir),
             start,
             end,
+            None,
         )),
         _ => None,
     };
@@ -827,6 +939,7 @@ fn main() -> Result<()> {
         dump_dir,
         start,
         end,
+        yara_library,
     )) = analysis
     {
         let job = Job::new(|s| eprintln!("{s}"));
@@ -868,6 +981,7 @@ fn main() -> Result<()> {
             None
         };
         let mut options = cli.analysis_options();
+        options.yara_library = yara_library;
         options.pid = if dump.is_some() && !plugin.dump_uses_analysis_pid() {
             None
         } else {
@@ -876,7 +990,7 @@ fn main() -> Result<()> {
         if matches!(plugin, Plugin::LinuxMaps | Plugin::WinVadinfo) {
             options.vma_addresses = std::mem::take(&mut options.pe.addresses);
         }
-        match zero_tui::analysis::analyze(
+        match zero_tui::analysis::analyze_with_export(
             &mut session,
             &linux::Request {
                 image: &image,
@@ -889,6 +1003,7 @@ fn main() -> Result<()> {
             },
             dump.as_ref(),
             &options,
+            Some(&output),
             &job,
         )? {
             Outcome::Choose(labels) => bail!(
@@ -896,7 +1011,6 @@ fn main() -> Result<()> {
                 labels.join("\n")
             ),
             Outcome::Ready(result) => {
-                store::export_rows(&output, &result, result.rows.iter(), &Job::default())?;
                 if settings.enable_cache
                     && let Err(e) = store::record_export(
                         &cache,
@@ -960,6 +1074,7 @@ impl Cli {
             pattern: self.pattern.clone(),
             yara_file: self.yara_file.clone(),
             yara_rules: self.yara_rules.clone(),
+            yara_library: None,
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
             pids: self.pids.clone(),
@@ -1027,6 +1142,36 @@ fn launch_tui(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    #[test]
+    fn yara_library_switches_are_local_to_analyze() {
+        for args in [
+            vec!["zero", "--yara-library"],
+            vec!["zero", "--yara-set", "example"],
+            vec!["zero", "yara", "list", "--yara-library"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.yarascan",
+            "--output",
+            "hits.json",
+            "--yara-set",
+            "first",
+            "--yara-set",
+            "second",
+        ])
+        .unwrap();
+        assert!(cli.analysis_options().yara_library.is_none());
+        assert!(
+            matches!(cli.command, Some(Command::Analyze { yara_set, .. }) if yara_set == ["first", "second"])
+        );
+    }
+
     #[test]
     fn regex_compatibility_maxsize_accepts_signed_integer_parameters() {
         for size in [

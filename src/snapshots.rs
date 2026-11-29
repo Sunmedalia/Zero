@@ -26,10 +26,12 @@ struct Snapshot {
     total: usize,
     bytes: usize,
     touched: Instant,
+    yara_sources: Vec<crate::yara_library::SourceFingerprint>,
 }
 impl Snapshot {
     fn prepare(
         result: Results,
+        yara_sources: Vec<crate::yara_library::SourceFingerprint>,
         memory_remaining: usize,
         directory: &Path,
         job: &Job,
@@ -56,6 +58,7 @@ impl Snapshot {
             disk: None,
             bytes,
             touched: Instant::now(),
+            yara_sources,
         };
         if bytes > memory_remaining {
             job.report("结果快照落盘");
@@ -129,8 +132,13 @@ impl Snapshots {
     pub fn insert(&mut self, result: Results, job: &Job) -> Result<String> {
         self.expire();
         job.check()?;
-        let snapshot =
-            Snapshot::prepare(result, self.memory_remaining(), self.directory.path(), job)?;
+        let snapshot = Snapshot::prepare(
+            result,
+            Vec::new(),
+            self.memory_remaining(),
+            self.directory.path(),
+            job,
+        )?;
         self.commit(snapshot, job)
     }
     fn memory_remaining(&self) -> usize {
@@ -147,12 +155,21 @@ impl Snapshots {
         result: Results,
         job: &Job,
     ) -> Result<String> {
+        Self::insert_shared_with_sources(shared, result, Vec::new(), job)
+    }
+
+    pub fn insert_shared_with_sources(
+        shared: &std::sync::Mutex<Self>,
+        result: Results,
+        yara_sources: Vec<crate::yara_library::SourceFingerprint>,
+        job: &Job,
+    ) -> Result<String> {
         let (remaining, directory) = {
             let mut store = shared.lock().map_err(|_| anyhow::anyhow!("快照锁不可用"))?;
             store.expire();
             (store.memory_remaining(), store.directory.path().to_owned())
         };
-        let snapshot = Snapshot::prepare(result, remaining, &directory, job)?;
+        let snapshot = Snapshot::prepare(result, yara_sources, remaining, &directory, job)?;
         shared
             .lock()
             .map_err(|_| anyhow::anyhow!("快照锁不可用"))?
@@ -202,6 +219,7 @@ impl Snapshots {
             .context("result_id 已过期、被淘汰或不属于此服务；请重新执行 zero_analyze")?;
         snapshot.touched = Instant::now();
         if let Some(output) = output {
+            crate::yara_library::validate_source_export(output, &snapshot.yara_sources, job)?;
             if let Some(disk) = &snapshot.disk {
                 store::export_fallible(
                     output,
