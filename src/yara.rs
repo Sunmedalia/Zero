@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -268,10 +268,7 @@ impl YaraSpec {
                 let mut scanner = yara_x::Scanner::new(&compiled.rules);
                 scanner.set_timeout(CHUNK_TIMEOUT);
                 scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
-                YaraScanner::Rules {
-                    scanner,
-                    scratch: Vec::new(),
-                }
+                YaraScanner::Rules(scanner)
             }
         }
     }
@@ -287,15 +284,14 @@ fn rules_digest(rules: &yara_x::Rules) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Reusable scanner state so a single `yara_x::Scanner` instance and scratch
-/// buffer are shared across all chunks, segments, VMAs, and VADs in one run.
+/// Reusable scanner state so a single `yara_x::Scanner` instance is shared
+/// across all chunks, segments, VMAs, and VADs in one analysis run.
 pub enum YaraScanner<'a> {
     Pattern(&'a Pattern),
-    Rules {
-        scanner: yara_x::Scanner<'a>,
-        scratch: Vec<u8>,
-    },
+    Rules(yara_x::Scanner<'a>),
 }
+
+type SeenKey<'r> = (u64, &'r str, &'r str, &'r str);
 
 impl<'r> YaraScanner<'r> {
     #[allow(clippy::too_many_arguments)]
@@ -306,7 +302,7 @@ impl<'r> YaraScanner<'r> {
         accept_start_below: Option<usize>,
         limit: usize,
         job: &Job,
-        seen: &mut SeenHits<'r>,
+        seen: &mut HashSet<SeenKey<'r>>,
         out: &mut Vec<YaraHit>,
     ) -> Result<Option<StopReason>> {
         job.check()?;
@@ -318,7 +314,6 @@ impl<'r> YaraScanner<'r> {
         }
         match self {
             Self::Pattern(pattern) => {
-                let mut ids: Option<(u32, u32)> = None;
                 for offset in pattern.find_all(buffer) {
                     if accept_start_below.is_some_and(|bound| offset >= bound) {
                         continue;
@@ -326,18 +321,7 @@ impl<'r> YaraScanner<'r> {
                     let address = base
                         .checked_add(offset as u64)
                         .context("模式命中地址溢出")?;
-                    let (rule_id, comp_id) = match ids {
-                        Some(pair) => pair,
-                        None => {
-                            let pair = (
-                                seen.intern_rule("default", "pattern")?,
-                                seen.intern_component("$pattern")?,
-                            );
-                            ids = Some(pair);
-                            pair
-                        }
-                    };
-                    if !seen.insert(address, rule_id, comp_id) {
+                    if !seen.insert((address, "default", "pattern", "$pattern")) {
                         continue;
                     }
                     if out.len() >= limit {
@@ -353,7 +337,7 @@ impl<'r> YaraScanner<'r> {
                 }
                 Ok(None)
             }
-            Self::Rules { scanner, .. } => {
+            Self::Rules(scanner) => {
                 let results = match scanner.scan(buffer) {
                     Ok(results) => results,
                     Err(yara_x::ScanError::Timeout) => return Ok(Some(StopReason::Timeout)),
@@ -363,12 +347,10 @@ impl<'r> YaraScanner<'r> {
                     job.check()?;
                     let namespace = matched_rule.namespace();
                     let identifier = matched_rule.identifier();
-                    let rule_id = seen.intern_rule(namespace, identifier)?;
                     let mut formatted_rule: Option<String> = None;
                     let mut emitted_pattern = false;
                     for pattern in matched_rule.patterns() {
-                        let component_str = pattern.identifier();
-                        let mut comp_id: Option<u32> = None;
+                        let component = pattern.identifier();
                         for m in pattern.matches() {
                             emitted_pattern = true;
                             let offset = m.range().start;
@@ -378,15 +360,7 @@ impl<'r> YaraScanner<'r> {
                             let address = base
                                 .checked_add(offset as u64)
                                 .context("YARA 命中地址溢出")?;
-                            let cid = match comp_id {
-                                Some(id) => id,
-                                None => {
-                                    let id = seen.intern_component(component_str)?;
-                                    comp_id = Some(id);
-                                    id
-                                }
-                            };
-                            if !seen.insert(address, rule_id, cid) {
+                            if !seen.insert((address, namespace, identifier, component)) {
                                 continue;
                             }
                             if out.len() >= limit {
@@ -403,31 +377,28 @@ impl<'r> YaraScanner<'r> {
                             out.push(YaraHit {
                                 address,
                                 rule,
-                                component: component_str.to_owned(),
+                                component: component.to_owned(),
                                 bytes: buffer.at(offset..stop)?.to_vec(),
                             });
                         }
                     }
-                    if !emitted_pattern {
-                        let cid = seen.intern_component("(condition)")?;
-                        if seen.insert(base, rule_id, cid) {
-                            if out.len() >= limit {
-                                return Ok(Some(StopReason::HitLimit));
-                            }
-                            let rule = if namespace == "default" {
-                                identifier.to_owned()
-                            } else {
-                                formatted_rule
-                                    .unwrap_or_else(|| format!("{namespace}:{identifier}"))
-                            };
-                            let stop = buffer.len().min(CONTEXT);
-                            out.push(YaraHit {
-                                address: base,
-                                rule,
-                                component: "(condition)".to_owned(),
-                                bytes: buffer.at(..stop)?.to_vec(),
-                            });
+                    if !emitted_pattern && seen.insert((base, namespace, identifier, "(condition)"))
+                    {
+                        if out.len() >= limit {
+                            return Ok(Some(StopReason::HitLimit));
                         }
+                        let rule = if namespace == "default" {
+                            identifier.to_owned()
+                        } else {
+                            format!("{namespace}:{identifier}")
+                        };
+                        let stop = buffer.len().min(CONTEXT);
+                        out.push(YaraHit {
+                            address: base,
+                            rule,
+                            component: "(condition)".to_owned(),
+                            bytes: buffer.at(..stop)?.to_vec(),
+                        });
                     }
                 }
                 Ok(None)
@@ -578,7 +549,7 @@ pub fn scan_region_sparse_with_scanner(
                 }),
             })
         }
-        YaraScanner::Rules { .. } => scan_region_rules::<CHUNK, OVERLAP>(
+        YaraScanner::Rules(_) => scan_region_rules::<CHUNK, OVERLAP>(
             scanner,
             start,
             end,
@@ -591,44 +562,9 @@ pub fn scan_region_sparse_with_scanner(
     }
 }
 
-const MAX_REGION_BATCH_PAGES: usize = 128;
-
 #[allow(clippy::too_many_arguments)]
 fn scan_region_rules<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     scanner: &mut YaraScanner<'r>,
-    start: u64,
-    end: u64,
-    budget: &mut u64,
-    limit: usize,
-    job: &Job,
-    read: impl FnMut(u64, &mut [u8]) -> Result<()>,
-    skip_absent: impl FnMut(u64, u64) -> Option<u64>,
-) -> Result<RegionScan> {
-    let mut buffer = match scanner {
-        YaraScanner::Rules { scratch, .. } => std::mem::take(scratch),
-        YaraScanner::Pattern(_) => Vec::new(),
-    };
-    let result = scan_region_rules_inner::<CHUNK_LEN, OVERLAP_LEN>(
-        scanner,
-        &mut buffer,
-        start,
-        end,
-        budget,
-        limit,
-        job,
-        read,
-        skip_absent,
-    );
-    if let YaraScanner::Rules { scratch, .. } = scanner {
-        *scratch = buffer;
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_region_rules_inner<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
-    scanner: &mut YaraScanner<'r>,
-    buffer: &mut Vec<u8>,
     start: u64,
     end: u64,
     budget: &mut u64,
@@ -647,102 +583,43 @@ fn scan_region_rules_inner<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>
         return Ok(out);
     }
 
-    let window_len = CHUNK_LEN + OVERLAP_LEN;
-    let mut valid_len = 0usize;
+    let mut buffer = Vec::new();
     let mut base = start;
     let mut page = start & !(PAGE - 1);
     let mut page_buf = [0u8; PAGE_SIZE];
-    let mut seen = SeenHits::<'r>::default();
-    let mut fallback_remaining = 0usize;
+    let mut seen: HashSet<SeenKey<'r>> = HashSet::new();
 
     let flush_tail = |scanner: &mut YaraScanner<'r>,
-                      buffer: &[u8],
-                      valid_len: &mut usize,
-                      base: u64,
-                      seen: &mut SeenHits<'r>,
+                      buffer: &mut Vec<u8>,
+                      base: &mut u64,
+                      seen: &mut HashSet<SeenKey<'r>>,
                       out: &mut RegionScan|
      -> Result<bool> {
-        if *valid_len == 0 {
+        if buffer.is_empty() {
             return Ok(true);
         }
-        let slice = buffer.at(..*valid_len)?;
         if let Some(reason) =
-            scanner.scan_buffer(slice, base, None, limit, job, seen, &mut out.hits)?
+            scanner.scan_buffer(buffer, *base, None, limit, job, seen, &mut out.hits)?
         {
             out.stop_reason = Some(reason);
             return Ok(false);
         }
-        *valid_len = 0;
+        buffer.clear();
         Ok(true)
     };
 
     while page < end {
         job.check()?;
         if *budget < PAGE {
-            flush_tail(scanner, buffer, &mut valid_len, base, &mut seen, &mut out)?;
+            flush_tail(scanner, &mut buffer, &mut base, &mut seen, &mut out)?;
             out.stop_reason.get_or_insert(StopReason::ByteLimit);
             return Ok(out);
         }
-
-        if fallback_remaining == 0 && page >= start {
-            let full_pages_left =
-                usize::try_from(end.saturating_sub(page) / PAGE).unwrap_or(usize::MAX);
-            let budget_pages = usize::try_from(*budget / PAGE).unwrap_or(usize::MAX);
-            let space_pages = window_len.saturating_sub(valid_len) / PAGE_SIZE;
-            let batch_pages = full_pages_left
-                .min(budget_pages)
-                .min(space_pages)
-                .min(MAX_REGION_BATCH_PAGES);
-            if batch_pages > 1 {
-                let batch_bytes = batch_pages
-                    .checked_mul(PAGE_SIZE)
-                    .context("批量读取长度溢出")?;
-                let new_len = valid_len
-                    .checked_add(batch_bytes)
-                    .context("扫描缓冲大小溢出")?;
-                if buffer.len() < new_len {
-                    buffer.resize(new_len, 0);
-                }
-                let batch_result = read(page, buffer.at_mut(valid_len..new_len)?);
-                job.check()?;
-                if batch_result.is_ok() {
-                    let batch_u64 = batch_bytes as u64;
-                    *budget -= batch_u64;
-                    if valid_len == 0 {
-                        base = page;
-                    }
-                    valid_len = new_len;
-                    while valid_len >= window_len {
-                        let window = buffer.at(..window_len)?;
-                        if let Some(reason) = scanner.scan_buffer(
-                            window,
-                            base,
-                            Some(CHUNK_LEN),
-                            limit,
-                            job,
-                            &mut seen,
-                            &mut out.hits,
-                        )? {
-                            out.stop_reason = Some(reason);
-                            return Ok(out);
-                        }
-                        buffer.copy_within(CHUNK_LEN..valid_len, 0);
-                        valid_len -= CHUNK_LEN;
-                        base = base.checked_add(CHUNK_LEN as u64).context("扫描地址溢出")?;
-                    }
-                    page = page.saturating_add(batch_u64);
-                    continue;
-                }
-                fallback_remaining = batch_pages;
-            }
-        }
-
         let result = read(page, &mut page_buf);
         job.check()?;
         let next_page = page.saturating_add(PAGE);
         if result.is_err() {
-            fallback_remaining = 0;
-            if !flush_tail(scanner, buffer, &mut valid_len, base, &mut seen, &mut out)? {
+            if !flush_tail(scanner, &mut buffer, &mut base, &mut seen, &mut out)? {
                 return Ok(out);
             }
             if let Some(skip_to) = skip_absent(page, end).filter(|&skip_to| skip_to > next_page) {
@@ -756,25 +633,16 @@ fn scan_region_rules_inner<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>
             base = page.max(start);
             continue;
         }
-        fallback_remaining = fallback_remaining.saturating_sub(1);
         *budget -= PAGE;
         let slice_start = usize::try_from(start.saturating_sub(page))?;
         let slice_end = usize::try_from(end.min(next_page).saturating_sub(page))?;
-        let slice = page_buf.at(slice_start..slice_end)?;
-        if valid_len == 0 {
+        if buffer.is_empty() {
             base = page + slice_start as u64;
         }
-        let new_len = valid_len
-            .checked_add(slice.len())
-            .context("扫描缓冲大小溢出")?;
-        if buffer.len() < new_len {
-            buffer.resize(new_len, 0);
-        }
-        buffer.at_mut(valid_len..new_len)?.copy_from_slice(slice);
-        valid_len = new_len;
+        buffer.extend_from_slice(page_buf.at(slice_start..slice_end)?);
 
-        while valid_len >= window_len {
-            let window = buffer.at(..window_len)?;
+        while buffer.len() >= CHUNK_LEN + OVERLAP_LEN {
+            let window = buffer.at(..CHUNK_LEN + OVERLAP_LEN)?;
             if let Some(reason) = scanner.scan_buffer(
                 window,
                 base,
@@ -787,47 +655,15 @@ fn scan_region_rules_inner<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>
                 out.stop_reason = Some(reason);
                 return Ok(out);
             }
-            buffer.copy_within(CHUNK_LEN..valid_len, 0);
-            valid_len -= CHUNK_LEN;
+            buffer.drain(..CHUNK_LEN);
             base = base.checked_add(CHUNK_LEN as u64).context("扫描地址溢出")?;
         }
         page = next_page;
     }
 
-    flush_tail(scanner, buffer, &mut valid_len, base, &mut seen, &mut out)?;
+    flush_tail(scanner, &mut buffer, &mut base, &mut seen, &mut out)?;
     job.check()?;
     Ok(out)
-}
-
-#[derive(Default)]
-struct SeenHits<'r> {
-    rules: HashMap<(&'r str, &'r str), u32>,
-    components: HashMap<&'r str, u32>,
-    entries: HashSet<(u64, u32, u32)>,
-}
-
-impl<'r> SeenHits<'r> {
-    fn intern_rule(&mut self, namespace: &'r str, identifier: &'r str) -> Result<u32> {
-        if let Some(&id) = self.rules.get(&(namespace, identifier)) {
-            return Ok(id);
-        }
-        let id = u32::try_from(self.rules.len()).context("YARA 规则索引溢出")?;
-        self.rules.insert((namespace, identifier), id);
-        Ok(id)
-    }
-
-    fn intern_component(&mut self, component: &'r str) -> Result<u32> {
-        if let Some(&id) = self.components.get(component) {
-            return Ok(id);
-        }
-        let id = u32::try_from(self.components.len()).context("YARA 模式索引溢出")?;
-        self.components.insert(component, id);
-        Ok(id)
-    }
-
-    fn insert(&mut self, address: u64, rule_id: u32, component_id: u32) -> bool {
-        self.entries.insert((address, rule_id, component_id))
-    }
 }
 
 /// Scan every captured physical segment of `image` with `spec`.
@@ -877,33 +713,29 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
         }
     }
 
-    let window_len = CHUNK_LEN + OVERLAP_LEN;
     let mut hits = Vec::new();
-    let mut scanner = spec.scanner();
-    let mut seen = SeenHits::default();
+    let mut seen: HashSet<SeenKey<'r>> = HashSet::new();
     let mut buffer = Vec::new();
-    let mut valid_len = 0usize;
     let mut base = 0u64;
     let mut previous_end = None;
     let mut reported = 0u64;
+    let mut scanner = spec.scanner();
 
     let flush_tail = |scanner: &mut YaraScanner<'r>,
-                      buffer: &[u8],
-                      valid_len: &mut usize,
+                      buffer: &mut Vec<u8>,
                       base: u64,
-                      seen: &mut SeenHits<'r>,
+                      seen: &mut HashSet<SeenKey<'r>>,
                       hits: &mut Vec<YaraHit>,
                       coverage: &mut PhysicalCoverage|
      -> Result<bool> {
-        if *valid_len == 0 {
+        if buffer.is_empty() {
             return Ok(true);
         }
-        let slice = buffer.at(..*valid_len)?;
-        if let Some(reason) = scanner.scan_buffer(slice, base, None, limit, job, seen, hits)? {
+        if let Some(reason) = scanner.scan_buffer(buffer, base, None, limit, job, seen, hits)? {
             coverage.stop_reason = Some(reason.diagnostic());
             return Ok(false);
         }
-        *valid_len = 0;
+        buffer.clear();
         Ok(true)
     };
 
@@ -911,8 +743,7 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
         if previous_end != Some(segment.start) {
             if !flush_tail(
                 &mut scanner,
-                &buffer,
-                &mut valid_len,
+                &mut buffer,
                 base,
                 &mut seen,
                 &mut hits,
@@ -925,17 +756,18 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
         let mut position = segment.start;
         while position < segment.end {
             job.check()?;
-            let want = window_len.saturating_sub(valid_len).max(1);
+            let want = (CHUNK_LEN + OVERLAP_LEN)
+                .saturating_sub(buffer.len())
+                .max(1);
             let count = usize::try_from((segment.end - position).min(want as u64))?;
-            if valid_len == 0 {
+            if buffer.is_empty() {
                 base = position;
             }
-            let new_len = valid_len.checked_add(count).context("物理扫描缓冲溢出")?;
-            if buffer.len() < new_len {
-                buffer.resize(new_len, 0);
-            }
-            if let Err(error) = image.read(position, buffer.at_mut(valid_len..new_len)?) {
+            let prev_len = buffer.len();
+            buffer.resize(prev_len + count, 0);
+            if let Err(error) = image.read(position, buffer.at_mut(prev_len..)?) {
                 job.check()?;
+                buffer.truncate(prev_len);
                 coverage.read_failures += 1;
                 if coverage.first_read_failure.is_none() {
                     coverage.first_read_failure = Some(format!(
@@ -945,8 +777,7 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
                 }
                 if !flush_tail(
                     &mut scanner,
-                    &buffer,
-                    &mut valid_len,
+                    &mut buffer,
                     base,
                     &mut seen,
                     &mut hits,
@@ -958,12 +789,11 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
                 base = position;
                 continue;
             }
-            valid_len = new_len;
             coverage.scanned_bytes += count as u64;
             position += count as u64;
 
-            while valid_len >= window_len {
-                let window = buffer.at(..window_len)?;
+            while buffer.len() >= CHUNK_LEN + OVERLAP_LEN {
+                let window = buffer.at(..CHUNK_LEN + OVERLAP_LEN)?;
                 if let Some(reason) = scanner.scan_buffer(
                     window,
                     base,
@@ -976,8 +806,7 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
                     coverage.stop_reason = Some(reason.diagnostic());
                     break 'scan;
                 }
-                buffer.copy_within(CHUNK_LEN..valid_len, 0);
-                valid_len -= CHUNK_LEN;
+                buffer.drain(..CHUNK_LEN);
                 base = base
                     .checked_add(CHUNK_LEN as u64)
                     .context("物理扫描地址溢出")?;
@@ -999,8 +828,7 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     if coverage.stop_reason.is_none() {
         flush_tail(
             &mut scanner,
-            &buffer,
-            &mut valid_len,
+            &mut buffer,
             base,
             &mut seen,
             &mut hits,
@@ -1229,15 +1057,8 @@ mod tests {
             100,
             &Job::default(),
             |at, out| {
-                let mut cur = at;
-                let mut dst = out;
-                while !dst.is_empty() {
-                    ensure!(cur != 2 * PAGE, "absent");
-                    let step = dst.len().min(PAGE_SIZE);
-                    dst[..step].copy_from_slice(&memory[cur as usize..cur as usize + step]);
-                    cur += step as u64;
-                    dst = &mut dst[step..];
-                }
+                ensure!(at != 2 * PAGE, "absent");
+                out.copy_from_slice(&memory[at as usize..at as usize + PAGE_SIZE]);
                 Ok(())
             },
         )
@@ -1310,578 +1131,189 @@ mod tests {
         assert_eq!(second.rows[0][1], "sliver_v2");
     }
 
-    // Reference baseline implementations (pre-optimization Vec::drain +
-    // HashSet<(u64, String, String)> + single-page VMA reads) for equivalence tests.
-    fn ref_scan_buffer(
-        scanner: &mut yara_x::Scanner<'_>,
-        buffer: &[u8],
-        base: u64,
-        accept_start_below: Option<usize>,
-        limit: usize,
-        seen: &mut HashSet<(u64, String, String)>,
-        out: &mut Vec<YaraHit>,
-    ) -> Option<StopReason> {
-        if buffer.is_empty() {
-            return None;
-        }
-        if out.len() >= limit {
-            return Some(StopReason::HitLimit);
-        }
-        let results = scanner.scan(buffer).unwrap();
-        for matched_rule in results.matching_rules() {
-            let rule_name = if matched_rule.namespace() == "default" {
-                matched_rule.identifier().to_owned()
-            } else {
-                format!("{}:{}", matched_rule.namespace(), matched_rule.identifier())
-            };
-            let mut emitted_pattern = false;
-            for pattern in matched_rule.patterns() {
-                let component = pattern.identifier().to_owned();
-                for m in pattern.matches() {
-                    emitted_pattern = true;
-                    let offset = m.range().start;
-                    if accept_start_below.is_some_and(|bound| offset >= bound) {
-                        continue;
-                    }
-                    let address = base + offset as u64;
-                    if !seen.insert((address, rule_name.clone(), component.clone())) {
-                        continue;
-                    }
-                    if out.len() >= limit {
-                        return Some(StopReason::HitLimit);
-                    }
-                    let stop = buffer.len().min(offset + CONTEXT);
-                    out.push(YaraHit {
-                        address,
-                        rule: rule_name.clone(),
-                        component: component.clone(),
-                        bytes: buffer[offset..stop].to_vec(),
-                    });
-                }
-            }
-            if !emitted_pattern {
-                let component = "(condition)".to_owned();
-                if seen.insert((base, rule_name.clone(), component.clone())) {
-                    if out.len() >= limit {
-                        return Some(StopReason::HitLimit);
-                    }
-                    let stop = buffer.len().min(CONTEXT);
-                    out.push(YaraHit {
-                        address: base,
-                        rule: rule_name,
-                        component,
-                        bytes: buffer[..stop].to_vec(),
-                    });
-                }
-            }
-        }
-        None
-    }
+    #[test]
+    fn dedup_cross_chunk_duplicate_hit_emitted_once() {
+        let spec =
+            YaraSpec::from_rules_source(r#"rule dup { strings: $a = "NEEDLE" condition: $a }"#)
+                .unwrap();
+        let mut bytes = vec![0u8; 32];
+        bytes[2..8].copy_from_slice(b"NEEDLE");
+        bytes[14..20].copy_from_slice(b"NEEDLE");
+        bytes[20..26].copy_from_slice(b"NEEDLE");
 
-    fn ref_scan_physical<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
-        image: &Image,
-        spec: &YaraSpec,
-        limit: usize,
-    ) -> PhysicalScan {
-        let YaraSpec::Rules(compiled) = spec else {
-            panic!("expected rules spec");
-        };
-        let mut scanner = yara_x::Scanner::new(&compiled.rules);
-        scanner.set_timeout(CHUNK_TIMEOUT);
-        scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
+        // Chunked physical scan with overlap emits each address once.
+        let image = make_image(&bytes);
+        let scan = scan_physical_impl::<16, 8>(&image, &spec, 100, &Job::default()).unwrap();
+        let summary: Vec<(u64, &str, &str)> = scan
+            .hits
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(2, "dup", "$a"), (14, "dup", "$a"), (20, "dup", "$a")]
+        );
 
-        let mut coverage = PhysicalCoverage {
-            scope: "captured physical segments",
-            captured_segments: image.segments.len(),
-            ..Default::default()
-        };
-        for segment in &image.segments {
-            coverage.captured_bytes += segment.end - segment.start;
-        }
-        for pair in image.segments.windows(2) {
-            let gap = pair[1].start - pair[0].end;
-            if gap > 0 {
-                coverage.gap_count += 1;
-                coverage.gap_bytes += gap;
-            }
-        }
-        let mut hits = Vec::new();
+        // Direct overlapping scan_buffer calls sharing `seen` deduplicate the repeated hit.
+        let mut scanner = spec.scanner();
         let mut seen = HashSet::new();
-        let mut buffer = Vec::new();
-        let mut base = 0u64;
-        let mut previous_end = None;
-
-        'scan: for segment in &image.segments {
-            if previous_end != Some(segment.start) {
-                if !buffer.is_empty() {
-                    if let Some(reason) = ref_scan_buffer(
-                        &mut scanner,
-                        &buffer,
-                        base,
-                        None,
-                        limit,
-                        &mut seen,
-                        &mut hits,
-                    ) {
-                        coverage.stop_reason = Some(reason.diagnostic());
-                        break 'scan;
-                    }
-                    buffer.clear();
-                }
-                base = segment.start;
-            }
-            let mut position = segment.start;
-            while position < segment.end {
-                let want = (CHUNK_LEN + OVERLAP_LEN)
-                    .saturating_sub(buffer.len())
-                    .max(1);
-                let count = usize::try_from((segment.end - position).min(want as u64)).unwrap();
-                if buffer.is_empty() {
-                    base = position;
-                }
-                let prev_len = buffer.len();
-                buffer.resize(prev_len + count, 0);
-                if let Err(error) = image.read(position, &mut buffer[prev_len..]) {
-                    buffer.truncate(prev_len);
-                    coverage.read_failures += 1;
-                    if coverage.first_read_failure.is_none() {
-                        coverage.first_read_failure = Some(format!(
-                            "{position:#x}..{:#x}: {error:#}",
-                            position + count as u64
-                        ));
-                    }
-                    if !buffer.is_empty() {
-                        if let Some(reason) = ref_scan_buffer(
-                            &mut scanner,
-                            &buffer,
-                            base,
-                            None,
-                            limit,
-                            &mut seen,
-                            &mut hits,
-                        ) {
-                            coverage.stop_reason = Some(reason.diagnostic());
-                            break 'scan;
-                        }
-                        buffer.clear();
-                    }
-                    position += count as u64;
-                    base = position;
-                    continue;
-                }
-                coverage.scanned_bytes += count as u64;
-                position += count as u64;
-                while buffer.len() >= CHUNK_LEN + OVERLAP_LEN {
-                    if let Some(reason) = ref_scan_buffer(
-                        &mut scanner,
-                        &buffer[..CHUNK_LEN + OVERLAP_LEN],
-                        base,
-                        Some(CHUNK_LEN),
-                        limit,
-                        &mut seen,
-                        &mut hits,
-                    ) {
-                        coverage.stop_reason = Some(reason.diagnostic());
-                        break 'scan;
-                    }
-                    buffer.drain(..CHUNK_LEN);
-                    base += CHUNK_LEN as u64;
-                }
-            }
-            previous_end = Some(segment.end);
-        }
-        if coverage.stop_reason.is_none()
-            && !buffer.is_empty()
-            && let Some(reason) = ref_scan_buffer(
-                &mut scanner,
-                &buffer,
-                base,
-                None,
-                limit,
-                &mut seen,
-                &mut hits,
-            )
-        {
-            coverage.stop_reason = Some(reason.diagnostic());
-        }
-        coverage.hits = hits.len();
-        PhysicalScan { hits, coverage }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ref_scan_region<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
-        spec: &YaraSpec,
-        start: u64,
-        end: u64,
-        budget: &mut u64,
-        limit: usize,
-        mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
-        mut skip_absent: impl FnMut(u64, u64) -> Option<u64>,
-    ) -> RegionScan {
-        let YaraSpec::Rules(compiled) = spec else {
-            panic!("expected rules spec");
-        };
-        let mut scanner = yara_x::Scanner::new(&compiled.rules);
-        scanner.set_timeout(CHUNK_TIMEOUT);
-        scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
-
-        let mut out = RegionScan::default();
-        if start >= end {
-            return out;
-        }
-        if limit == 0 {
-            out.stop_reason = Some(StopReason::HitLimit);
-            return out;
-        }
-        let mut buffer = Vec::new();
-        let mut base = start;
-        let mut page = start & !(PAGE - 1);
-        let mut page_buf = [0u8; PAGE_SIZE];
-        let mut seen = HashSet::new();
-
-        while page < end {
-            if *budget < PAGE {
-                if !buffer.is_empty() {
-                    if let Some(reason) = ref_scan_buffer(
-                        &mut scanner,
-                        &buffer,
-                        base,
-                        None,
-                        limit,
-                        &mut seen,
-                        &mut out.hits,
-                    ) {
-                        out.stop_reason = Some(reason);
-                    }
-                    buffer.clear();
-                }
-                out.stop_reason.get_or_insert(StopReason::ByteLimit);
-                return out;
-            }
-            let result = read(page, &mut page_buf);
-            let next_page = page.saturating_add(PAGE);
-            if result.is_err() {
-                if !buffer.is_empty() {
-                    if let Some(reason) = ref_scan_buffer(
-                        &mut scanner,
-                        &buffer,
-                        base,
-                        None,
-                        limit,
-                        &mut seen,
-                        &mut out.hits,
-                    ) {
-                        out.stop_reason = Some(reason);
-                        return out;
-                    }
-                    buffer.clear();
-                }
-                if let Some(skip_to) = skip_absent(page, end).filter(|&s| s > next_page) {
-                    let target = skip_to.min(end);
-                    out.unreadable += target.saturating_sub(page).div_ceil(PAGE);
-                    page = target;
-                } else {
-                    out.unreadable += 1;
-                    page = next_page;
-                }
-                base = page.max(start);
-                continue;
-            }
-            *budget -= PAGE;
-            let slice_start = usize::try_from(start.saturating_sub(page)).unwrap();
-            let slice_end = usize::try_from(end.min(next_page).saturating_sub(page)).unwrap();
-            if buffer.is_empty() {
-                base = page + slice_start as u64;
-            }
-            buffer.extend_from_slice(&page_buf[slice_start..slice_end]);
-            while buffer.len() >= CHUNK_LEN + OVERLAP_LEN {
-                if let Some(reason) = ref_scan_buffer(
-                    &mut scanner,
-                    &buffer[..CHUNK_LEN + OVERLAP_LEN],
-                    base,
-                    Some(CHUNK_LEN),
-                    limit,
-                    &mut seen,
-                    &mut out.hits,
-                ) {
-                    out.stop_reason = Some(reason);
-                    return out;
-                }
-                buffer.drain(..CHUNK_LEN);
-                base += CHUNK_LEN as u64;
-            }
-            page = next_page;
-        }
-        if !buffer.is_empty()
-            && let Some(reason) = ref_scan_buffer(
-                &mut scanner,
-                &buffer,
-                base,
-                None,
-                limit,
-                &mut seen,
-                &mut out.hits,
-            )
-        {
-            out.stop_reason = Some(reason);
-        }
-        out
-    }
-
-    fn assert_physical_eq(actual: &PhysicalScan, expected: &PhysicalScan) {
-        assert_eq!(actual.hits, expected.hits);
-        assert_eq!(actual.coverage.scope, expected.coverage.scope);
+        let mut out = Vec::new();
+        let job = Job::default();
         assert_eq!(
-            actual.coverage.captured_segments,
-            expected.coverage.captured_segments
+            scanner
+                .scan_buffer(&bytes[..24], 0, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
         );
         assert_eq!(
-            actual.coverage.captured_bytes,
-            expected.coverage.captured_bytes
+            scanner
+                .scan_buffer(&bytes[12..], 12, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
         );
+        let direct: Vec<(u64, &str, &str)> = out
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
         assert_eq!(
-            actual.coverage.scanned_bytes,
-            expected.coverage.scanned_bytes
+            direct,
+            vec![(2, "dup", "$a"), (14, "dup", "$a"), (20, "dup", "$a")]
         );
-        assert_eq!(actual.coverage.gap_count, expected.coverage.gap_count);
-        assert_eq!(actual.coverage.gap_bytes, expected.coverage.gap_bytes);
-        assert_eq!(
-            actual.coverage.read_failures,
-            expected.coverage.read_failures
-        );
-        assert_eq!(
-            actual.coverage.first_read_failure,
-            expected.coverage.first_read_failure
-        );
-        assert_eq!(actual.coverage.stop_reason, expected.coverage.stop_reason);
-        assert_eq!(actual.coverage.hits, expected.coverage.hits);
     }
 
     #[test]
-    fn physical_equivalence_cross_chunk_overlap_holes_read_failures_and_hit_limit() {
-        let rules = r#"
-            rule r_multi {
-                strings:
-                    $a = "NEEDLE"
-                    $b = "XY"
-                condition:
-                    any of them
-            }
-            rule r_cond_only {
-                condition:
-                    filesize >= 8
-            }
-        "#;
-        let spec = YaraSpec::from_rules_source(rules).unwrap();
+    fn dedup_same_rule_name_across_namespaces_emitted_separately() {
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source(r#"rule shared { strings: $a = "TOKEN" condition: $a }"#)
+            .unwrap();
+        compiler.new_namespace("alt");
+        compiler
+            .add_source(r#"rule shared { strings: $a = "TOKEN" condition: $a }"#)
+            .unwrap();
+        let spec = YaraSpec::Rules(CompiledRules {
+            rules: Arc::new(compiler.build()),
+            source: "test-ns".into(),
+            digest: "test-ns".into(),
+            file_count: 1,
+        });
 
-        // 1. Cross-chunk boundary + overlap-zone hits (must appear exactly once).
-        let mut bytes = vec![b'.'; 64];
-        bytes[0..6].copy_from_slice(b"NEEDLE"); // chunk 0 start
-        bytes[14..20].copy_from_slice(b"NEEDLE"); // crosses CHUNK=16 boundary
-        bytes[17..19].copy_from_slice(b"XY"); // inside overlap [16..24), emitted in chunk 1
-        bytes[22..28].copy_from_slice(b"NEEDLE"); // starts in overlap, crosses into chunk 1
-        bytes[30..36].copy_from_slice(b"NEEDLE"); // crosses CHUNK=32 boundary
-        bytes[58..64].copy_from_slice(b"NEEDLE"); // tail flush
-        let img = make_image(&bytes);
-        for limit in [0, 1, 3, 5, 100] {
-            let actual = scan_physical_impl::<16, 8>(&img, &spec, limit, &Job::default()).unwrap();
-            let expected = ref_scan_physical::<16, 8>(&img, &spec, limit);
-            assert_physical_eq(&actual, &expected);
-        }
-
-        // 2. Contiguous segments (must bridge) + hole segments (must flush, no bridge).
-        let mut seg_bytes = vec![b'.'; 48];
-        seg_bytes[13..19].copy_from_slice(b"NEEDLE"); // bridges seg 0 [0..16) and seg 1 [16..32)
-        seg_bytes[29..35].copy_from_slice(b"NEEDLE"); // split across hole between seg 1 and seg 2
-        seg_bytes[38..44].copy_from_slice(b"NEEDLE"); // inside seg 2
-        let mut seg_img = make_image(&seg_bytes);
-        seg_img.segments = vec![
-            Segment {
-                start: 0x1000,
-                end: 0x1010,
-                file_offset: 0,
-            },
-            Segment {
-                start: 0x1010,
-                end: 0x1020,
-                file_offset: 16,
-            },
-            Segment {
-                start: 0x1030,
-                end: 0x1040,
-                file_offset: 32,
-            },
-        ];
-        let actual = scan_physical_impl::<16, 8>(&seg_img, &spec, 100, &Job::default()).unwrap();
-        let expected = ref_scan_physical::<16, 8>(&seg_img, &spec, 100);
-        assert_physical_eq(&actual, &expected);
-        assert!(actual.hits.iter().any(|h| h.address == 0x100d));
-        assert!(!actual.hits.iter().any(|h| h.address == 0x101d));
-
-        // 3. Read failure mid-segment (file shorter than segment claims).
-        let mut short_img = make_image(b"__NEEDLE________");
-        short_img.segments = vec![Segment {
-            start: 0x2000,
-            end: 0x2040,
-            file_offset: 0,
-        }];
-        let actual = scan_physical_impl::<16, 8>(&short_img, &spec, 100, &Job::default()).unwrap();
-        let expected = ref_scan_physical::<16, 8>(&short_img, &spec, 100);
-        assert_physical_eq(&actual, &expected);
-        assert!(actual.coverage.read_failures > 0);
-        assert!(!actual.coverage.complete());
+        let payload = b"....TOKEN....";
+        let mut scanner = spec.scanner();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let job = Job::default();
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x100, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        // Re-scanning the same buffer with the same `seen` must not duplicate either rule.
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x100, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        let summary: Vec<(u64, &str, &str)> = out
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(0x104, "shared", "$a"), (0x104, "alt:shared", "$a")]
+        );
     }
 
     #[test]
-    fn region_equivalence_batch_fallback_skip_absent_budget_and_unaligned() {
+    fn dedup_condition_only_hits_and_pattern_hits_do_not_collide() {
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source(
+                r#"
+                rule cond_default { condition: filesize > 0 }
+                rule pat_at_base { strings: $a = "HEAD" condition: $a }
+                "#,
+            )
+            .unwrap();
+        compiler.new_namespace("ns");
+        compiler
+            .add_source(r#"rule cond_default { condition: filesize > 0 }"#)
+            .unwrap();
+        let spec = YaraSpec::Rules(CompiledRules {
+            rules: Arc::new(compiler.build()),
+            source: "test-cond".into(),
+            digest: "test-cond".into(),
+            file_count: 1,
+        });
+
+        let payload = b"HEAD_payload";
+        let mut scanner = spec.scanner();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let job = Job::default();
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x2000, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        // Second scan at the same base deduplicates all three entries.
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x2000, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        let summary: Vec<(u64, &str, &str)> = out
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0x2000, "cond_default", "(condition)"),
+                (0x2000, "pat_at_base", "$a"),
+                (0x2000, "ns:cond_default", "(condition)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dedup_hit_limit_truncates_in_deterministic_order() {
         let spec = YaraSpec::from_rules_source(
             r#"
-            rule vma_rule {
-                strings:
-                    $a = "NEEDLE"
-                    $b = "OVERLAP_HIT"
-                condition:
-                    any of them
-            }
+            rule first { strings: $a = "AAAA" condition: $a }
+            rule second { strings: $b = "BBBB" condition: $b }
             "#,
         )
         .unwrap();
+        let mut bytes = vec![0u8; 40];
+        bytes[0..4].copy_from_slice(b"AAAA");
+        bytes[8..12].copy_from_slice(b"BBBB");
+        bytes[16..20].copy_from_slice(b"AAAA");
+        bytes[24..28].copy_from_slice(b"BBBB");
+        let image = make_image(&bytes);
 
-        // 16 pages (64 KiB) with hits across chunk/page boundaries and overlap zones.
-        let total_pages = 16usize;
-        let mut mem = vec![b'.'; total_pages * PAGE_SIZE];
-        // Cross page 0 -> 1
-        mem[PAGE_SIZE - 3..PAGE_SIZE + 3].copy_from_slice(b"NEEDLE");
-        // Cross CHUNK=8192 boundary (page 1 -> 2) and overlap zone [8192..12288)
-        mem[2 * PAGE_SIZE - 2..2 * PAGE_SIZE + 4].copy_from_slice(b"NEEDLE");
-        mem[2 * PAGE_SIZE + 100..2 * PAGE_SIZE + 111].copy_from_slice(b"OVERLAP_HIT");
-        // Hit right before middle-of-batch absent page 5
-        mem[4 * PAGE_SIZE + 4080..4 * PAGE_SIZE + 4086].copy_from_slice(b"NEEDLE");
-        // Split across absent page 5 (must not bridge)
-        mem[5 * PAGE_SIZE - 3..5 * PAGE_SIZE].copy_from_slice(b"NEE");
-        mem[6 * PAGE_SIZE..6 * PAGE_SIZE + 3].copy_from_slice(b"DLE");
-        // Hit in page 9, cross page 10 -> 11, and tail page 15
-        mem[9 * PAGE_SIZE + 50..9 * PAGE_SIZE + 56].copy_from_slice(b"NEEDLE");
-        mem[11 * PAGE_SIZE - 4..11 * PAGE_SIZE + 2].copy_from_slice(b"NEEDLE");
-        mem[15 * PAGE_SIZE + 4000..15 * PAGE_SIZE + 4006].copy_from_slice(b"NEEDLE");
-
-        // Absent pages: 5, 6, 7 (middle of a multi-page batch!) and 13 (single absent page).
-        let is_absent = |p: u64| matches!(p, 5 | 6 | 7 | 13);
-        let read_pages = |at: u64, out: &mut [u8]| -> Result<()> {
-            let mut cur = at;
-            let mut dst = out;
-            while !dst.is_empty() {
-                ensure!(!is_absent(cur / PAGE), "absent page");
-                let step = dst.len().min(PAGE_SIZE - (cur as usize % PAGE_SIZE));
-                let off = usize::try_from(cur)?;
-                dst[..step].copy_from_slice(&mem[off..off + step]);
-                cur += step as u64;
-                dst = &mut dst[step..];
-            }
-            Ok(())
-        };
-        let skip_fn = |at: u64, end: u64| -> Option<u64> {
-            if at == 5 * PAGE {
-                Some((8 * PAGE).min(end))
-            } else {
-                None
-            }
-        };
-
-        // Test combinations of aligned/unaligned ranges, budgets, limits, and skip_absent.
-        let cases = [
-            (0u64, (total_pages as u64) * PAGE, 1 << 20, 100usize, false),
-            (0, (total_pages as u64) * PAGE, 1 << 20, 100, true),
-            (0, (total_pages as u64) * PAGE, 6 * PAGE, 100, true), // ByteLimit mid-region
-            (0, (total_pages as u64) * PAGE, 3 * PAGE, 100, false), // ByteLimit smaller than batch
-            (0, (total_pages as u64) * PAGE, 1 << 20, 3, true),    // HitLimit
-            (0, (total_pages as u64) * PAGE, 1 << 20, 0, false),   // HitLimit = 0
-            (137, (total_pages as u64) * PAGE - 211, 1 << 20, 100, true), // unaligned start & end
-        ];
-        let mut scanner = spec.scanner();
-        for (start, end, init_budget, limit, use_skip) in cases {
-            let mut b_new = init_budget;
-            let mut b_old = init_budget;
-            let actual = if use_skip {
-                scan_region_rules::<8192, 4096>(
-                    &mut scanner,
-                    start,
-                    end,
-                    &mut b_new,
-                    limit,
-                    &Job::default(),
-                    read_pages,
-                    skip_fn,
-                )
-                .unwrap()
-            } else {
-                scan_region_rules::<8192, 4096>(
-                    &mut scanner,
-                    start,
-                    end,
-                    &mut b_new,
-                    limit,
-                    &Job::default(),
-                    read_pages,
-                    |_, _| None,
-                )
-                .unwrap()
-            };
-            let expected = if use_skip {
-                ref_scan_region::<8192, 4096>(
-                    &spec, start, end, &mut b_old, limit, read_pages, skip_fn,
-                )
-            } else {
-                ref_scan_region::<8192, 4096>(
-                    &spec,
-                    start,
-                    end,
-                    &mut b_old,
-                    limit,
-                    read_pages,
-                    |_, _| None,
-                )
-            };
-            assert_eq!(
-                actual, expected,
-                "mismatch for case ({start}, {end}, {init_budget}, {limit}, {use_skip})"
-            );
-            assert_eq!(
-                b_new, b_old,
-                "budget mismatch for case ({start}, {end}, {init_budget}, {limit}, {use_skip})"
-            );
-        }
-
-        // Also verify fallback when a reader rejects multi-page slices (only accepts PAGE_SIZE).
-        let mut b_strict = 1 << 20;
-        let mut b_ref = 1 << 20;
-        let strict = scan_region_rules::<8192, 4096>(
-            &mut scanner,
-            0,
-            (total_pages as u64) * PAGE,
-            &mut b_strict,
-            100,
-            &Job::default(),
-            |at, out| {
-                ensure!(out.len() == PAGE_SIZE, "single-page only");
-                ensure!(!is_absent(at / PAGE), "absent page");
-                let off = usize::try_from(at)?;
-                out.copy_from_slice(&mem[off..off + PAGE_SIZE]);
-                Ok(())
-            },
-            skip_fn,
-        )
-        .unwrap();
-        let expected = ref_scan_region::<8192, 4096>(
-            &spec,
-            0,
-            (total_pages as u64) * PAGE,
-            &mut b_ref,
-            100,
-            read_pages,
-            skip_fn,
+        let limited = scan_physical_impl::<16, 8>(&image, &spec, 2, &Job::default()).unwrap();
+        assert_eq!(
+            limited.coverage.stop_reason.as_deref(),
+            Some(StopReason::HitLimit.diagnostic().as_str())
         );
-        assert_eq!(strict, expected);
-        assert_eq!(b_strict, b_ref);
+        assert_eq!(limited.coverage.hits, 2);
+        let summary: Vec<(u64, &str, &str)> = limited
+            .hits
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(summary, vec![(0, "first", "$a"), (8, "second", "$b")]);
+
+        let zero = scan_physical_impl::<16, 8>(&image, &spec, 0, &Job::default()).unwrap();
+        assert_eq!(
+            zero.coverage.stop_reason.as_deref(),
+            Some(StopReason::HitLimit.diagnostic().as_str())
+        );
+        assert!(zero.hits.is_empty());
     }
 }
