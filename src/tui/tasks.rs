@@ -46,7 +46,8 @@ impl App {
                 .analysis_options
                 .yara_rules
                 .as_ref()
-                .is_none_or(|r| r.trim().is_empty()))
+                .is_none_or(|r| r.trim().is_empty())
+            && self.analysis_options.yara_library.is_none())
             || (self.plugin.is_regex_scan() && self.analysis_options.pattern.is_none())
         {
             self.windows_parameters();
@@ -174,6 +175,7 @@ impl App {
                     | Work::RefreshLookup
                     | Work::Catalog(_, _)
                     | Work::CatalogDownload(_)
+                    | Work::CheckYaraRules(_)
             )
             .then(PathBuf::new)
         });
@@ -385,6 +387,16 @@ impl App {
                     }
 
                     Work::Inventory => context.inventory(&worker_job).map(WorkerEvent::Inventory),
+                    Work::CheckYaraRules(target) => {
+                        let checked = crate::engine_service::yara_library_check(
+                            &cache,
+                            target.as_deref(),
+                            &worker_job,
+                        )?;
+                        let sets = crate::engine_service::yara_library_list(&cache)
+                            .map_err(|err| format!("{err:#}"));
+                        Ok(WorkerEvent::YaraRulesChecked { checked, sets })
+                    }
                     Work::RemoveCache(paths) => {
                         session.clear();
                         cache::remove(&cache, &paths, &worker_job).map(WorkerEvent::Cleared)
@@ -635,7 +647,8 @@ impl App {
             .as_ref()
             .map(|r| r.try_iter().collect())
             .unwrap_or_default();
-        let mut changed = self.drain_cache_query() | self.drain_view() || !events.is_empty();
+        let mut changed = self.drain_cache_query() | self.drain_rules_events() | self.drain_view()
+            || !events.is_empty();
         for event in events {
             let event = match event {
                 WorkerEvent::Tagged(id, version, event) => {
@@ -672,6 +685,10 @@ impl App {
                     self.apply_inventory(inventory);
                     self.status =
                         "缓存已刷新 · Space 勾选 · x 清理 · Delete 删除 · Enter 打开／折叠".into();
+                }
+                WorkerEvent::YaraRulesChecked { checked, sets } => {
+                    self.finish_worker();
+                    self.apply_yara_rules_checked(checked, sets);
                 }
                 WorkerEvent::Opened(path, result) => {
                     self.finish_worker();
@@ -1055,6 +1072,17 @@ impl App {
                             self.results
                                 .insert(result.plugin.clone(), Arc::clone(&result));
                             let active = if let Some(request) = execution {
+                                if request.plugin.is_yara_scan()
+                                    && let Some(selection) = &request.snapshot.options.yara_library
+                                {
+                                    let stamp =
+                                        rules_page::yara_library_stamp(&self.cache, selection);
+                                    self.result_yara_stamps
+                                        .insert(request.key.clone(), stamp.clone());
+                                    self.result_yara_stamps
+                                        .insert(request.plugin.name().into(), stamp);
+                                    self.stale_yara_results.remove(&request.key);
+                                }
                                 self.result_requests
                                     .insert(request.plugin.name().into(), request.parameters);
                                 self.results
@@ -1078,6 +1106,10 @@ impl App {
                                     self.status = match self.page {
                                         Page::Cache => {
                                             "Tab 切换范围/条目 · Enter 打开 · Delete 删除 · x 清理已勾选 · r 刷新"
+                                                .into()
+                                        }
+                                        Page::Rules => {
+                                            "a 导入规则 · Space 启停 · t 校验 · T 全部校验 · Delete 移除 · r 刷新"
                                                 .into()
                                         }
                                         Page::Assets => {
@@ -1140,6 +1172,7 @@ impl App {
         }
         self.finish_worker();
         self.cache_page.detach_query();
+        self.rules_page.detach_workers();
     }
     pub(super) fn finish_worker(&mut self) {
         if let Some(worker) = self.worker.take() {

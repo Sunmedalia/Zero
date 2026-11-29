@@ -23,6 +23,7 @@ pub(super) enum Command {
     KernelDiagnostics,
     PageAssets,
     PageAnalysis,
+    PageRules,
     SystemSelect,
     ToggleOnline,
     Cancel,
@@ -31,6 +32,14 @@ pub(super) enum Command {
     CacheOpen,
     CacheDelete,
     CacheClear,
+    RulesImport,
+    RulesToggle,
+    RulesRemove,
+    RulesCheck,
+    RulesCheckAll,
+    RulesRefresh,
+    RulesCopy,
+    RulesDetail,
     // Image and symbol intake, valid on both pages.
     ImportImage,
     ImportSymbols,
@@ -82,6 +91,7 @@ pub(super) enum Scope {
     Assets,
     Analysis,
     Cache,
+    Rules,
 }
 
 /// Where an action is offered. Zero means "reachable by key only".
@@ -152,6 +162,15 @@ pub(super) fn keywords(command: Command) -> &'static str {
         }
         Command::PageAssets => "assets library resource",
         Command::PageAnalysis => "analysis console",
+        Command::PageRules => "yara rules library 规则库",
+        Command::RulesImport => "yara add import rule rules 导入",
+        Command::RulesToggle => "yara enable disable toggle 启用 停用",
+        Command::RulesRemove => "yara remove delete 移除 删除",
+        Command::RulesCheck => "yara check verify validate 校验",
+        Command::RulesCheckAll => "yara check all verify validate 校验全部",
+        Command::RulesRefresh => "yara rules refresh reload 刷新",
+        Command::RulesCopy => "yara rules copy clipboard 复制",
+        Command::RulesDetail => "yara rules detail error warning 详情",
         Command::SystemSelect => "os system linux windows auto",
         Command::ToggleOnline => "offline online network",
         Command::Cancel => "cancel abort",
@@ -235,6 +254,62 @@ pub(super) const ACTIONS: &[Action] = &[
         Scope::Cache,
         PALETTE | FOOTER,
     ),
+    action(
+        Command::RulesImport,
+        "导入规则 a",
+        KeyCode::Char('a'),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesToggle,
+        "启用／停用 Space",
+        KeyCode::Char(' '),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesCheck,
+        "校验当前 t",
+        KeyCode::Char('t'),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesCheckAll,
+        "校验全部 T",
+        KeyCode::Char('T'),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesRemove,
+        "移除规则 Delete",
+        KeyCode::Delete,
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesRefresh,
+        "刷新 r",
+        KeyCode::Char('r'),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesCopy,
+        "复制详情 C",
+        KeyCode::Char('C'),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
+    action(
+        Command::RulesDetail,
+        "详情弹窗 d",
+        KeyCode::Char('d'),
+        Scope::Rules,
+        PALETTE | FOOTER,
+    ),
     // Global actions, valid on all pages.
     action(
         Command::Quit,
@@ -313,6 +388,13 @@ pub(super) const ACTIONS: &[Action] = &[
         Command::PageAnalysis,
         "打开分析页 2",
         KeyCode::Char('2'),
+        Scope::Anywhere,
+        PALETTE,
+    ),
+    action(
+        Command::PageRules,
+        "打开规则库 4",
+        KeyCode::Char('4'),
         Scope::Anywhere,
         PALETTE,
     ),
@@ -869,6 +951,7 @@ pub(super) fn command_matches(
                     Scope::Assets => page == Page::Assets,
                     Scope::Analysis => page == Page::Analysis,
                     Scope::Cache => page == Page::Cache,
+                    Scope::Rules => page == Page::Rules,
                 }
                 && section.is_none_or(|section| action.sections & section_bit(section) != 0)
                 && action.palette_focus & focus_bit(focus) != 0
@@ -893,6 +976,7 @@ impl Command {
             KeyCode::Char('1') => return Some(Self::PageAssets),
             KeyCode::Char('2') => return Some(Self::PageAnalysis),
             KeyCode::Char('3') | KeyCode::F(4) => return Some(Self::Cache),
+            KeyCode::Char('4') => return Some(Self::PageRules),
             KeyCode::F(8) => return Some(Self::Diagnostics),
             KeyCode::Char('g') if page == Page::Analysis => return Some(Self::GenerateSymbols),
             _ => {}
@@ -906,6 +990,7 @@ impl Command {
                         Scope::Assets => page == Page::Assets,
                         Scope::Analysis => page == Page::Analysis,
                         Scope::Cache => page == Page::Cache,
+                        Scope::Rules => page == Page::Rules,
                     }
             })
             .map(|action| action.command)

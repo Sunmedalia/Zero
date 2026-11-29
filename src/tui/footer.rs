@@ -14,6 +14,13 @@ impl App {
             Focus::Navigation if self.page == Page::Analysis => "插件",
             Focus::Detail => "详情",
             _ if self.page == Page::Assets => self.section.title(),
+            _ if self.page == Page::Rules => {
+                if self.rules_page.detail_focus {
+                    "规则详情"
+                } else {
+                    "规则库"
+                }
+            }
             _ => "内容",
         };
         let status = Rect::new(

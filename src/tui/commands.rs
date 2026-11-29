@@ -287,6 +287,24 @@ impl App {
             Command::Export | Command::Sort | Command::Rows if self.result().is_none() => {
                 Some("尚无结果；先运行插件")
             }
+            Command::RulesCheck | Command::RulesCheckAll if busy => {
+                Some("分析或后台任务执行中，请等待完成或按 Esc 取消后再校验规则")
+            }
+            Command::RulesImport | Command::RulesToggle | Command::RulesRemove
+                if self.rules_page.busy_mutating() =>
+            {
+                Some("规则库操作进行中，请稍候")
+            }
+            Command::RulesToggle
+            | Command::RulesRemove
+            | Command::RulesCheck
+            | Command::RulesCheckAll
+            | Command::RulesCopy
+            | Command::RulesDetail
+                if self.rules_page.sets.is_empty() =>
+            {
+                Some("规则库为空，请先按 a 导入规则集")
+            }
             Command::Run
             | Command::Rerun
             | Command::MatchLocal

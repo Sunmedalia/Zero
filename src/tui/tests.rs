@@ -6,6 +6,7 @@ mod mouse;
 mod parameters;
 mod rendering;
 mod responsiveness;
+mod rules;
 mod symbol_workflows;
 mod system;
 mod workflow;

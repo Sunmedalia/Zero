@@ -16,7 +16,12 @@
 <text x="190.4" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">3</text>
 <text x="207.2" y="58" fill="#b8d8fa" font-weight="700" textLength="16.8" lengthAdjust="spacingAndGlyphs">缓</text>
 <text x="224.0" y="58" fill="#b8d8fa" font-weight="700" textLength="16.8" lengthAdjust="spacingAndGlyphs">存</text>
-<rect x="249.2" y="44" width="714.0" height="18" fill="#151b24"/>
+<rect x="249.2" y="44" width="8.4" height="18" fill="#151b24"/>
+<rect x="257.6" y="44" width="67.2" height="18" fill="#151b24"/>
+<text x="266.0" y="58" fill="#dce3ed" textLength="8.4" lengthAdjust="spacingAndGlyphs">4</text>
+<text x="282.8" y="58" fill="#dce3ed" textLength="16.8" lengthAdjust="spacingAndGlyphs">规</text>
+<text x="299.6" y="58" fill="#dce3ed" textLength="16.8" lengthAdjust="spacingAndGlyphs">则</text>
+<rect x="324.8" y="44" width="638.4" height="18" fill="#151b24"/>
 <rect x="963.2" y="44" width="33.6" height="18" fill="#151b24"/>
 <text x="963.2" y="58" fill="#82b4e8" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">Z</text>
 <text x="971.6" y="58" fill="#82b4e8" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">E</text>

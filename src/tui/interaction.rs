@@ -3,6 +3,26 @@ use crate::bytes::Row as _;
 
 impl App {
     pub(super) fn windows_parameters(&mut self) {
+        let yara_library = if self.plugin.is_yara_scan() {
+            self.refresh_rules_page();
+            let (mode, selected_sets) = match &self.analysis_options.yara_library {
+                None => (YaraLibraryMode::None, Vec::new()),
+                Some(crate::yara_library::YaraLibrarySelection::AllEnabled) => {
+                    (YaraLibraryMode::AllEnabled, Vec::new())
+                }
+                Some(crate::yara_library::YaraLibrarySelection::Named(names)) => {
+                    (YaraLibraryMode::Named, names.clone())
+                }
+            };
+            YaraLibraryForm {
+                mode,
+                available: self.rules_page.sets.clone(),
+                selected_sets,
+                load_error: self.rules_page.error.clone(),
+            }
+        } else {
+            YaraLibraryForm::default()
+        };
         self.dialog = Some(Dialog::WindowsParameters {
             advanced: false,
             fields: Box::new([
@@ -125,7 +145,13 @@ impl App {
                 17
             } else if self.plugin == Plugin::WinPrintkey {
                 0
-            } else if self.plugin.is_yara_scan() || self.plugin.is_regex_scan() {
+            } else if self.plugin.is_yara_scan() {
+                if self.analysis_options.yara_library.is_some() {
+                    YARA_LIB_MODE_FIELD
+                } else {
+                    7
+                }
+            } else if self.plugin.is_regex_scan() {
                 7
             } else if self.plugin == Plugin::LinuxPagecacheFiles {
                 30
@@ -139,6 +165,7 @@ impl App {
             cursor: 0,
             selected: true,
             error: String::new(),
+            yara_library,
         });
     }
     pub(super) fn open_asset_detail(&mut self) {
@@ -316,6 +343,15 @@ impl App {
                 return self
                     .cache_page_key(KeyEvent::new(action_of(command).key, KeyModifiers::NONE));
             }
+            Command::PageRules => self.switch_page(Page::Rules),
+            Command::RulesImport => self.open_rules_import(),
+            Command::RulesToggle => self.rules_toggle_selected(),
+            Command::RulesRemove => self.rules_remove_selected(),
+            Command::RulesCheck => self.rules_check(false),
+            Command::RulesCheckAll => self.rules_check(true),
+            Command::RulesRefresh => self.refresh_rules_page(),
+            Command::RulesCopy => self.rules_copy_selected(),
+            Command::RulesDetail => self.rules_open_detail_dialog(),
             Command::TaskLog => self.open_task_log(),
             Command::History => self.open_history(),
             Command::Diagnostics => self.diagnostics(),
@@ -412,6 +448,7 @@ impl App {
         let base = match kind {
             InputKind::Image | InputKind::ImageDirectory => &self.settings.image_dir,
             InputKind::Symbols | InputKind::SymbolsDirectory => &self.settings.symbols,
+            InputKind::YaraRulePath => ".",
             _ => &self.settings.export_dir,
         };
         let mut root = self.directory(base);
@@ -442,6 +479,47 @@ impl App {
         }
     }
     pub(super) fn accept_path(&mut self, kind: InputKind, path: PathBuf) {
+        if kind == InputKind::YaraRulePath {
+            let display = self.display_path(&path);
+            let mut restored = self
+                .back_dialog
+                .take()
+                .map(|b| *b)
+                .unwrap_or(Dialog::RulesImport {
+                    fields: [String::new(), String::new()],
+                    field: 1,
+                    cursor: 0,
+                    selected: false,
+                    error: String::new(),
+                });
+            if let Dialog::RulesImport {
+                fields,
+                field,
+                cursor,
+                selected,
+                error,
+            } = &mut restored
+            {
+                fields[1] = display;
+                if fields[0].trim().is_empty()
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    let sanitized: String = stem
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !sanitized.is_empty() {
+                        fields[0] = sanitized;
+                    }
+                }
+                *field = 1;
+                *cursor = fields[1].len();
+                *selected = false;
+                error.clear();
+            }
+            self.dialog = Some(restored);
+            return;
+        }
         let kind = if path.is_file() && matches!(kind, InputKind::Image | InputKind::Symbols) {
             match crate::browser::file_kind(&path) {
                 crate::browser::FileKind::Image => InputKind::Image,
@@ -517,6 +595,7 @@ impl App {
             InputKind::ImageDirectory => self.settings.image_dir.clone(),
             InputKind::SymbolsDirectory => self.settings.symbols.clone(),
             InputKind::ExportDirectory => self.settings.export_dir.clone(),
+            InputKind::YaraRulePath => String::new(),
             InputKind::History => store::history_paths(&self.directory(&self.settings.history_dir))
                 .first()
                 .map(|p| p.display().to_string())
@@ -623,7 +702,26 @@ impl App {
                 cursor,
                 selected,
                 ..
-            }) if *field != 6 => {
+            }) if *field != 6 && *field < 34 => {
+                if *selected {
+                    if let Some(text) = fields.get_mut(*field) {
+                        text.clear();
+                    }
+                    *cursor = 0;
+                    *selected = false;
+                }
+                if let Some(text) = fields.get_mut(*field) {
+                    text.insert_str(*cursor, value);
+                }
+                *cursor += value.len();
+            }
+            Some(Dialog::RulesImport {
+                fields,
+                field,
+                cursor,
+                selected,
+                ..
+            }) if *field < 2 => {
                 if *selected {
                     if let Some(text) = fields.get_mut(*field) {
                         text.clear();
@@ -866,6 +964,9 @@ impl App {
         if self.page == Page::Cache {
             return self.cache_page_key(key);
         }
+        if self.page == Page::Rules {
+            return self.rules_page_key(key);
+        }
         // The resource page owns region navigation and every page-scoped
         // command; global bindings are resolved inside `asset_key` through the
         // same `Command` table the analysis page uses.
@@ -1027,7 +1128,13 @@ impl App {
             }
             if matches!(
                 dialog,
-                Dialog::Detail { .. } | Dialog::RemoteDetail { .. } | Dialog::AssetDetail { .. }
+                Dialog::Detail { .. }
+                    | Dialog::RemoteDetail { .. }
+                    | Dialog::AssetDetail { .. }
+                    | Dialog::Files {
+                        kind: InputKind::YaraRulePath,
+                        ..
+                    }
             ) && let Some(back) = self.back_dialog.take()
             {
                 self.dialog = Some(*back);
@@ -1052,6 +1159,7 @@ impl App {
             Dialog::GenerateSymbols { .. } => self.generation_key(dialog, key),
             Dialog::KernelPackages { .. } => self.kernel_packages_key(dialog, key),
             Dialog::WindowsParameters { .. } => self.windows_parameters_key(dialog, key),
+            Dialog::RulesImport { .. } => self.rules_import_key(dialog, key),
             Dialog::Dump { .. } => self.dump_key(dialog, key),
             Dialog::Files { .. } => self.files_key(dialog, key),
             Dialog::Settings { .. } => self.settings_key(dialog, key),

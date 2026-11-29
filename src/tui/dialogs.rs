@@ -92,6 +92,7 @@ impl App {
             Dialog::Detail { .. } => 12,
             Dialog::Dump { .. } => 12,
             Dialog::WindowsParameters { .. } => 18,
+            Dialog::RulesImport { .. } => 11,
             Dialog::GenerateSymbols { .. } => 16,
             Dialog::KernelPackages { .. } => screen.height,
             _ => 10,
@@ -214,6 +215,7 @@ impl App {
                     cursor,
                     selected,
                     error,
+                    yara_library,
                 } => {
                     let labels = [
                         "Hive 地址",
@@ -257,8 +259,104 @@ impl App {
                         "参数按插件保存草稿"
                     })];
                     let mut positions = Vec::new();
-                    for index in self.parameter_fields(*advanced) {
+                    for index in self.parameter_fields_for_dialog(*advanced, yara_library) {
                         if index == 6 {
+                            continue;
+                        }
+                        if index == YARA_LIB_MODE_FIELD {
+                            positions.push((lines.len(), index));
+                            lines.push(Line::styled(
+                                format!(
+                                    "{} YARA 规则库（与模式/文件/源码四选一 · Space 或 ←/→ 切换）",
+                                    if *field == index { "›" } else { " " }
+                                ),
+                                Style::default().fg(color_accent()),
+                            ));
+                            let mode_text = format!(
+                                "{} 不使用  {} 全部已启用  {} 指定规则集",
+                                if yara_library.mode == YaraLibraryMode::None {
+                                    "●"
+                                } else {
+                                    "○"
+                                },
+                                if yara_library.mode == YaraLibraryMode::AllEnabled {
+                                    "●"
+                                } else {
+                                    "○"
+                                },
+                                if yara_library.mode == YaraLibraryMode::Named {
+                                    "●"
+                                } else {
+                                    "○"
+                                },
+                            );
+                            lines.push(Line::styled(
+                                mode_text,
+                                if *field == index {
+                                    Style::default()
+                                        .fg(color_focus())
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(color_text())
+                                },
+                            ));
+                            continue;
+                        }
+                        if index == YARA_LIB_GOTO_RULES_FIELD {
+                            positions.push((lines.len(), index));
+                            let hint = if yara_library.available.is_empty() {
+                                "规则库为空，请先导入规则集"
+                            } else {
+                                "规则库没有已启用的规则集"
+                            };
+                            lines.push(Line::styled(
+                                format!("{} {hint}", if *field == index { "›" } else { " " }),
+                                Style::default().fg(color_warn()),
+                            ));
+                            lines.push(Line::styled(
+                                "[前往规则页导入／管理 · Enter / Ctrl+G]",
+                                if *field == index {
+                                    Style::default()
+                                        .fg(color_focus())
+                                        .bg(color_selected_bg())
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(color_accent())
+                                },
+                            ));
+                            continue;
+                        }
+                        if index >= YARA_LIB_SET_FIELD_BASE {
+                            let set_idx = index - YARA_LIB_SET_FIELD_BASE;
+                            if let Some(set) = yara_library.available.get(set_idx) {
+                                let checked =
+                                    yara_library.selected_sets.iter().any(|n| n == &set.name);
+                                positions.push((lines.len(), index));
+                                let state_tag = if set.enabled {
+                                    "已启用"
+                                } else {
+                                    "已停用"
+                                };
+                                lines.push(Line::styled(
+                                    format!(
+                                        "{} [{}] {} ({state_tag}) · Space 勾选",
+                                        if *field == index { "›" } else { " " },
+                                        if checked { "x" } else { " " },
+                                        escaped(&set.name),
+                                    ),
+                                    if *field == index {
+                                        Style::default().fg(color_focus()).bg(color_selected_bg())
+                                    } else if set.enabled {
+                                        Style::default().fg(color_text())
+                                    } else {
+                                        Style::default().fg(color_muted())
+                                    },
+                                ));
+                                lines.push(Line::styled(
+                                    format!("    {}", escaped(&self.display_path(&set.path))),
+                                    Style::default().fg(color_muted()),
+                                ));
+                            }
                             continue;
                         }
                         positions.push((lines.len(), index));
@@ -324,7 +422,7 @@ impl App {
                             (2u16).min(inner.height.saturating_sub(top)),
                         );
                         self.hits.borrow_mut().dump_fields.push((rect, index));
-                        if index == *field && !selected && row + 1 >= offset {
+                        if index == *field && index < 34 && !selected && row + 1 >= offset {
                             let x = inner.x
                                 + (Span::raw(escaped(fields.get(index).map_or("", |text| {
                                     text.get(..(*cursor).min(text.len())).unwrap_or(text)
@@ -349,6 +447,89 @@ impl App {
                             .borrow_mut()
                             .buttons
                             .push((Rect::new(inner.x, inner.y, inner.width, 1), KeyCode::F(7)));
+                    }
+                }
+                Dialog::RulesImport {
+                    fields,
+                    field,
+                    cursor,
+                    selected,
+                    error,
+                } => {
+                    let labels = [
+                        "规则集名称（英文字母、数字、下划线或连字符）",
+                        "规则路径（.yar / .yara 文件或目录 · Ctrl+O 浏览 · Ctrl+L 补全）",
+                    ];
+                    let mut lines = vec![Line::styled(
+                        "仅登记路径，不复制或修改源文件",
+                        Style::default().fg(color_muted()),
+                    )];
+                    let mut positions = Vec::new();
+                    for (index, label) in labels.iter().enumerate() {
+                        positions.push((lines.len(), index));
+                        lines.push(Line::styled(
+                            format!("{} {label}", if *field == index { "›" } else { " " }),
+                            Style::default().fg(color_accent()),
+                        ));
+                        let value = fields.get(index).map_or("", String::as_str);
+                        lines.push(Line::styled(
+                            escaped(value),
+                            if *field == index && *selected {
+                                Style::default().bg(color_selected_bg()).fg(color_focus())
+                            } else {
+                                Style::default().fg(color_text())
+                            },
+                        ));
+                    }
+                    let submit_row = lines.len();
+                    lines.push(Line::styled(
+                        format!(
+                            "{} [导入规则 · Ctrl+Enter]   [浏览文件 · Ctrl+O]",
+                            if *field == 2 { "›" } else { " " }
+                        ),
+                        Style::default().fg(color_focus()),
+                    ));
+                    if !error.is_empty() {
+                        lines.push(Line::styled(
+                            escaped(error),
+                            Style::default().fg(color_danger()),
+                        ));
+                    }
+                    let inner = popup.inner(ratatui::layout::Margin::new(1, 1));
+                    frame.render_widget(
+                        Paragraph::new(lines)
+                            .style(Style::default().fg(color_text()).bg(color_surface()))
+                            .wrap(Wrap { trim: false })
+                            .block(panel().title("导入 YARA 规则集 · Tab 切换 · Esc 取消")),
+                        popup,
+                    );
+                    for (row, index) in positions {
+                        let rect = Rect::new(
+                            inner.x,
+                            inner.y + row.cells(),
+                            inner.width,
+                            (2u16).min(inner.height.saturating_sub(row.cells())),
+                        );
+                        self.hits.borrow_mut().dump_fields.push((rect, index));
+                        if index == *field && !selected {
+                            let x = inner.x
+                                + (Span::raw(escaped(fields.get(index).map_or("", |text| {
+                                    text.get(..(*cursor).min(text.len())).unwrap_or(text)
+                                })))
+                                .width()
+                                .cells())
+                                .min(inner.width.saturating_sub(1));
+                            let y = inner.y + (row + 1).cells();
+                            if y < inner.bottom() {
+                                frame.set_cursor_position((x, y));
+                            }
+                        }
+                    }
+                    if submit_row < inner.height as usize {
+                        self.hits.borrow_mut().buttons.push((
+                            Rect::new(inner.x, inner.y + submit_row.cells(), inner.width, 1),
+                            KeyCode::Enter,
+                        ));
                     }
                 }
                 Dialog::Dump {
@@ -539,6 +720,7 @@ impl App {
                             InputKind::Image => "选择镜像",
                             InputKind::Symbols => "选择符号",
                             InputKind::History => "导出记录",
+                            InputKind::YaraRulePath => "选择 YARA 规则文件或目录",
                             _ => "选择目录",
                         }
                     );
@@ -931,6 +1113,7 @@ impl App {
                         InputKind::InspectStruct => {
                             "ISF/PDB 结构体名 · 如 task_struct / _EPROCESS / mm_struct"
                         }
+                        InputKind::YaraRulePath => "YARA 规则文件或目录路径 · .yar / .yara",
                     };
                     frame.render_widget(
                         Paragraph::new(Line::from(Span::styled(

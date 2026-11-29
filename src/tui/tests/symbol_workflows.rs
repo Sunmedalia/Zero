@@ -103,7 +103,7 @@ fn unified_symbol_manager_has_inline_search_and_analysis_only_header() {
     app.switch_section(AssetSection::Symbols);
     terminal.draw(|f| app.draw(f)).unwrap();
     let hits = app.hits.borrow().clone();
-    assert_eq!(hits.tabs.len(), 3);
+    assert_eq!(hits.tabs.len(), Page::ALL.len());
     // The resource header is drawn by the page, not by `draw`, but it still
     // registers its two rows so header clicks have targets.
     assert_eq!(hits.header.height, 2);
@@ -125,7 +125,7 @@ fn unified_symbol_manager_has_inline_search_and_analysis_only_header() {
     app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
     assert_eq!(app.section, AssetSection::Remote);
     app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
-    assert_eq!(app.page, Page::Cache);
+    assert_eq!(app.page, Page::Rules);
     finish_test_job(&mut app);
 }
 
@@ -944,7 +944,10 @@ fn remote_search_and_history_browsing_preserve_running_task_and_position() {
 fn resource_home_remote_multiple_candidates_require_selection_and_zero_preserves_local() {
     let (dir, mut app) = preparation_fixture();
     assert_eq!(app.page, Page::Assets);
-    assert_eq!(Page::ALL, [Page::Assets, Page::Analysis, Page::Cache]);
+    assert_eq!(
+        Page::ALL,
+        [Page::Assets, Page::Analysis, Page::Cache, Page::Rules]
+    );
     let exact = dir.path().join("symbols/exact.json");
     std::fs::write(&exact, fixture_isf(PREPARATION_BANNER, 1)).unwrap();
     app.initialize(Default::default());

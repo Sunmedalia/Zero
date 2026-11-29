@@ -1352,7 +1352,7 @@ fn tiny_terminal_has_only_size_notice_and_restores_layout_on_resize() {
     assert!(app.hits.borrow().tabs.is_empty());
     app.resize(120, 35);
     let _wide = render(&app, 120, 35);
-    assert_eq!(app.hits.borrow().tabs.len(), 3);
+    assert_eq!(app.hits.borrow().tabs.len(), Page::ALL.len());
 }
 #[test]
 fn scanner_parameters_and_all_dump_modes_are_available() {

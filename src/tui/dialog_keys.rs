@@ -35,11 +35,35 @@ impl App {
                 cursor,
                 selected,
                 error,
+                yara_library,
             } = &mut dialog
             else {
                 return;
             };
-            if (key.code == KeyCode::F(7)
+            if self.plugin.is_yara_scan()
+                && ((key.code == KeyCode::Char('g')
+                    && key.modifiers.contains(KeyModifiers::CONTROL))
+                    || (*field == YARA_LIB_GOTO_RULES_FIELD
+                        && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))))
+            {
+                self.switch_page(Page::Rules);
+                return;
+            }
+            if *field == YARA_LIB_MODE_FIELD
+                && matches!(
+                    key.code,
+                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                )
+            {
+                yara_library.cycle_mode(key.code == KeyCode::Left);
+                error.clear();
+            } else if *field >= YARA_LIB_SET_FIELD_BASE && key.code == KeyCode::Char(' ') {
+                let set_idx = *field - YARA_LIB_SET_FIELD_BASE;
+                if let Some(name) = yara_library.available.get(set_idx).map(|s| s.name.clone()) {
+                    yara_library.toggle_set(&name);
+                    error.clear();
+                }
+            } else if (key.code == KeyCode::F(7)
                 || (key.code == KeyCode::Char('t')
                     && key.modifiers.contains(KeyModifiers::CONTROL)))
                 && self.windows
@@ -312,11 +336,27 @@ impl App {
                             let pat = fields.at(7)?.trim();
                             let yfile = fields.at(32)?.trim();
                             let yrules = fields.at(33)?.trim();
-                            crate::yara::YaraSpec::validate_inputs(
-                                (!pat.is_empty()).then_some(pat),
-                                (!yfile.is_empty()).then(|| std::path::Path::new(yfile)),
-                                (!yrules.is_empty()).then_some(yrules),
-                            )?;
+                            let lib = yara_library.to_selection();
+                            if let Some(selection) = &lib {
+                                anyhow::ensure!(
+                                    pat.is_empty() && yfile.is_empty() && yrules.is_empty(),
+                                    "YARA 扫描插件必须且只能指定一种输入：--pattern、--yara-file、--yara-rules 或规则库（--yara-library / --yara-set）"
+                                );
+                                if let crate::yara_library::YaraLibrarySelection::Named(names) =
+                                    selection
+                                {
+                                    anyhow::ensure!(
+                                        !names.is_empty(),
+                                        "请指定至少一个 YARA 规则集名称"
+                                    );
+                                }
+                            } else {
+                                crate::yara::YaraSpec::validate_inputs(
+                                    (!pat.is_empty()).then_some(pat),
+                                    (!yfile.is_empty()).then(|| std::path::Path::new(yfile)),
+                                    (!yrules.is_empty()).then_some(yrules),
+                                )?;
+                            }
                             (!pat.is_empty()).then(|| pat.into())
                         } else {
                             None
@@ -333,7 +373,11 @@ impl App {
                         } else {
                             None
                         },
-                        yara_library: None,
+                        yara_library: if self.plugin.is_yara_scan() {
+                            yara_library.to_selection()
+                        } else {
+                            None
+                        },
                         pid,
                         hive,
                         key: if self.plugin == Plugin::WinPrintkey {
@@ -362,6 +406,7 @@ impl App {
                         self.save_view();
                         self.analysis_options = options;
                         self.restore_view();
+                        self.refresh_yara_staleness();
                         self.status = "参数已保存；Ctrl+R 明确运行".into();
                         return;
                     }
@@ -371,7 +416,7 @@ impl App {
                 key.code,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down | KeyCode::Enter
             ) {
-                let visible = self.parameter_fields(*advanced);
+                let visible = self.parameter_fields_for_dialog(*advanced, yara_library);
                 let index = visible.iter().position(|f| f == field).unwrap_or(0);
                 *field = visible
                     .get(
@@ -385,16 +430,79 @@ impl App {
                     )
                     .copied()
                     .unwrap_or(*field);
-                *cursor = if *field != 6 {
+                *cursor = if *field != 6 && *field < 34 {
                     fields.get(*field).map_or(0, String::len)
                 } else {
                     0
                 };
                 *selected = true;
             } else if *field != 6
+                && *field < 34
                 && let Some(text) = fields.get_mut(*field)
             {
                 edit_input(text, cursor, selected, key);
+            }
+        }
+        self.dialog = Some(dialog);
+    }
+    pub(super) fn rules_import_key(&mut self, mut dialog: Dialog, key: KeyEvent) {
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.back_dialog = Some(Box::new(dialog));
+            self.open_files(InputKind::YaraRulePath);
+            return;
+        }
+        {
+            let Dialog::RulesImport {
+                fields,
+                field,
+                cursor,
+                selected,
+                error,
+            } = &mut dialog
+            else {
+                return;
+            };
+            if key.code == KeyCode::Char('l')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && *field == 1
+            {
+                if let Some(path_text) = fields.get_mut(1)
+                    && let Some(completed) = rules_page::complete_path_prefix(&self.root, path_text)
+                {
+                    *path_text = completed;
+                    *cursor = path_text.len();
+                    *selected = false;
+                    error.clear();
+                }
+            } else if key.code == KeyCode::Enter
+                && (*field == 2 || key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                let name = fields.first().map_or("", String::as_str).trim().to_owned();
+                let raw_path = fields.get(1).map_or("", String::as_str).trim().to_owned();
+                if let Err(msg) = rules_page::validate_rule_set_name(&name) {
+                    *error = msg.into();
+                } else if raw_path.is_empty() {
+                    *error = "路径不能为空".into();
+                } else {
+                    self.submit_rules_import(name, raw_path);
+                    return;
+                }
+            } else if matches!(
+                key.code,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down | KeyCode::Enter
+            ) {
+                *field = (*field
+                    + if matches!(key.code, KeyCode::BackTab | KeyCode::Up) {
+                        2
+                    } else {
+                        1
+                    })
+                    % 3;
+                *cursor = fields.get(*field).map_or(0, String::len);
+                *selected = true;
+            } else if let Some(text) = fields.get_mut(*field) {
+                edit_input(text, cursor, selected, key);
+                error.clear();
             }
         }
         self.dialog = Some(dialog);
@@ -596,15 +704,22 @@ impl App {
                     return;
                 }
                 KeyCode::Char(' ')
-                    if *kind == InputKind::Symbols
+                    if matches!(kind, InputKind::Symbols | InputKind::YaraRulePath)
                         && key.modifiers.contains(KeyModifiers::SHIFT) =>
                 {
                     self.accept_path(*kind, root.clone());
                     return;
                 }
-                KeyCode::Char(' ') if matches!(kind, InputKind::Image | InputKind::Symbols) => {
+                KeyCode::Char(' ')
+                    if matches!(
+                        kind,
+                        InputKind::Image | InputKind::Symbols | InputKind::YaraRulePath
+                    ) =>
+                {
                     if let Some(entry) = entries.get(*selected) {
-                        if !entry.directory || *kind == InputKind::Symbols {
+                        if !entry.directory
+                            || matches!(kind, InputKind::Symbols | InputKind::YaraRulePath)
+                        {
                             self.accept_path(*kind, entry.path.clone());
                             return;
                         }
@@ -1130,6 +1245,7 @@ impl App {
                     }
                     InputKind::Export => self.export_result(path),
                     InputKind::History => self.start_work(Work::History(path)),
+                    InputKind::YaraRulePath => self.accept_path(InputKind::YaraRulePath, path),
                     InputKind::InspectAddress => {
                         let raw = value.trim();
                         if !raw.is_empty() {

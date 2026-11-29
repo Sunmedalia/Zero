@@ -15,6 +15,59 @@ pub(super) enum InputKind {
     SymbolRepository,
     InspectAddress,
     InspectStruct,
+    YaraRulePath,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum YaraLibraryMode {
+    #[default]
+    None,
+    AllEnabled,
+    Named,
+}
+#[derive(Clone, Debug, Default)]
+pub(super) struct YaraLibraryForm {
+    pub(super) mode: YaraLibraryMode,
+    pub(super) available: Vec<crate::yara_library::RuleSet>,
+    pub(super) selected_sets: Vec<String>,
+    pub(super) load_error: Option<String>,
+}
+impl YaraLibraryForm {
+    pub(super) fn cycle_mode(&mut self, back: bool) {
+        self.mode = match (self.mode, back) {
+            (YaraLibraryMode::None, false) => YaraLibraryMode::AllEnabled,
+            (YaraLibraryMode::None, true) => YaraLibraryMode::Named,
+            (YaraLibraryMode::AllEnabled, false) => YaraLibraryMode::Named,
+            (YaraLibraryMode::AllEnabled, true) => YaraLibraryMode::None,
+            (YaraLibraryMode::Named, false) => YaraLibraryMode::None,
+            (YaraLibraryMode::Named, true) => YaraLibraryMode::AllEnabled,
+        };
+    }
+    pub(super) fn toggle_set(&mut self, name: &str) {
+        if let Some(pos) = self.selected_sets.iter().position(|n| n == name) {
+            self.selected_sets.remove(pos);
+        } else {
+            self.selected_sets.push(name.to_owned());
+            self.selected_sets.sort();
+            self.selected_sets.dedup();
+        }
+    }
+    pub(super) fn to_selection(&self) -> Option<crate::yara_library::YaraLibrarySelection> {
+        match self.mode {
+            YaraLibraryMode::None => None,
+            YaraLibraryMode::AllEnabled => {
+                Some(crate::yara_library::YaraLibrarySelection::AllEnabled)
+            }
+            YaraLibraryMode::Named => {
+                let mut names = self.selected_sets.clone();
+                names.sort();
+                names.dedup();
+                Some(crate::yara_library::YaraLibrarySelection::Named(names))
+            }
+        }
+    }
+    pub(super) fn has_enabled_sets(&self) -> bool {
+        self.available.iter().any(|s| s.enabled)
+    }
 }
 #[derive(Clone)]
 pub(super) enum Dialog {
@@ -61,6 +114,14 @@ pub(super) enum Dialog {
     WindowsParameters {
         advanced: bool,
         fields: Box<[String; 34]>,
+        field: usize,
+        cursor: usize,
+        selected: bool,
+        error: String,
+        yara_library: YaraLibraryForm,
+    },
+    RulesImport {
+        fields: [String; 2],
         field: usize,
         cursor: usize,
         selected: bool,
@@ -117,14 +178,16 @@ pub(super) enum Page {
     Assets,
     Analysis,
     Cache,
+    Rules,
 }
 impl Page {
-    pub(super) const ALL: [Self; 3] = [Self::Assets, Self::Analysis, Self::Cache];
+    pub(super) const ALL: [Self; 4] = [Self::Assets, Self::Analysis, Self::Cache, Self::Rules];
     pub(super) fn index(self) -> usize {
         match self {
             Self::Assets => 0,
             Self::Analysis => 1,
             Self::Cache => 2,
+            Self::Rules => 3,
         }
     }
     pub(super) fn title(self) -> &'static str {
@@ -132,6 +195,7 @@ impl Page {
             Self::Assets => "资源库",
             Self::Analysis => "分析",
             Self::Cache => "缓存",
+            Self::Rules => "规则",
         }
     }
 }
@@ -195,6 +259,7 @@ pub(super) enum Work {
     Download(RemoteMatch),
     Catalog(String, bool),
     CatalogDownload(RemoteMatch),
+    CheckYaraRules(Option<String>),
 }
 pub(super) enum SymbolRetry {
     Analysis(Box<ExecutionSnapshot>),
@@ -227,6 +292,10 @@ pub(super) enum WorkerEvent {
     Downloaded(PathBuf),
     Progress(String),
     Done(Outcome),
+    YaraRulesChecked {
+        checked: Vec<crate::yara_library::RuleSet>,
+        sets: Result<Vec<crate::yara_library::RuleSet>, String>,
+    },
     Failed(String),
 }
 #[derive(Clone, Default)]
@@ -239,6 +308,10 @@ pub(super) struct HitMap {
     pub(super) cache_scopes: Rect,
     pub(super) cache_items: Rect,
     pub(super) cache_offset: usize,
+    pub(super) rules_list: Rect,
+    pub(super) rules_offset: usize,
+    pub(super) rules_detail: Rect,
+    pub(super) rules_detail_total: usize,
     pub(super) header: Rect,
     /// Clickable header fields: image on the first row, symbol on the second
     /// when the header has one.
@@ -333,6 +406,9 @@ pub struct App {
     pub(super) inspector_history: Vec<(workbench::InspectorQuery, workbench::InspectorTab)>,
     pub(super) inspector_running: bool,
     pub(super) cache_page: cache_page::CachePage,
+    pub(super) rules_page: rules_page::RulesPage,
+    pub(super) result_yara_stamps: HashMap<String, String>,
+    pub(super) stale_yara_results: HashSet<String>,
     pub(super) page: Page,
     pub(super) section: AssetSection,
     pub(super) symbol_source: AssetSection,

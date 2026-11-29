@@ -261,6 +261,9 @@ impl App {
         Self {
             terminal_size: std::cell::Cell::new(None),
             cache_page: Default::default(),
+            rules_page: Default::default(),
+            result_yara_stamps: HashMap::new(),
+            stale_yara_results: HashSet::new(),
             open_tabs: Vec::new(),
             drag: None,
             column_drag: None,
@@ -389,6 +392,9 @@ impl App {
                 Page::Cache => {
                     "Tab 切换范围/条目 · Enter 打开 · Delete 删除 · x 清理已勾选 · r 刷新".into()
                 }
+                Page::Rules => {
+                    "a 导入规则 · Space 启停 · t 校验 · T 全部校验 · Delete 移除 · r 刷新".into()
+                }
                 Page::Analysis if self.image.is_none() => "尚未选用镜像；1 资源库选用".into(),
                 Page::Analysis => "点击或 Enter 运行插件 · / 筛选 · ? 命令面板".into(),
                 Page::Assets => "Space 选用 · Enter 选用并进入分析 · ? 命令面板".into(),
@@ -403,7 +409,13 @@ impl App {
         if page == Page::Cache {
             self.refresh_cache_page();
         }
-        if page != Page::Analysis {
+        if page == Page::Rules {
+            self.refresh_rules_page();
+        }
+        if page == Page::Analysis {
+            self.refresh_yara_staleness();
+        }
+        if page != Page::Analysis && page != Page::Rules {
             self.refresh_assets();
         }
     }
@@ -829,6 +841,18 @@ impl App {
             actions.push(("命令面板 ?", KeyCode::Char('?')));
             return actions;
         }
+        if self.page == Page::Rules {
+            let mut actions = ACTIONS
+                .iter()
+                .filter(|a| a.scope == Scope::Rules && (a.placement & FOOTER != 0))
+                .map(|a| (a.label, a.key))
+                .collect::<Vec<_>>();
+            if self.job.is_some() {
+                actions.insert(0, ("取消 Esc", KeyCode::Esc));
+            }
+            actions.push(("命令面板 ?", KeyCode::Char('?')));
+            return actions;
+        }
         if self.page != Page::Analysis {
             return Vec::new();
         }
@@ -1083,7 +1107,7 @@ impl App {
     pub(super) fn picker_filter(kind: InputKind) -> crate::browser::Filter {
         use crate::browser::Filter;
         match kind {
-            InputKind::Image | InputKind::Symbols => Filter::Files,
+            InputKind::Image | InputKind::Symbols | InputKind::YaraRulePath => Filter::Files,
             InputKind::History => Filter::Exports,
             _ => Filter::Directories,
         }
@@ -1282,6 +1306,7 @@ impl App {
         self.history_revision += 1;
         self.history = None;
         self.restore_request_view();
+        self.refresh_yara_staleness();
         self.detail_scroll = 0;
         self.focus = Focus::Content;
         self.refresh_plugin_status(plugin);
@@ -1344,8 +1369,10 @@ impl App {
                 .pending_execution
                 .as_ref()
                 .is_some_and(|pending| pending.plugin == plugin);
+        let yara_fresh =
+            self.result_matches_yara_library(&draft_key, plugin, &self.analysis_options.clone());
         let cached = match self.results.shared(&draft_key).cloned() {
-            Some(result) if self.result_matches_symbol(&result) => {
+            Some(result) if self.result_matches_symbol(&result) && yara_fresh => {
                 if !plugin_in_flight {
                     self.results.insert(plugin.name().into(), result);
                     self.result_requests
@@ -1357,9 +1384,11 @@ impl App {
             }
             Some(_) => false,
             None => {
-                self.results
-                    .get(plugin.name())
-                    .is_some_and(|r| self.result_matches_symbol(r))
+                yara_fresh
+                    && self
+                        .results
+                        .get(plugin.name())
+                        .is_some_and(|r| self.result_matches_symbol(r))
                     && self
                         .result_requests
                         .get(plugin.name())

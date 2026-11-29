@@ -35,6 +35,11 @@ const FAMILIES: &[(&str, &[&str], &str)] = &[
         ],
         "链表指针、父指针或对象头与相邻对象矛盾；运行中采集时，对象可能正在创建或释放。",
     ),
+    (
+        "YARA 规则库",
+        &["YARA 规则集", "YARA 规则库"],
+        "规则库源文件发生变化、来源基线未能保存或编译器返回警告；扫描结果仍可查看。",
+    ),
     ("其他", &[], "未归类的诊断，需要逐项核查。"),
 ];
 fn family(text: &str) -> usize {
@@ -44,7 +49,7 @@ fn family(text: &str) -> usize {
         .unwrap_or(FAMILIES.len() - 1)
 }
 pub(super) fn diagnostic_summary(diagnostics: &[String]) -> String {
-    let mut counts = [0; 5];
+    let mut counts = vec![0usize; FAMILIES.len()];
     for text in diagnostics {
         if let Some(count) = counts.get_mut(family(text)) {
             *count += 1;
@@ -97,6 +102,11 @@ impl App {
             .is_some_and(|r| !self.result_matches_symbol(r))
         {
             Some("旧符号结果 · Ctrl+R 重新分析")
+        } else if self
+            .stale_yara_results
+            .contains(&self.displayed_request_key())
+        {
+            Some("旧规则结果 · Ctrl+R 重新分析")
         } else {
             self.result_origins
                 .get(&self.displayed_request_key())

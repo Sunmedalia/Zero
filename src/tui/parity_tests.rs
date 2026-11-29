@@ -647,6 +647,15 @@ fn every_command_has_an_action() {
             Command::NarrowColumn => 55,
             Command::WidenColumn => 56,
             Command::ResetColumns => 57,
+            Command::PageRules => 58,
+            Command::RulesImport => 59,
+            Command::RulesToggle => 60,
+            Command::RulesRemove => 61,
+            Command::RulesCheck => 62,
+            Command::RulesCheckAll => 63,
+            Command::RulesRefresh => 64,
+            Command::RulesCopy => 65,
+            Command::RulesDetail => 66,
         }
     }
     let all = [
@@ -708,6 +717,15 @@ fn every_command_has_an_action() {
         Command::NarrowColumn,
         Command::WidenColumn,
         Command::ResetColumns,
+        Command::PageRules,
+        Command::RulesImport,
+        Command::RulesToggle,
+        Command::RulesRemove,
+        Command::RulesCheck,
+        Command::RulesCheckAll,
+        Command::RulesRefresh,
+        Command::RulesCopy,
+        Command::RulesDetail,
     ];
     for (index, command) in all.into_iter().enumerate() {
         assert_eq!(position(command), index);

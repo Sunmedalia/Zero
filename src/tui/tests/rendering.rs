@@ -370,7 +370,7 @@ fn combined_manager_layout_focus_and_actions_work_at_supported_sizes() {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let hits = app.hits.borrow().clone();
-        assert_eq!(hits.tabs.len(), 3, "{w}x{h}");
+        assert_eq!(hits.tabs.len(), Page::ALL.len(), "{w}x{h}");
         assert_eq!(hits.asset_lists.len(), 1, "{w}x{h}");
         if h >= 20 {
             assert!(hits.asset_lists.iter().all(|(r, _, _)| r.height >= 3));

@@ -17,21 +17,26 @@
 <text x="207.2" y="58" fill="#dce3ed" textLength="16.8" lengthAdjust="spacingAndGlyphs">缓</text>
 <text x="224.0" y="58" fill="#dce3ed" textLength="16.8" lengthAdjust="spacingAndGlyphs">存</text>
 <rect x="249.2" y="44" width="8.4" height="18" fill="#151b24"/>
-<rect x="257.6" y="44" width="58.8" height="18" fill="#263b52"/>
-<text x="266.0" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">L</text>
-<text x="274.4" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">i</text>
-<text x="282.8" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">n</text>
-<text x="291.2" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">u</text>
-<text x="299.6" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">x</text>
-<rect x="316.4" y="44" width="75.6" height="18" fill="#202a37"/>
-<text x="324.8" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">W</text>
-<text x="333.2" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">i</text>
-<text x="341.6" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">n</text>
-<text x="350.0" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">d</text>
-<text x="358.4" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">o</text>
-<text x="366.8" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">w</text>
-<text x="375.2" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">s</text>
-<rect x="392.0" y="44" width="697.2" height="18" fill="#151b24"/>
+<rect x="257.6" y="44" width="67.2" height="18" fill="#151b24"/>
+<text x="266.0" y="58" fill="#dce3ed" textLength="8.4" lengthAdjust="spacingAndGlyphs">4</text>
+<text x="282.8" y="58" fill="#dce3ed" textLength="16.8" lengthAdjust="spacingAndGlyphs">规</text>
+<text x="299.6" y="58" fill="#dce3ed" textLength="16.8" lengthAdjust="spacingAndGlyphs">则</text>
+<rect x="324.8" y="44" width="8.4" height="18" fill="#151b24"/>
+<rect x="333.2" y="44" width="58.8" height="18" fill="#263b52"/>
+<text x="341.6" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">L</text>
+<text x="350.0" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">i</text>
+<text x="358.4" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">n</text>
+<text x="366.8" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">u</text>
+<text x="375.2" y="58" fill="#b8d8fa" font-weight="700" textLength="8.4" lengthAdjust="spacingAndGlyphs">x</text>
+<rect x="392.0" y="44" width="75.6" height="18" fill="#202a37"/>
+<text x="400.4" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">W</text>
+<text x="408.8" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">i</text>
+<text x="417.2" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">n</text>
+<text x="425.6" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">d</text>
+<text x="434.0" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">o</text>
+<text x="442.4" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">w</text>
+<text x="450.8" y="58" fill="#82b4e8" textLength="8.4" lengthAdjust="spacingAndGlyphs">s</text>
+<rect x="467.6" y="44" width="621.6" height="18" fill="#151b24"/>
 <rect x="14.0" y="62" width="50.4" height="18" fill="#151b24"/>
 <text x="14.0" y="76" fill="#97a6b8" textLength="16.8" lengthAdjust="spacingAndGlyphs">镜</text>
 <text x="30.8" y="76" fill="#97a6b8" textLength="16.8" lengthAdjust="spacingAndGlyphs">像</text>

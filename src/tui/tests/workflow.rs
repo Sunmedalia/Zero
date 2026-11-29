@@ -425,6 +425,7 @@ fn every_action_has_one_binding_and_surfaces_agree() {
             Scope::Assets => Page::Assets,
             Scope::Anywhere => Page::Assets,
             Scope::Cache => Page::Cache,
+            Scope::Rules => Page::Rules,
         };
         assert_eq!(
             Command::from_key(page, action.key),

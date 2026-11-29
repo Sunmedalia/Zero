@@ -161,6 +161,14 @@ impl App {
                 }
                 return self.cache_page_mouse(mouse);
             }
+            if self.page == Page::Rules {
+                if click
+                    && let Some((_, key)) = hits.buttons.iter().find(|(r, _)| r.contains(point))
+                {
+                    return self.key(KeyEvent::new(*key, KeyModifiers::NONE));
+                }
+                return self.rules_page_mouse(mouse);
+            }
             if click
                 && let Some((_, catalog)) =
                     hits.remote_views.iter().find(|(r, _)| r.contains(point))
@@ -392,6 +400,41 @@ impl App {
                     field,
                     cursor,
                     selected,
+                    yara_library,
+                    error,
+                    ..
+                }) = self.dialog.as_mut()
+            {
+                let index = *index;
+                if index == YARA_LIB_GOTO_RULES_FIELD {
+                    self.dialog = None;
+                    self.switch_page(Page::Rules);
+                    return false;
+                }
+                *field = index;
+                if index == YARA_LIB_MODE_FIELD {
+                    yara_library.cycle_mode(false);
+                    error.clear();
+                } else if index >= YARA_LIB_SET_FIELD_BASE {
+                    let set_idx = index - YARA_LIB_SET_FIELD_BASE;
+                    if let Some(name) = yara_library.available.get(set_idx).map(|s| s.name.clone())
+                    {
+                        yara_library.toggle_set(&name);
+                        error.clear();
+                    }
+                } else {
+                    *cursor = fields.get(index).map_or(0, String::len);
+                    *selected = true;
+                }
+                return false;
+            }
+            if click
+                && let Some((_, index)) = hits.dump_fields.iter().find(|(r, _)| r.contains(point))
+                && let Some(Dialog::RulesImport {
+                    fields,
+                    field,
+                    cursor,
+                    selected,
                     ..
                 }) = self.dialog.as_mut()
             {
@@ -455,6 +498,11 @@ impl App {
                     && let Some(Dialog::GenerateSymbols { field, .. }) = self.dialog.as_mut()
                 {
                     *field = 3;
+                }
+                if *key == KeyCode::Enter
+                    && let Some(Dialog::RulesImport { field, .. }) = self.dialog.as_mut()
+                {
+                    *field = 2;
                 }
                 self.dialog_key(KeyEvent::new(*key, KeyModifiers::NONE));
                 return false;
