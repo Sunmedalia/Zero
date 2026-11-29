@@ -371,6 +371,7 @@ impl App {
                         }
                     }
                     Work::ExportDiagnostic(path, report) => {
+                        store::validate_export_destination(&path, &worker_job)?;
                         report.export(&path, &worker_job)?;
                         Ok(WorkerEvent::DiagnosticExported(path))
                     }

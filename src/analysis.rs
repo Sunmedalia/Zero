@@ -142,6 +142,7 @@ pub fn validate_pattern(plugin: Plugin, options: &Options) -> Result<()> {
         plugin,
         options,
         std::path::Path::new(".zero/rust"),
+        false,
         &Job::default(),
     )
     .map(|_| ())
@@ -199,6 +200,7 @@ pub(crate) fn validate_and_compile_pattern(
     plugin: Plugin,
     options: &Options,
     cache: &std::path::Path,
+    persist_baseline: bool,
     job: &Job,
 ) -> Result<Option<CompiledYaraScan>> {
     validate_inputs(plugin, options)?;
@@ -211,7 +213,8 @@ pub(crate) fn validate_and_compile_pattern(
         crate::byte_regex::ByteRegex::compile(text, false)?;
         Ok(None)
     } else if let Some(selection) = &options.yara_library {
-        let (spec, diagnostics) = crate::yara_library::compile(cache, selection, job)?;
+        let (spec, diagnostics) =
+            crate::yara_library::compile(cache, selection, persist_baseline, job)?;
         Ok(Some(CompiledYaraScan { spec, diagnostics }))
     } else if plugin.is_yara_scan() {
         Ok(Some(CompiledYaraScan {
@@ -245,6 +248,18 @@ pub fn analyze_with_export(
     output: Option<&std::path::Path>,
     job: &Job,
 ) -> Result<Outcome> {
+    analyze_for_snapshot(session, request, dump, options, output, job).map(|(outcome, _)| outcome)
+}
+
+/// Capture source guards alongside the rows exported or returned through MCP.
+pub fn analyze_for_snapshot(
+    session: &mut Session,
+    request: &Request<'_>,
+    dump: Option<&DumpOptions>,
+    options: &Options,
+    output: Option<&std::path::Path>,
+    job: &Job,
+) -> Result<(Outcome, Vec<crate::yara_library::SourceFingerprint>)> {
     options.pe.validate(request.plugin)?;
     ensure!(
         options.min_length.is_none() || request.plugin == Plugin::WinTruecryptPassphrase,
@@ -266,20 +281,26 @@ pub fn analyze_with_export(
         "windows.strings.Strings 需要 strings-file；其他插件不接受该参数"
     );
     if let Some(output) = output {
-        crate::yara_library::validate_export(output, request.cache, &[], job)?;
+        crate::yara_library::validate_analysis_export(output, request.cache, job)?;
     }
-    let compiled_yara = validate_and_compile_pattern(request.plugin, options, request.cache, job)?;
+    let compiled_yara = validate_and_compile_pattern(
+        request.plugin,
+        options,
+        request.cache,
+        request.use_cache,
+        job,
+    )?;
     let yara_spec = compiled_yara.as_ref().map(|compiled| &compiled.spec);
-    let finish = |mut outcome: Outcome| -> Result<Outcome> {
+    let finish = |mut outcome: Outcome| {
+        let sources = yara_spec.map_or(&[][..], crate::yara::YaraSpec::library_sources);
         if let Some(compiled) = &compiled_yara {
             compiled.annotate(&mut outcome);
         }
         if let (Some(output), Outcome::Ready(result)) = (output, &outcome) {
-            let sources = yara_spec.map_or(&[][..], crate::yara::YaraSpec::library_sources);
-            crate::yara_library::validate_export(output, request.cache, sources, job)?;
+            crate::yara_library::validate_source_export(output, sources, job)?;
             crate::store::export_rows(output, result, result.rows.iter(), job)?;
         }
-        Ok(outcome)
+        Ok((outcome, sources.to_vec()))
     };
     ensure!(options.pids.len() <= 4096, "PID 列表超过 4096 项");
     ensure!(

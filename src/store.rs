@@ -62,6 +62,32 @@ pub fn atomic_stream(
     job: &Job,
     write: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
+    validate_export_destination(path, job)?;
+    write_atomic(path, job, write)
+}
+
+/// Check shared report, result, and artifact destinations before publication.
+pub fn validate_export_destination(path: &Path, job: &Job) -> Result<()> {
+    job.check()?;
+    crate::yara_library::validate_registry_export(path)
+}
+
+pub(crate) fn write_yara_registry(cache: &Path, bytes: &[u8], job: &Job) -> Result<()> {
+    write_atomic(
+        &cache.join(crate::yara_library::REGISTRY_FILE),
+        job,
+        |writer| {
+            writer.write_all(bytes)?;
+            Ok(())
+        },
+    )
+}
+
+fn write_atomic(
+    path: &Path,
+    job: &Job,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
     job.check()?;
     let parent = path
         .parent()
@@ -320,12 +346,13 @@ pub fn export_fallible<R: AsRef<[String]>>(
     rows: impl IntoIterator<Item = Result<R>>,
     job: &Job,
 ) -> Result<()> {
+    validate_export_destination(path, job)?;
     let extension = path.extension().and_then(|s| s.to_str());
     ensure!(
         matches!(extension, Some("json" | "csv")),
         "导出扩展名必须为 .csv 或 .json"
     );
-    atomic_stream(path, job, |mut writer| {
+    write_atomic(path, job, |mut writer| {
         if extension == Some("json") {
             let mut metadata = serde_json::to_value(result.metadata())?;
             if let Some(object) = metadata.as_object_mut() {

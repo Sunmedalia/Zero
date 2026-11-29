@@ -1668,6 +1668,137 @@ fn cli_and_mcp_exports_protect_includes_and_registry() -> Result<()> {
 }
 
 #[test]
+fn cli_yara_no_cache_does_not_refresh_the_registry() -> Result<()> {
+    use std::process::Command;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let cache = root.join(".zero/rust");
+    fs::write(
+        root.join("a.yar"),
+        r#"rule test { strings: $a = "SENTINEL" condition: $a }"#,
+    )?;
+    fs::write(root.join("image.raw"), b"before SENTINEL after")?;
+    zero_tui::yara_library::yara_library_add(&cache, "test", &root.join("a.yar"))?;
+    let registry = cache.join("yara-library.json");
+    let before = fs::read(&registry)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(root)
+        .args([
+            "--offline",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.yarascan",
+            "--os",
+            "linux",
+            "--yara-library",
+            "--no-cache",
+            "--output",
+            "hits.json",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&registry)?, before);
+    let result: store::Results = serde_json::from_slice(&fs::read(root.join("hits.json"))?)?;
+    assert!(result.complete);
+    assert_eq!(result.rows.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn mcp_snapshot_and_dump_exports_keep_yara_inputs_and_registry_intact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let cache = root.join(".zero/rust");
+    let (mut bytes, isf) = discoverable_dump();
+    bytes[0x200..0x208].copy_from_slice(b"SENTINEL");
+    fs::write(root.join("image.raw"), bytes)?;
+    fs::write(root.join("symbols.json"), serde_json::to_vec(&isf.data)?)?;
+    fs::write(root.join("a.yar"), "include \"source.json\"")?;
+    let source = r#"rule test { strings: $a = "SENTINEL" condition: $a }"#;
+    fs::write(root.join("source.json"), source)?;
+    zero_tui::yara_library::yara_library_add(&cache, "test", &root.join("a.yar"))?;
+    let registry = cache.join("yara-library.json");
+    let before = fs::read(&registry)?;
+    let requests = [
+        mcp_call(
+            1,
+            "zero_analyze",
+            json!({
+                "image":"image.raw","plugin":"linux.yarascan","os":"linux","offline":true,
+                "yara_library":true,"no_cache":true
+            }),
+        ),
+        mcp_call(
+            2,
+            "zero_results",
+            json!({"result_id":"$last","output":"source.json"}),
+        ),
+        mcp_call(
+            3,
+            "zero_results",
+            json!({"result_id":"$last","output":".zero/rust/yara-library.json"}),
+        ),
+        mcp_call(
+            4,
+            "zero_results",
+            json!({"result_id":"$last","output":".zero/rust/yara-library.lock"}),
+        ),
+        mcp_call(
+            5,
+            "zero_results",
+            json!({"result_id":"$last","output":"export.csv"}),
+        ),
+        mcp_call(
+            6,
+            "zero_dump",
+            json!({
+                "image":"image.raw","symbols":"symbols.json","offline":true,"mode":"range",
+                "pid":1,"start":"0x4ffc","end":"0x5004","dump_dir":"evidence","output":".zero/rust/yara-library.json"
+            }),
+        ),
+        mcp_call(
+            7,
+            "zero_inspect",
+            json!({
+                "image":"image.raw","os":"linux","offline":true,"space":"physical","address":"0x200","length":8,
+                "output":".zero/rust/yara-library.json"
+            }),
+        ),
+    ];
+    let input = requests
+        .iter()
+        .map(|request| format!("{request}\n"))
+        .collect::<String>();
+    let replies = mcp_exchange(root, &input)?;
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[4]["result"]["isError"], false);
+    for (index, expected) in [
+        (1, "规则源文件"),
+        (2, "登记文件或锁（yara-library.json）"),
+        (3, "登记文件或锁（yara-library.lock）"),
+        (5, "登记文件或锁（yara-library.json）"),
+        (6, "登记文件或锁（yara-library.json）"),
+    ] {
+        let reply = &replies[index]["result"];
+        assert_eq!(reply["isError"], true, "{reply}");
+        let error = reply["structuredContent"]["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+    assert!(!root.join("evidence").exists());
+    assert_eq!(fs::read_to_string(root.join("source.json"))?, source);
+    assert_eq!(fs::read(&registry)?, before);
+    assert_eq!(fs::metadata(cache.join("yara-library.lock"))?.len(), 0);
+    assert!(root.join("export.csv").is_file());
+    Ok(())
+}
+
+#[test]
 fn local_symbol_library_matches_complete_banner_and_reports_corruption() -> Result<()> {
     use zero_tui::symbols::match_local_files;
     let (bytes, isf) = discoverable();

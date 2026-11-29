@@ -1050,12 +1050,7 @@ fn open_library_file(
         return Err(invalid());
     }
     let (identity, links) = file_identity(&file)?;
-    if links != 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "YARA 规则文件不能有多个硬链接或已解除链接",
-        ));
-    }
+    crate::yara_library::require_single_link(links)?;
     Ok((file, identity))
 }
 

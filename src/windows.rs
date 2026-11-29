@@ -336,6 +336,7 @@ impl Windows<'_> {
             p,
             options,
             std::path::Path::new(".zero/rust"),
+            false,
             job,
         )?
         .context("YARA 扫描缺少预编译的规则或字节模式")?;

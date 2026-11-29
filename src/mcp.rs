@@ -484,6 +484,7 @@ fn call(
             )?;
             let output = a.output.as_deref().map(|p| path(root, p));
             if let Some(output) = &output {
+                store::validate_export_destination(output, job)?;
                 report.export(output, job)?;
             }
             let mut value = serde_json::to_value(&report)?;
@@ -583,7 +584,7 @@ fn call(
                 None
             };
             let output = a.output.as_deref().map(|p| path(root, p));
-            let outcome = zero_tui::analysis::analyze_with_export(
+            let (outcome, yara_sources) = zero_tui::analysis::analyze_for_snapshot(
                 session,
                 &linux::Request {
                     image: &path(root, &a.image),
@@ -669,7 +670,12 @@ fn call(
                     Ok(json!({"symbol_choices":labels,"needs_symbol_choice":true}))
                 }
                 Outcome::Ready(result) => {
-                    let id = zero_tui::snapshots::Snapshots::insert_shared(snapshots, result, job)?;
+                    let id = zero_tui::snapshots::Snapshots::insert_shared_with_sources(
+                        snapshots,
+                        result,
+                        yara_sources,
+                        job,
+                    )?;
                     let mut snapshots = snapshots
                         .lock()
                         .map_err(|_| anyhow::anyhow!("快照锁不可用"))?;
@@ -722,7 +728,8 @@ fn call(
                 start,
                 end,
             };
-            let outcome = zero_tui::analysis::analyze(
+            let output = path(root, &a.output);
+            let outcome = zero_tui::analysis::analyze_with_export(
                 session,
                 &linux::Request {
                     image: &path(root, &a.image),
@@ -749,6 +756,7 @@ fn call(
                     swapfile: a.swapfile.map(|p| path(root, &p)),
                     ..Default::default()
                 },
+                Some(&output),
                 job,
             )?;
             match outcome {
@@ -756,8 +764,6 @@ fn call(
                     Ok(json!({"symbol_choices":labels,"needs_symbol_choice":true}))
                 }
                 Outcome::Ready(result) => {
-                    let output = path(root, &a.output);
-                    store::export_rows(&output, &result, result.rows.iter(), job)?;
                     let mut page = result_page(result, 0, MAX_ROWS);
                     if let Some(page) = page.as_object_mut() {
                         page.insert("output".into(), json!(output));

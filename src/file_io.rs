@@ -105,35 +105,28 @@ fn path_stamp_with(path: &Path, follow: bool) -> io::Result<FileStamp> {
 }
 
 #[cfg(windows)]
-pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
-    use std::os::windows::io::AsRawHandle;
+pub(crate) fn windows_handle_identity(
+    file: &File,
+) -> io::Result<(
+    (u64, u128),
+    windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+)> {
+    use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
-
-    let basic_info_size = u32::try_from(size_of::<FILE_BASIC_INFO>()).map_err(io::Error::other)?;
     let file_id_size = u32::try_from(size_of::<FILE_ID_INFO>()).map_err(io::Error::other)?;
     let handle = file.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let mut times = FILE_BASIC_INFO::default();
     let mut id = FILE_ID_INFO::default();
-    // The handle is borrowed for these synchronous queries and the output
-    // buffers have the size and layout of the requested Windows structures.
-    let (volume, id) = unsafe {
-        if GetFileInformationByHandle(handle, &mut info) == 0
-            || GetFileInformationByHandleEx(
-                handle,
-                FileBasicInfo,
-                (&raw mut times).cast(),
-                basic_info_size,
-            ) == 0
-        {
+    // The handle and correctly sized output buffers live through these synchronous calls.
+    let identity = unsafe {
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
             return Err(io::Error::last_os_error());
         }
         if GetFileInformationByHandleEx(handle, FileIdInfo, (&raw mut id).cast(), file_id_size) == 0
         {
-            // Some filesystems only expose the legacy 64-bit identifier.
             let legacy = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
             (info.dwVolumeSerialNumber.into(), legacy.into())
         } else {
@@ -143,6 +136,30 @@ pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
             )
         }
     };
+    Ok((identity, info))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let ((volume, id), info) = windows_handle_identity(file)?;
+    let basic_info_size = u32::try_from(size_of::<FILE_BASIC_INFO>()).map_err(io::Error::other)?;
+    let mut times = FILE_BASIC_INFO::default();
+    // The handle and FILE_BASIC_INFO buffer remain valid for this synchronous query.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut times).cast(),
+            basic_info_size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     let timestamp = |ticks: i64| (ticks / 10_000_000, (ticks % 10_000_000) * 100);
     Ok(FileStamp {
         volume,

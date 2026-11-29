@@ -576,6 +576,7 @@ fn main() -> Result<()> {
             &job,
         )?;
         if let Some(path) = output {
+            store::validate_export_destination(path, &job)?;
             report.export(path, &job)?;
             eprintln!("诊断报告已导出: {}", path.display());
         } else {

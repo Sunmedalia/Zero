@@ -9,8 +9,13 @@ pub fn analyze(
     options: &Options,
     job: &Job,
 ) -> Result<Outcome> {
-    let compiled =
-        crate::analysis::validate_and_compile_pattern(request.plugin, options, request.cache, job)?;
+    let compiled = crate::analysis::validate_and_compile_pattern(
+        request.plugin,
+        options,
+        request.cache,
+        request.use_cache,
+        job,
+    )?;
     let spec = compiled.as_ref().map(|compiled| &compiled.spec);
     let mut outcome = analyze_with_yara(image, request, dump, options, spec, job)?;
     if let Some(compiled) = &compiled {
