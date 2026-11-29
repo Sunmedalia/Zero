@@ -417,8 +417,15 @@ impl App {
                     error.clear();
                 } else if index >= YARA_LIB_SET_FIELD_BASE {
                     let set_idx = index - YARA_LIB_SET_FIELD_BASE;
-                    if let Some(name) = yara_library.available.get(set_idx).map(|s| s.name.clone())
-                    {
+                    let target_name =
+                        yara_library
+                            .display_entries()
+                            .get(set_idx)
+                            .map(|entry| match entry {
+                                YaraSetEntry::Available(set) => set.name.clone(),
+                                YaraSetEntry::Missing(name) => (*name).to_owned(),
+                            });
+                    if let Some(name) = target_name {
                         yara_library.toggle_set(&name);
                         error.clear();
                     }
@@ -426,6 +433,13 @@ impl App {
                     *cursor = fields.get(index).map_or(0, String::len);
                     *selected = true;
                 }
+                return false;
+            }
+            if click
+                && matches!(self.dialog, Some(Dialog::RulesImport { .. }))
+                && hits.rules_browse_button.contains(point)
+            {
+                self.dialog_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
                 return false;
             }
             if click

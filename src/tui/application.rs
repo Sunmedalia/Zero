@@ -44,6 +44,7 @@ impl App {
         self.prepared_stamp = None;
         self.verified = None;
         self.result_origins.clear();
+        self.clear_yara_result_state();
         self.analysis_options.os = os;
         let banner = self.results.get(Plugin::Banners.name()).cloned();
         self.windows = match os {
@@ -262,8 +263,8 @@ impl App {
             terminal_size: std::cell::Cell::new(None),
             cache_page: Default::default(),
             rules_page: Default::default(),
-            result_yara_stamps: HashMap::new(),
-            stale_yara_results: HashSet::new(),
+            yara_result_snapshots: HashMap::new(),
+            yara_freshness: HashMap::new(),
             open_tabs: Vec::new(),
             drag: None,
             column_drag: None,
@@ -413,7 +414,7 @@ impl App {
             self.refresh_rules_page();
         }
         if page == Page::Analysis {
-            self.refresh_yara_staleness();
+            self.schedule_yara_freshness_check(None);
         }
         if page != Page::Analysis && page != Page::Rules {
             self.refresh_assets();
@@ -527,6 +528,7 @@ impl App {
         self.prepared_stamp = None;
         self.verified = None;
         self.result_origins.clear();
+        self.clear_yara_result_state();
         self.symbol_retry = None;
         self.preparation = Preparation::ChooseImage;
         self.preparation_candidates.clear();
@@ -1306,7 +1308,9 @@ impl App {
         self.history_revision += 1;
         self.history = None;
         self.restore_request_view();
-        self.refresh_yara_staleness();
+        if plugin.is_yara_scan() {
+            self.schedule_yara_freshness_check(None);
+        }
         self.detail_scroll = 0;
         self.focus = Focus::Content;
         self.refresh_plugin_status(plugin);
@@ -1369,10 +1373,32 @@ impl App {
                 .pending_execution
                 .as_ref()
                 .is_some_and(|pending| pending.plugin == plugin);
-        let yara_fresh =
-            self.result_matches_yara_library(&draft_key, plugin, &self.analysis_options.clone());
+        if plugin.is_yara_scan() && self.analysis_options.yara_library.is_some() {
+            let has_usable_memory = self
+                .results
+                .shared(&draft_key)
+                .is_some_and(|result| self.result_matches_symbol(result))
+                && self.yara_result_snapshots.contains_key(&draft_key);
+            if has_usable_memory
+                && self.yara_freshness.get(&draft_key) != Some(&YaraFreshness::Stale)
+            {
+                // Never treat a rule-library result as current before the background
+                // manifest check confirms no selected rule/include changed.
+                self.schedule_yara_freshness_check(Some((plugin, draft_key)));
+                if self.job.is_none() {
+                    self.status = "正在后台检查 YARA 规则库是否变化…".into();
+                }
+                return;
+            }
+            if self.image.is_some() {
+                self.request_analysis(false);
+            } else {
+                self.status = "尚未选用镜像；1 资源库选用".into();
+            }
+            return;
+        }
         let cached = match self.results.shared(&draft_key).cloned() {
-            Some(result) if self.result_matches_symbol(&result) && yara_fresh => {
+            Some(result) if self.result_matches_symbol(&result) => {
                 if !plugin_in_flight {
                     self.results.insert(plugin.name().into(), result);
                     self.result_requests
@@ -1384,11 +1410,9 @@ impl App {
             }
             Some(_) => false,
             None => {
-                yara_fresh
-                    && self
-                        .results
-                        .get(plugin.name())
-                        .is_some_and(|r| self.result_matches_symbol(r))
+                self.results
+                    .get(plugin.name())
+                    .is_some_and(|r| self.result_matches_symbol(r))
                     && self
                         .result_requests
                         .get(plugin.name())

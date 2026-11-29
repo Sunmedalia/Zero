@@ -59,9 +59,21 @@ impl App {
                 error.clear();
             } else if *field >= YARA_LIB_SET_FIELD_BASE && key.code == KeyCode::Char(' ') {
                 let set_idx = *field - YARA_LIB_SET_FIELD_BASE;
-                if let Some(name) = yara_library.available.get(set_idx).map(|s| s.name.clone()) {
+                let target_name =
+                    yara_library
+                        .display_entries()
+                        .get(set_idx)
+                        .map(|entry| match entry {
+                            YaraSetEntry::Available(set) => set.name.clone(),
+                            YaraSetEntry::Missing(name) => (*name).to_owned(),
+                        });
+                if let Some(name) = target_name {
                     yara_library.toggle_set(&name);
                     error.clear();
+                    let visible = self.parameter_fields_for_dialog(*advanced, yara_library);
+                    if !visible.contains(field) {
+                        *field = YARA_LIB_MODE_FIELD;
+                    }
                 }
             } else if (key.code == KeyCode::F(7)
                 || (key.code == KeyCode::Char('t')
@@ -349,6 +361,23 @@ impl App {
                                         !names.is_empty(),
                                         "请指定至少一个 YARA 规则集名称"
                                     );
+                                    if yara_library.loaded && yara_library.load_error.is_none() {
+                                        for name in names {
+                                            match yara_library
+                                                .available
+                                                .iter()
+                                                .find(|set| &set.name == name)
+                                            {
+                                                None => anyhow::bail!(
+                                                    "YARA 规则集 {name} 已缺失（不存在），请取消勾选或重新导入"
+                                                ),
+                                                Some(set) if !set.enabled => anyhow::bail!(
+                                                    "YARA 规则集 {name} 已停用，请先在规则页启用或取消勾选"
+                                                ),
+                                                Some(_) => {}
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
                                 crate::yara::YaraSpec::validate_inputs(
@@ -406,7 +435,7 @@ impl App {
                         self.save_view();
                         self.analysis_options = options;
                         self.restore_view();
-                        self.refresh_yara_staleness();
+                        self.schedule_yara_freshness_check(None);
                         self.status = "参数已保存；Ctrl+R 明确运行".into();
                         return;
                     }
@@ -446,7 +475,16 @@ impl App {
         self.dialog = Some(dialog);
     }
     pub(super) fn rules_import_key(&mut self, mut dialog: Dialog, key: KeyEvent) {
-        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let open_browser = (key.code == KeyCode::Char('o')
+            && key.modifiers.contains(KeyModifiers::CONTROL))
+            || matches!(
+                (&dialog, key.code),
+                (
+                    Dialog::RulesImport { field: 3, .. },
+                    KeyCode::Enter | KeyCode::Char(' ')
+                )
+            );
+        if open_browser {
             self.back_dialog = Some(Box::new(dialog));
             self.open_files(InputKind::YaraRulePath);
             return;
@@ -493,11 +531,11 @@ impl App {
             ) {
                 *field = (*field
                     + if matches!(key.code, KeyCode::BackTab | KeyCode::Up) {
-                        2
+                        3
                     } else {
                         1
                     })
-                    % 3;
+                    % 4;
                 *cursor = fields.get(*field).map_or(0, String::len);
                 *selected = true;
             } else if let Some(text) = fields.get_mut(*field) {
@@ -1349,6 +1387,7 @@ impl App {
                     {
                         self.clear_plugin_tabs();
                         self.results.retain(|key, _| key == Plugin::Banners.name());
+                        self.clear_yara_result_state();
                         self.result_requests.clear();
                         self.views.clear();
                         self.history_revision += 1;

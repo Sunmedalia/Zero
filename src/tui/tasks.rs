@@ -175,7 +175,7 @@ impl App {
                     | Work::RefreshLookup
                     | Work::Catalog(_, _)
                     | Work::CatalogDownload(_)
-                    | Work::CheckYaraRules(_)
+                    | Work::CheckYaraRules(..)
             )
             .then(PathBuf::new)
         });
@@ -387,7 +387,7 @@ impl App {
                     }
 
                     Work::Inventory => context.inventory(&worker_job).map(WorkerEvent::Inventory),
-                    Work::CheckYaraRules(target) => {
+                    Work::CheckYaraRules(target, rules_version) => {
                         let checked = crate::engine_service::yara_library_check(
                             &cache,
                             target.as_deref(),
@@ -395,7 +395,11 @@ impl App {
                         )?;
                         let sets = crate::engine_service::yara_library_list(&cache)
                             .map_err(|err| format!("{err:#}"));
-                        Ok(WorkerEvent::YaraRulesChecked { checked, sets })
+                        Ok(WorkerEvent::YaraRulesChecked {
+                            rules_version,
+                            checked,
+                            sets,
+                        })
                     }
                     Work::RemoveCache(paths) => {
                         session.clear();
@@ -575,7 +579,7 @@ impl App {
                             .map(WorkerEvent::Cleared)
                     }
                     Work::Analyze(force) => context
-                        .analyze(
+                        .analyze_with_yara_manifest(
                             &mut session,
                             &image,
                             &symbols,
@@ -586,7 +590,9 @@ impl App {
                             &analysis_options,
                             &worker_job,
                         )
-                        .map(WorkerEvent::Done),
+                        .map(|(outcome, manifest)| {
+                            WorkerEvent::DoneWithYaraManifest(outcome, manifest)
+                        }),
                     Work::MatchLocal(paths, stamp) => {
                         let (report, banner) =
                             context.match_local(&mut session, &image, &paths, &worker_job)?;
@@ -611,7 +617,7 @@ impl App {
                 Ok(Err(error)) => WorkerEvent::Failed(format!("{error:#}")),
                 Err(_) => WorkerEvent::Failed("分析线程 panic；任务已终止".into()),
             };
-            if matches!(event, WorkerEvent::Done(_)) {
+            if matches!(event, WorkerEvent::DoneWithYaraManifest(..)) {
                 let _ = tx.send(WorkerEvent::Progress(format!(
                     "结果来源: {} · {}",
                     if origin_job.served_from_cache() {
@@ -686,9 +692,13 @@ impl App {
                     self.status =
                         "缓存已刷新 · Space 勾选 · x 清理 · Delete 删除 · Enter 打开／折叠".into();
                 }
-                WorkerEvent::YaraRulesChecked { checked, sets } => {
+                WorkerEvent::YaraRulesChecked {
+                    rules_version,
+                    checked,
+                    sets,
+                } => {
                     self.finish_worker();
-                    self.apply_yara_rules_checked(checked, sets);
+                    self.apply_yara_rules_checked(rules_version, checked, sets);
                 }
                 WorkerEvent::Opened(path, result) => {
                     self.finish_worker();
@@ -817,6 +827,7 @@ impl App {
                     self.finish_worker();
                     self.clear_plugin_tabs();
                     self.results.clear();
+                    self.clear_yara_result_state();
                     self.views.clear();
                     self.refresh_assets();
                     self.status = format!(
@@ -895,6 +906,7 @@ impl App {
                     let banner = self.results.get(Plugin::Banners.name()).cloned();
                     self.clear_plugin_tabs();
                     self.results.clear();
+                    self.clear_yara_result_state();
                     if let Some(banner) = banner {
                         self.results.insert(Plugin::Banners.name().into(), banner);
                     }
@@ -988,140 +1000,12 @@ impl App {
                         selected: 0,
                     });
                 }
+                #[cfg(test)]
                 WorkerEvent::Done(outcome) => {
-                    let cached = self.job.as_ref().is_some_and(Job::served_from_cache);
-                    if matches!(&outcome, Outcome::Ready(_))
-                        && let Some(job) = &self.job
-                    {
-                        let plugin = self
-                            .active_request
-                            .as_ref()
-                            .map_or(self.plugin, |r| r.plugin);
-                        let origin = format!(
-                            "{} · {}{}",
-                            if job.served_from_cache() {
-                                "读取缓存"
-                            } else {
-                                "重新分析"
-                            },
-                            status::format_duration(
-                                self.started.map_or(0.0, |s| s.elapsed().as_secs_f64())
-                            ),
-                            if job.prepared_image() {
-                                "（含镜像校验）"
-                            } else {
-                                ""
-                            }
-                        );
-                        if let Some(request) = &self.active_request {
-                            self.result_origins
-                                .insert(request.key.clone(), origin.clone());
-                        }
-                        self.result_origins.insert(plugin.name().into(), origin);
-                    }
-                    self.finish_worker();
-                    match outcome {
-                        Outcome::Choose(labels) => {
-                            self.symbol_retry = self
-                                .active_request
-                                .take()
-                                .map(|r| SymbolRetry::Analysis(Box::new(r.snapshot)));
-                            self.status = "多个匹配 ISF，必须选择".into();
-                            self.dialog = Some(Dialog::Symbols {
-                                labels,
-                                selected: 0,
-                            });
-                        }
-                        Outcome::Ready(mut result) => {
-                            // A digest-keyed engine cache can return the label of an
-                            // identical candidate from a previous run (e.g. an alias).
-                            if cached
-                                && !result.symbol.is_empty()
-                                && let Some(choice) = &self.choice
-                            {
-                                result.symbol.clone_from(choice);
-                            }
-                            self.last_error = None;
-                            let execution = self.active_request.take();
-                            let request_key = execution.as_ref().map(|r| r.key.clone());
-                            let origin = request_key
-                                .as_deref()
-                                .and_then(|key| self.result_origins.get(key))
-                                .or_else(|| self.result_origins.get(&result.plugin))
-                                .map(String::as_str)
-                                .unwrap_or("本次会话已加载");
-                            let label = format!(
-                                "{} · {} 条 · {} · {}{}",
-                                result.plugin,
-                                result.rows.len(),
-                                origin,
-                                if result.complete { "完整" } else { "部分" },
-                                if result.diagnostics.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(
-                                        " · {} 条诊断：{}（v 查看）",
-                                        result.diagnostics.len(),
-                                        status::diagnostic_summary(&result.diagnostics)
-                                    )
-                                }
-                            );
-                            // One allocation shared by the request key and the
-                            // plugin key: no row copy on the UI thread.
-                            let result = Arc::new(result);
-                            self.results
-                                .insert(result.plugin.clone(), Arc::clone(&result));
-                            let active = if let Some(request) = execution {
-                                if request.plugin.is_yara_scan()
-                                    && let Some(selection) = &request.snapshot.options.yara_library
-                                {
-                                    let stamp =
-                                        rules_page::yara_library_stamp(&self.cache, selection);
-                                    self.result_yara_stamps
-                                        .insert(request.key.clone(), stamp.clone());
-                                    self.result_yara_stamps
-                                        .insert(request.plugin.name().into(), stamp);
-                                    self.stale_yara_results.remove(&request.key);
-                                }
-                                self.result_requests
-                                    .insert(request.plugin.name().into(), request.parameters);
-                                self.results
-                                    .insert(request.key.clone(), Arc::clone(&result));
-                                self.bind_plugin_request(request.plugin, request.key)
-                            } else {
-                                let active =
-                                    self.history.is_none() && self.active_detail().is_none();
-                                if active {
-                                    self.row = self.row.min(self.visible().len().saturating_sub(1));
-                                }
-                                active
-                            };
-                            if active && self.page == Page::Analysis {
-                                self.status = label;
-                                self.focus = Focus::Content;
-                            } else {
-                                if self.page == Page::Analysis {
-                                    self.refresh_active_tab_status();
-                                } else if self.last_error.as_deref() != Some(&self.status) {
-                                    self.status = match self.page {
-                                        Page::Cache => {
-                                            "Tab 切换范围/条目 · Enter 打开 · Delete 删除 · x 清理已勾选 · r 刷新"
-                                                .into()
-                                        }
-                                        Page::Rules => {
-                                            "a 导入规则 · Space 启停 · t 校验 · T 全部校验 · Delete 移除 · r 刷新"
-                                                .into()
-                                        }
-                                        Page::Assets => {
-                                            "Space 选用 · Enter 选用并进入分析 · ? 命令面板".into()
-                                        }
-                                        Page::Analysis => self.status.clone(),
-                                    };
-                                }
-                                log_message = Some(format!("后台完成 · {label}"));
-                            }
-                        }
-                    }
+                    self.handle_analysis_done(outcome, None, &mut log_message);
+                }
+                WorkerEvent::DoneWithYaraManifest(outcome, manifest) => {
+                    self.handle_analysis_done(outcome, manifest, &mut log_message);
                 }
             }
             if !progress_event {
@@ -1150,6 +1034,153 @@ impl App {
         }
         changed |= self.resolve_enter_intent();
         changed
+    }
+    fn handle_analysis_done(
+        &mut self,
+        outcome: Outcome,
+        yara_manifest: Option<crate::yara_library::SourceManifest>,
+        log_message: &mut Option<String>,
+    ) {
+        let cached = self.job.as_ref().is_some_and(Job::served_from_cache);
+        if matches!(&outcome, Outcome::Ready(_))
+            && let Some(job) = &self.job
+        {
+            let plugin = self
+                .active_request
+                .as_ref()
+                .map_or(self.plugin, |r| r.plugin);
+            let origin = format!(
+                "{} · {}{}",
+                if job.served_from_cache() {
+                    "读取缓存"
+                } else {
+                    "重新分析"
+                },
+                status::format_duration(self.started.map_or(0.0, |s| s.elapsed().as_secs_f64())),
+                if job.prepared_image() {
+                    "（含镜像校验）"
+                } else {
+                    ""
+                }
+            );
+            if let Some(request) = &self.active_request {
+                self.result_origins
+                    .insert(request.key.clone(), origin.clone());
+            }
+            self.result_origins.insert(plugin.name().into(), origin);
+        }
+        self.finish_worker();
+        match outcome {
+            Outcome::Choose(labels) => {
+                self.symbol_retry = self
+                    .active_request
+                    .take()
+                    .map(|r| SymbolRetry::Analysis(Box::new(r.snapshot)));
+                self.status = "多个匹配 ISF，必须选择".into();
+                self.dialog = Some(Dialog::Symbols {
+                    labels,
+                    selected: 0,
+                });
+            }
+            Outcome::Ready(mut result) => {
+                // A digest-keyed engine cache can return the label of an
+                // identical candidate from a previous run (e.g. an alias).
+                if cached
+                    && !result.symbol.is_empty()
+                    && let Some(choice) = &self.choice
+                {
+                    result.symbol.clone_from(choice);
+                }
+                self.last_error = None;
+                let execution = self.active_request.take();
+                let request_key = execution.as_ref().map(|r| r.key.clone());
+                let origin = request_key
+                    .as_deref()
+                    .and_then(|key| self.result_origins.get(key))
+                    .or_else(|| self.result_origins.get(&result.plugin))
+                    .map(String::as_str)
+                    .unwrap_or("本次会话已加载");
+                let label = format!(
+                    "{} · {} 条 · {} · {}{}",
+                    result.plugin,
+                    result.rows.len(),
+                    origin,
+                    if result.complete { "完整" } else { "部分" },
+                    if result.diagnostics.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " · {} 条诊断：{}（v 查看）",
+                            result.diagnostics.len(),
+                            status::diagnostic_summary(&result.diagnostics)
+                        )
+                    }
+                );
+                // One allocation shared by the request key and the
+                // plugin key: no row copy on the UI thread.
+                let result = Arc::new(result);
+                self.results
+                    .insert(result.plugin.clone(), Arc::clone(&result));
+                let mut should_check_yara = false;
+                let active = if let Some(request) = execution {
+                    if request.plugin.is_yara_scan()
+                        && let Some(selection) = &request.snapshot.options.yara_library
+                        && let Some(manifest) = yara_manifest
+                    {
+                        self.yara_result_snapshots.insert(
+                            request.key.clone(),
+                            YaraResultSnapshot {
+                                selection: selection.clone(),
+                                manifest,
+                            },
+                        );
+                        self.yara_freshness
+                            .insert(request.key.clone(), YaraFreshness::Fresh);
+                        should_check_yara = true;
+                    }
+                    self.result_requests
+                        .insert(request.plugin.name().into(), request.parameters);
+                    self.results
+                        .insert(request.key.clone(), Arc::clone(&result));
+                    self.bind_plugin_request(request.plugin, request.key)
+                } else {
+                    let active = self.history.is_none() && self.active_detail().is_none();
+                    if active {
+                        self.row = self.row.min(self.visible().len().saturating_sub(1));
+                    }
+                    active
+                };
+                if should_check_yara {
+                    // Verify asynchronously against current disk state so edits made
+                    // during the scan are detected without false positives from baseline writes.
+                    self.schedule_yara_freshness_check(None);
+                }
+                if active && self.page == Page::Analysis {
+                    self.status = label;
+                    self.focus = Focus::Content;
+                } else {
+                    if self.page == Page::Analysis {
+                        self.refresh_active_tab_status();
+                    } else if self.last_error.as_deref() != Some(&self.status) {
+                        self.status = match self.page {
+                            Page::Cache => {
+                                "Tab 切换范围/条目 · Enter 打开 · Delete 删除 · x 清理已勾选 · r 刷新"
+                                    .into()
+                            }
+                            Page::Rules => {
+                                "a 导入规则 · Space 启停 · t 校验 · T 全部校验 · Delete 移除 · r 刷新"
+                                    .into()
+                            }
+                            Page::Assets => {
+                                "Space 选用 · Enter 选用并进入分析 · ? 命令面板".into()
+                            }
+                            Page::Analysis => self.status.clone(),
+                        };
+                    }
+                    *log_message = Some(format!("后台完成 · {label}"));
+                }
+            }
+        }
     }
     /// Join a cancelled worker for at most `limit`, then detach it. Used on
     /// exit, after the terminal has been restored.

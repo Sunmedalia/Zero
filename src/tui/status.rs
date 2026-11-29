@@ -102,11 +102,16 @@ impl App {
             .is_some_and(|r| !self.result_matches_symbol(r))
         {
             Some("旧符号结果 · Ctrl+R 重新分析")
-        } else if self
-            .stale_yara_results
-            .contains(&self.displayed_request_key())
-        {
-            Some("旧规则结果 · Ctrl+R 重新分析")
+        } else if let Some(freshness) = self.yara_freshness.get(&self.displayed_request_key()) {
+            match freshness {
+                YaraFreshness::Stale => Some("旧规则结果 · Ctrl+R 重新分析"),
+                YaraFreshness::Unconfirmed(_) => Some("规则状态无法确认 · Ctrl+R 重新分析"),
+                YaraFreshness::Fresh | YaraFreshness::Checking => self
+                    .result_origins
+                    .get(&self.displayed_request_key())
+                    .or_else(|| self.result_origins.get(self.plugin.name()))
+                    .map(String::as_str),
+            }
         } else {
             self.result_origins
                 .get(&self.displayed_request_key())

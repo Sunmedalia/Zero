@@ -19,6 +19,7 @@ impl App {
                 available: self.rules_page.sets.clone(),
                 selected_sets,
                 load_error: self.rules_page.error.clone(),
+                loaded: self.rules_page.loaded,
             }
         } else {
             YaraLibraryForm::default()
@@ -805,7 +806,7 @@ impl App {
     /// Help is generated from the action table, so a new binding cannot be
     /// added without appearing here.
     pub(super) fn help(&mut self) {
-        let mut text = "ZERO 取证工作台\n\n1 资源库 · 2 分析 · S 自动/Linux/Windows · Ctrl+←/→ 切换页面\nTab / Shift+Tab 切换区域；↑↓ 或 j/k 导航；PgUp/PgDn/Home/End 翻页\n\n镜像与符号：\n资源库 Space 选用；Enter 选用高亮项并进入分析（匹配完成后自动进入）；再次点击高亮行等同 Space；d 查看详情。\n选用镜像后自动识别内核并匹配本地；x 进入分析；点击或 Enter 选择插件即显示已有结果或运行。\nM 使用 GitHub 完整 banner / Windows PDB 精确查询、下载并选用；多候选手动选择。独立下载 w 只保存文件。\n"
+        let mut text = "ZERO 取证工作台\n\n1 资源库 · 2 分析 · 3 缓存 · 4 规则（兼容 F2/F3/F4） · S 自动/Linux/Windows · Ctrl+←/→ 切换页面\nTab / Shift+Tab 切换区域；↑↓ 或 j/k 导航；PgUp/PgDn/Home/End 翻页\n\n镜像与符号：\n资源库 Space 选用；Enter 选用高亮项并进入分析（匹配完成后自动进入）；再次点击高亮行等同 Space；d 查看详情。\n选用镜像后自动识别内核并匹配本地；x 进入分析；点击或 Enter 选择插件即显示已有结果或运行。\nM 使用 GitHub 完整 banner / Windows PDB 精确查询、下载并选用；多候选手动选择。独立下载 w 只保存文件。\n"
             .to_owned();
         for section in [
             AssetSection::Images,
@@ -843,6 +844,16 @@ impl App {
                     .join(" · ")
             ));
         }
+        text.push_str("\n规则库（4 规则页）：\n");
+        text.push_str(
+            &ACTIONS
+                .iter()
+                .filter(|action| action.scope == Scope::Rules)
+                .map(|action| action.label)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        text.push_str("\n导入弹窗支持 Ctrl+O 浏览文件/目录、Ctrl+L 路径补全；移除仅移出登记，不删除源文件。YARA 扫描插件在 P 参数表单中可选规则库，Ctrl+G 可跳转规则页。\n");
         text.push_str("\n远程详情：w 下载到 symbols · L 在本地库定位 · c 取消下载 · Esc 返回\n\n分析：P 适用参数 · Ctrl+R 运行 · D Dump · Alt+←/→ 横向滚动\n资源库 K / 分析页 g 打开符号表生成控制台\n\n详情弹窗：c 复制全文 · t / ⤢ 展开为标签页；详情标签页 ↑↓ 滚动、c 复制、Ctrl+W 关闭\n\nCtrl+P / ? 命令面板（空格分隔多个词，不区分大小写，可用 cache、dump、pid 等英文词）\nEsc 关闭弹窗；分析页先清除筛选，再取消任务 · q 退出（弹窗确认）· Ctrl+C 立即退出\n文件弹窗：Space 选用 · Enter 打开目录／进入分析控制台，d 详情 · Shift+Space 选用符号目录 · ← 上级 · Tab 切换目录 · p 输入路径\nDump：Alt+1…7 切换模式 · Tab 字段 · Ctrl+Enter 运行\n");
         self.dialog = Some(Dialog::Detail {
             title: "详情",

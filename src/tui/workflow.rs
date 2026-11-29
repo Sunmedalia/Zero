@@ -206,7 +206,7 @@ impl App {
             if yara_library.mode == YaraLibraryMode::Named {
                 fields.extend(
                     YARA_LIB_SET_FIELD_BASE
-                        ..(YARA_LIB_SET_FIELD_BASE + yara_library.available.len()),
+                        ..(YARA_LIB_SET_FIELD_BASE + yara_library.display_entries().len()),
                 );
             }
             fields.extend([7, 32, 33]);

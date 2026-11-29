@@ -30,6 +30,12 @@ pub(super) struct YaraLibraryForm {
     pub(super) available: Vec<crate::yara_library::RuleSet>,
     pub(super) selected_sets: Vec<String>,
     pub(super) load_error: Option<String>,
+    pub(super) loaded: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) enum YaraSetEntry<'a> {
+    Available(&'a crate::yara_library::RuleSet),
+    Missing(&'a str),
 }
 impl YaraLibraryForm {
     pub(super) fn cycle_mode(&mut self, back: bool) {
@@ -68,6 +74,28 @@ impl YaraLibraryForm {
     pub(super) fn has_enabled_sets(&self) -> bool {
         self.available.iter().any(|s| s.enabled)
     }
+    pub(super) fn display_entries(&self) -> Vec<YaraSetEntry<'_>> {
+        let mut entries: Vec<YaraSetEntry<'_>> =
+            self.available.iter().map(YaraSetEntry::Available).collect();
+        for name in &self.selected_sets {
+            if !self.available.iter().any(|set| &set.name == name) {
+                entries.push(YaraSetEntry::Missing(name.as_str()));
+            }
+        }
+        entries
+    }
+}
+#[derive(Clone, Debug)]
+pub(super) struct YaraResultSnapshot {
+    pub(super) selection: crate::yara_library::YaraLibrarySelection,
+    pub(super) manifest: crate::yara_library::SourceManifest,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum YaraFreshness {
+    Fresh,
+    Checking,
+    Stale,
+    Unconfirmed(String),
 }
 #[derive(Clone)]
 pub(super) enum Dialog {
@@ -259,7 +287,7 @@ pub(super) enum Work {
     Download(RemoteMatch),
     Catalog(String, bool),
     CatalogDownload(RemoteMatch),
-    CheckYaraRules(Option<String>),
+    CheckYaraRules(Option<String>, u64),
 }
 pub(super) enum SymbolRetry {
     Analysis(Box<ExecutionSnapshot>),
@@ -291,8 +319,11 @@ pub(super) enum WorkerEvent {
     Links(Vec<RemoteMatch>),
     Downloaded(PathBuf),
     Progress(String),
+    #[cfg(test)]
     Done(Outcome),
+    DoneWithYaraManifest(Outcome, Option<crate::yara_library::SourceManifest>),
     YaraRulesChecked {
+        rules_version: u64,
         checked: Vec<crate::yara_library::RuleSet>,
         sets: Result<Vec<crate::yara_library::RuleSet>, String>,
     },
@@ -312,6 +343,7 @@ pub(super) struct HitMap {
     pub(super) rules_offset: usize,
     pub(super) rules_detail: Rect,
     pub(super) rules_detail_total: usize,
+    pub(super) rules_browse_button: Rect,
     pub(super) header: Rect,
     /// Clickable header fields: image on the first row, symbol on the second
     /// when the header has one.
@@ -407,8 +439,8 @@ pub struct App {
     pub(super) inspector_running: bool,
     pub(super) cache_page: cache_page::CachePage,
     pub(super) rules_page: rules_page::RulesPage,
-    pub(super) result_yara_stamps: HashMap<String, String>,
-    pub(super) stale_yara_results: HashSet<String>,
+    pub(super) yara_result_snapshots: HashMap<String, YaraResultSnapshot>,
+    pub(super) yara_freshness: HashMap<String, YaraFreshness>,
     pub(super) page: Page,
     pub(super) section: AssetSection,
     pub(super) symbol_source: AssetSection,

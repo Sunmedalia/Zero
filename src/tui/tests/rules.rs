@@ -626,11 +626,12 @@ fn yara_library_changes_invalidate_in_memory_results_and_show_diagnostics() {
     assert_eq!(first.rows.len(), 1);
     assert!(first.rows[0].iter().any(|c| c.contains("hit_sentinel")));
 
-    // Modify source .yar file on disk; switching back to Analysis marks result as stale.
+    // Modify source .yar file on disk; switching back to Analysis triggers async manifest check and marks result as stale.
     std::fs::write(&rule, ALT_RULE).unwrap();
     app.switch_page(Page::Rules);
     settle_rules(&mut app);
     app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
     assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
 
     // Activating the plugin must NOT reuse the stale in-memory result; it re-runs and gets new hits + source-change diagnostic.
@@ -684,6 +685,7 @@ fn rules_page_ignores_stale_query_mutation_and_check_events() {
         9,
         2,
         Box::new(WorkerEvent::YaraRulesChecked {
+            rules_version: app.rules_page.version,
             checked: vec![],
             sets: Ok(vec![]),
         }),
@@ -693,6 +695,7 @@ fn rules_page_ignores_stale_query_mutation_and_check_events() {
         10,
         1,
         Box::new(WorkerEvent::YaraRulesChecked {
+            rules_version: app.rules_page.version,
             checked: vec![],
             sets: Ok(vec![]),
         }),
@@ -700,11 +703,505 @@ fn rules_page_ignores_stale_query_mutation_and_check_events() {
     app.drain();
     assert_eq!(app.rules_page.sets.len(), 1);
     assert_eq!(app.rules_page.sets[0].name, "current");
+}
 
-    // Stale background list refresh with bumped version is ignored.
-    app.refresh_rules_page();
-    app.rules_page.version = app.rules_page.version.wrapping_add(1);
+#[test]
+fn s1_detects_unchecked_inc_edit_during_scan_edit_and_dir_add_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let image = dir.path().join("mem.raw");
+    std::fs::write(
+        &image,
+        b"prefix TUI_YARA_SENTINEL middle TUI_YARA_SECOND tail TUI_YARA_THIRD end",
+    )
+    .unwrap();
+
+    // 1a) Unchecked rule set with .inc include file modified on disk.
+    let rules_dir = dir.path().join("inc_rules");
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    let inc_file = rules_dir.join("defs.inc");
+    let main_file = rules_dir.join("main.yar");
+    std::fs::write(&inc_file, VALID_RULE).unwrap();
+    std::fs::write(&main_file, "include \"defs.inc\"\n").unwrap();
+    // Registered WITHOUT calling yara_library_check -> last_check is None!
+    crate::engine_service::yara_library_add(&cache, "inc_set", &rules_dir).unwrap();
+
+    let mut app = App::new(
+        Some(image.clone()),
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings {
+            remote_symbols: false,
+            ..Settings::default()
+        },
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library = Some(crate::yara_library::YaraLibrarySelection::AllEnabled);
+
+    app.activate_plugin(Plugin::LinuxYarascan);
     settle_rules(&mut app);
+    let r1 = app.result().expect("initial inc scan").clone();
+    assert_eq!(r1.rows.len(), 1);
+    assert!(r1.rows[0].iter().any(|c| c.contains("hit_sentinel")));
+    assert_ne!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+
+    // Edit ONLY the included .inc file (never checked).
+    std::fs::write(&inc_file, ALT_RULE).unwrap();
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
+    assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+
+    // Activating re-runs and picks up hit_second.
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+    let r2 = app.result().expect("updated inc scan").clone();
+    assert_eq!(r2.rows.len(), 1);
+    assert!(r2.rows[0].iter().any(|c| c.contains("hit_second")));
+
+    // 1b) File modified DURING analysis (after compile captured manifest, before Done arrives).
+    let selection = crate::yara_library::YaraLibrarySelection::AllEnabled;
+    let compiled_manifest =
+        crate::engine_service::yara_library_manifest(&cache, &selection, &Job::default()).unwrap();
+    // Simulate edit happening while the scan was running:
+    std::fs::write(&inc_file, VALID_RULE).unwrap();
+    let req_key = app.request_key();
+    let (tx, rx) = mpsc::channel();
+    app.task_id += 1;
+    app.job = Some(Job::default());
+    app.receiver = Some(rx);
+    app.active_request = Some(Execution {
+        plugin: Plugin::LinuxYarascan,
+        key: req_key.clone(),
+        parameters: app.parameter_summary(),
+        snapshot: ExecutionSnapshot {
+            force: false,
+            plugin: Plugin::LinuxYarascan,
+            options: app.analysis_options.clone(),
+            dump: None,
+        },
+    });
+    tx.send(WorkerEvent::Tagged(
+        app.task_id,
+        app.object_version,
+        Box::new(WorkerEvent::DoneWithYaraManifest(
+            Outcome::Ready(r2.clone()),
+            Some(compiled_manifest),
+        )),
+    ))
+    .unwrap();
+    app.drain();
+    settle_rules(&mut app);
+    assert_eq!(
+        app.current_origin(),
+        Some("旧规则结果 · Ctrl+R 重新分析"),
+        "edit during scan must mark result stale"
+    );
+
+    // 1c) Directory file add and delete.
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+    assert_ne!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+    let extra = rules_dir.join("extra.yar");
+    std::fs::write(
+        &extra,
+        r#"rule hit_third { strings: $c = "TUI_YARA_THIRD" condition: $c }"#,
+    )
+    .unwrap();
+    // Trigger activation without visiting Rules page -> async check must detect added file and re-run!
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+    let r_added = app.result().expect("dir add scan").clone();
+    assert_eq!(r_added.rows.len(), 2);
+    assert!(
+        r_added
+            .rows
+            .iter()
+            .any(|row| row.iter().any(|c| c.contains("hit_third")))
+    );
+    // Delete extra.yar -> must detect removal and re-run.
+    std::fs::remove_file(&extra).unwrap();
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
+    assert_eq!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+    let r_removed = app.result().expect("dir delete scan").clone();
+    assert_eq!(r_removed.rows.len(), 1);
+
+    // 1d) Check failure (corrupted registry) is treated as Unconfirmed, not Fresh.
+    std::fs::write(cache.join("yara-library.json"), b"{corrupt").unwrap();
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
+    assert_eq!(
+        app.current_origin(),
+        Some("规则状态无法确认 · Ctrl+R 重新分析")
+    );
+}
+
+#[test]
+fn s2_zero_false_positives_for_unrelated_sets_check_baseline_and_draft_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let image = dir.path().join("mem.raw");
+    let alpha = dir.path().join("alpha.yar");
+    let beta = dir.path().join("beta.yar");
+    std::fs::write(
+        &image,
+        b"prefix TUI_YARA_SENTINEL middle TUI_YARA_SECOND suffix",
+    )
+    .unwrap();
+    std::fs::write(&alpha, VALID_RULE).unwrap();
+    std::fs::write(&beta, ALT_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "alpha", &alpha).unwrap();
+    crate::engine_service::yara_library_add(&cache, "beta", &beta).unwrap();
+
+    let mut app = App::new(
+        Some(image),
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings {
+            remote_symbols: false,
+            ..Settings::default()
+        },
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library =
+        Some(crate::yara_library::YaraLibrarySelection::Named(vec![
+            "alpha".into(),
+        ]));
+
+    // First run writes `observed` baseline to yara-library.json; result MUST stay Fresh!
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+    let alpha_key = app.displayed_request_key();
+    assert_eq!(
+        app.yara_freshness.get(&alpha_key),
+        Some(&YaraFreshness::Fresh)
+    );
+    assert_ne!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+
+    // Toggle UNRELATED set `beta` on Rules page -> `alpha` result MUST stay Fresh!
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    app.rules_page.row = 1; // beta
+    assert_eq!(app.rules_page.sets[1].name, "beta");
+    key(&mut app, KeyCode::Char(' '));
+    settle_rules(&mut app);
+    app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
+    assert_eq!(
+        app.yara_freshness.get(&alpha_key),
+        Some(&YaraFreshness::Fresh)
+    );
+    assert_ne!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+
+    // Check unchanged `alpha` (writes `last_check` to yara-library.json) -> MUST stay Fresh!
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    app.rules_page.row = 0; // alpha
+    key(&mut app, KeyCode::Char('t'));
+    settle_rules(&mut app);
+    app.switch_page(Page::Analysis);
+    settle_rules(&mut app);
+    assert_eq!(
+        app.yara_freshness.get(&alpha_key),
+        Some(&YaraFreshness::Fresh)
+    );
+    assert_ne!(app.current_origin(), Some("旧规则结果 · Ctrl+R 重新分析"));
+
+    // Ctrl+R re-run -> MUST stay Fresh!
+    ctrl_key(&mut app, KeyCode::Char('r'));
+    settle_rules(&mut app);
+    assert_eq!(
+        app.yara_freshness.get(&alpha_key),
+        Some(&YaraFreshness::Fresh)
+    );
+
+    // Engine cache hit (after clearing TUI in-memory results) still receives the compiled manifest and stays Fresh.
+    app.results.clear();
+    app.clear_yara_result_state();
+    app.activate_plugin(Plugin::LinuxYarascan);
+    settle_rules(&mut app);
+    assert!(
+        app.result_origins
+            .get(&alpha_key)
+            .is_some_and(|origin| origin.starts_with("读取缓存")),
+        "expected engine cache hit: {:?}",
+        app.result_origins.get(&alpha_key)
+    );
+    assert!(
+        app.yara_result_snapshots.contains_key(&alpha_key),
+        "engine cache hit must still populate compiled source manifest"
+    );
+    assert_eq!(
+        app.yara_freshness.get(&alpha_key),
+        Some(&YaraFreshness::Fresh)
+    );
+
+    // Changing the current draft without re-running does NOT compare the displayed `alpha` result against the new draft.
+    app.analysis_options.yara_library =
+        Some(crate::yara_library::YaraLibrarySelection::Named(vec![
+            "beta".into(),
+        ]));
+    app.schedule_yara_freshness_check(None);
+    settle_rules(&mut app);
+    assert_eq!(
+        app.yara_freshness.get(&alpha_key),
+        Some(&YaraFreshness::Fresh)
+    );
+}
+
+#[test]
+fn s4_rules_import_dialog_scrolls_and_separates_submit_and_browse_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        dir.path().join("cache"),
+        Settings::default(),
+    );
+    app.root = dir.path().to_path_buf();
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+
+    // 100x28: submit and browse buttons have distinct non-overlapping hitboxes.
+    key(&mut app, KeyCode::Char('a'));
+    let _frame = render(&app, 100, 28);
+    let hits = app.hits.borrow().clone();
+    let submit_rect = hits
+        .buttons
+        .iter()
+        .find(|(_, k)| *k == KeyCode::Enter)
+        .expect("submit button visible at 100x28")
+        .0;
+    let browse_rect = hits.rules_browse_button;
+    assert!(browse_rect.width > 0 && browse_rect.height == 1);
+    assert!(
+        submit_rect.right() <= browse_rect.x || browse_rect.y != submit_rect.y,
+        "submit and browse hitboxes must not overlap"
+    );
+
+    // Clicking browse opens Dialog::Files instead of submitting.
+    click(&mut app, browse_rect.x + 1, browse_rect.y);
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Files {
+            kind: InputKind::YaraRulePath,
+            ..
+        })
+    ));
+    key(&mut app, KeyCode::Esc);
+    assert!(matches!(app.dialog, Some(Dialog::RulesImport { .. })));
+
+    // Clicking submit triggers import validation instead of browsing.
+    let _frame = render(&app, 100, 28);
+    click(&mut app, submit_rect.x + 1, submit_rect.y);
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::RulesImport { error, .. }) if error.contains("英文字母")
+    ));
+
+    // 60x16: scrolling brings submit and browse buttons into view with valid hitboxes.
+    if let Some(Dialog::RulesImport { field, error, .. }) = &mut app.dialog {
+        *field = 2;
+        error.clear();
+    }
+    let _small_submit = render(&app, 60, 16);
+    let small_hits = app.hits.borrow().clone();
+    let small_popup = small_hits.popup;
+    let small_submit_btn = small_hits
+        .buttons
+        .iter()
+        .find(|(_, k)| *k == KeyCode::Enter)
+        .expect("submit button visible when focused at 60x16")
+        .0;
+    assert!(small_popup.contains(Position::new(small_submit_btn.x, small_submit_btn.y)));
+
+    key(&mut app, KeyCode::Tab); // moves to field 3 (browse)
+    let _small_browse = render(&app, 60, 16);
+    let browse_hits = app.hits.borrow().clone();
+    assert!(browse_hits.rules_browse_button.width > 0);
+    assert!(browse_hits.popup.contains(Position::new(
+        browse_hits.rules_browse_button.x,
+        browse_hits.rules_browse_button.y
+    )));
+    click(
+        &mut app,
+        browse_hits.rules_browse_button.x + 1,
+        browse_hits.rules_browse_button.y,
+    );
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Files {
+            kind: InputKind::YaraRulePath,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn g1_d1_parameter_form_shows_missing_disabled_sets_and_load_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let r1 = dir.path().join("one.yar");
+    let r2 = dir.path().join("two.yar");
+    std::fs::write(&r1, VALID_RULE).unwrap();
+    std::fs::write(&r2, ALT_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "one", &r1).unwrap();
+    crate::engine_service::yara_library_add(&cache, "two", &r2).unwrap();
+
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings::default(),
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library =
+        Some(crate::yara_library::YaraLibrarySelection::Named(vec![
+            "one".into(),
+            "two".into(),
+        ]));
+
+    // Externally remove `two` and disable `one`.
+    crate::engine_service::yara_library_remove(&cache, "two").unwrap();
+    crate::engine_service::yara_library_set_enabled(&cache, "one", false).unwrap();
+
+    app.windows_parameters();
+    settle_rules(&mut app);
+
+    // Both disabled `one` and missing `two` are explicitly rendered and selectable to uncheck.
+    let frame = render(&app, 120, 32);
+    let text = screen(&frame, 120);
+    assert!(text.contains("one (已停用)"));
+    assert!(text.contains("two (已缺失"));
+
+    // Saving while missing/disabled sets are selected fails with Chinese guidance.
+    ctrl_key(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::WindowsParameters { error, .. })
+            if error.contains("已停用") || error.contains("已缺失")
+    ));
+
+    // Unchecking the missing `two` removes it cleanly from `selected_sets`.
+    if let Some(Dialog::WindowsParameters { field, .. }) = &mut app.dialog {
+        *field = YARA_LIB_SET_FIELD_BASE + 1; // index 0 = available `one`, index 1 = missing `two`
+    }
+    key(&mut app, KeyCode::Char(' '));
+    if let Some(Dialog::WindowsParameters { yara_library, .. }) = &app.dialog {
+        assert_eq!(yara_library.selected_sets, vec!["one".to_string()]);
+    } else {
+        panic!("expected WindowsParameters dialog");
+    }
+
+    // D1: Corrupted registry propagates `load_error` and displays it in the parameter form.
+    std::fs::write(cache.join("yara-library.json"), b"{bad json").unwrap();
+    app.refresh_rules_page();
+    settle_rules(&mut app);
+    let err_frame = render(&app, 120, 32);
+    assert!(screen(&err_frame, 120).contains("读取规则库失败"));
+}
+
+#[test]
+fn g2_real_production_version_drops_stale_list_and_check_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let rule = dir.path().join("a.yar");
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "set_a", &rule).unwrap();
+
+    let mut app = App::new(None, dir.path().join("symbols"), cache, Settings::default());
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    assert!(app.rules_page.sets[0].enabled);
+
+    // Start a real list refresh (captures old version V), then IMMEDIATELY toggle via Space
+    // (production code bumps version to V+1 before spawning mutation).
+    app.refresh_rules_page();
+    let version_before = app.rules_page.version;
+    key(&mut app, KeyCode::Char(' '));
+    assert!(app.rules_page.version > version_before);
+    settle_rules(&mut app);
+    assert!(
+        !app.rules_page.sets[0].enabled,
+        "stale pre-mutation list refresh must not revert the toggle"
+    );
+
+    // Stale check event with pre-mutation rules_version is ignored by production apply_yara_rules_checked.
+    let stale_version = app.rules_page.version.wrapping_sub(1);
+    app.apply_yara_rules_checked(stale_version, vec![], Ok(vec![]));
     assert_eq!(app.rules_page.sets.len(), 1);
-    assert_eq!(app.rules_page.sets[0].name, "current");
+    assert!(!app.rules_page.sets[0].enabled);
+}
+
+#[test]
+fn g4_os_switch_source_invalidation_and_tab_close_clean_yara_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        dir.path().join("cache"),
+        Settings::default(),
+    );
+    app.page = Page::Analysis;
+    let dummy_manifest = crate::yara_library::SourceManifest {
+        sets: vec![("s".into(), dir.path().join("s.yar"))],
+        files: vec![(dir.path().join("s.yar"), "deadbeef".into())],
+    };
+    let snap = YaraResultSnapshot {
+        selection: crate::yara_library::YaraLibrarySelection::AllEnabled,
+        manifest: dummy_manifest,
+    };
+    let k1 = format!("{}:opts1", Plugin::LinuxYarascan.name());
+    let k2 = format!("{}:opts2", Plugin::Vmayarascan.name());
+    app.open_tabs = vec![
+        OpenTab::Plugin(Plugin::LinuxYarascan),
+        OpenTab::Plugin(Plugin::Vmayarascan),
+    ];
+    app.active_tab = Some(0);
+    app.yara_result_snapshots.insert(k1.clone(), snap.clone());
+    app.yara_result_snapshots.insert(k2.clone(), snap.clone());
+    app.yara_freshness.insert(k1.clone(), YaraFreshness::Stale);
+    app.yara_freshness.insert(k2.clone(), YaraFreshness::Fresh);
+
+    // Closing LinuxYarascan tab removes only its YARA snapshot/freshness, leaving Vmayarascan untouched.
+    let idx = app
+        .open_tabs
+        .iter()
+        .position(|t| matches!(t, OpenTab::Plugin(Plugin::LinuxYarascan)))
+        .unwrap();
+    app.close_result_tab(idx);
+    assert!(!app.yara_result_snapshots.contains_key(&k1));
+    assert!(!app.yara_freshness.contains_key(&k1));
+    assert!(app.yara_result_snapshots.contains_key(&k2));
+    assert!(app.yara_freshness.contains_key(&k2));
+
+    // select_os clears all remaining YARA snapshot/freshness state.
+    app.select_os(crate::analysis::Os::Windows);
+    assert!(app.yara_result_snapshots.is_empty());
+    assert!(app.yara_freshness.is_empty());
+
+    // invalidate_source clears all YARA snapshot/freshness state.
+    app.yara_result_snapshots.insert(k2.clone(), snap);
+    app.yara_freshness.insert(k2.clone(), YaraFreshness::Stale);
+    app.invalidate_source();
+    assert!(app.yara_result_snapshots.is_empty());
+    assert!(app.yara_freshness.is_empty());
+
+    // D2: Help popup includes Rules page and shortcuts.
+    key(&mut app, KeyCode::Char('H'));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Detail { text, .. }) if text.contains("4 规则") && text.contains("规则库")
+    ));
 }

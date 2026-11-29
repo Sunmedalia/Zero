@@ -1,7 +1,8 @@
-//! YARA 规则库管理页：非阻塞读写登记、带进度可取消校验、错误与警告详情。
+//! YARA 规则库管理页：非阻塞读写登记、带进度可取消校验、后台源清单比对与错误详情。
 use super::*;
 use crate::bytes::Cells;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 pub(super) struct RulesMutationOutcome {
     pub(super) status: String,
@@ -10,8 +11,17 @@ pub(super) struct RulesMutationOutcome {
     pub(super) select_name: Option<String>,
 }
 
+#[derive(Clone)]
+pub(super) struct PendingYaraActivation {
+    pub(super) plugin: Plugin,
+    pub(super) request_key: String,
+    pub(super) check_version: u64,
+}
+
 type RulesQueryEvent = (u64, u64, Result<Vec<crate::yara_library::RuleSet>, String>);
 type RulesMutationEvent = (u64, u64, Result<RulesMutationOutcome, String>);
+type FreshnessCheckOutcome = Vec<(String, Result<crate::yara_library::SourceManifest, String>)>;
+type FreshnessBatchEvent = (u64, FreshnessCheckOutcome);
 
 pub(super) struct RulesPage {
     pub(super) sets: Vec<crate::yara_library::RuleSet>,
@@ -23,6 +33,8 @@ pub(super) struct RulesPage {
     pub(super) error: Option<String>,
     pub(super) revision: u64,
     pub(super) version: u64,
+    pub(super) freshness_version: u64,
+    pub(super) pending_activation: Option<PendingYaraActivation>,
     state: RefCell<ListState>,
     query_id: u64,
     query_rx: Option<mpsc::Receiver<RulesQueryEvent>>,
@@ -30,6 +42,9 @@ pub(super) struct RulesPage {
     mutation_id: u64,
     mutation_rx: Option<mpsc::Receiver<RulesMutationEvent>>,
     mutation_worker: Option<thread::JoinHandle<()>>,
+    freshness_cancel: Option<Arc<AtomicBool>>,
+    freshness_rx: Option<mpsc::Receiver<FreshnessBatchEvent>>,
+    freshness_worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Default for RulesPage {
@@ -44,6 +59,8 @@ impl Default for RulesPage {
             error: None,
             revision: 0,
             version: 0,
+            freshness_version: 0,
+            pending_activation: None,
             state: RefCell::new(ListState::default()),
             query_id: 0,
             query_rx: None,
@@ -51,6 +68,9 @@ impl Default for RulesPage {
             mutation_id: 0,
             mutation_rx: None,
             mutation_worker: None,
+            freshness_cancel: None,
+            freshness_rx: None,
+            freshness_worker: None,
         }
     }
 }
@@ -69,6 +89,15 @@ impl RulesPage {
         {
             let _ = worker.join();
         }
+        if let Some(cancel) = self.freshness_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.freshness_rx = None;
+        if let Some(worker) = self.freshness_worker.take()
+            && worker.is_finished()
+        {
+            let _ = worker.join();
+        }
     }
 
     pub(super) fn busy_mutating(&self) -> bool {
@@ -77,7 +106,7 @@ impl RulesPage {
 
     #[cfg(test)]
     pub(super) fn has_background_work(&self) -> bool {
-        self.query_rx.is_some() || self.mutation_rx.is_some()
+        self.query_rx.is_some() || self.mutation_rx.is_some() || self.freshness_rx.is_some()
     }
 }
 
@@ -137,105 +166,7 @@ fn is_yara_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"))
 }
 
-fn collect_rule_stamps(path: &Path, depth: usize, limit: &mut usize, out: &mut Vec<String>) {
-    if depth > 16 || *limit == 0 {
-        return;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        out.push(format!("{}:missing", path.display()));
-        return;
-    };
-    if meta.file_type().is_symlink() {
-        return;
-    }
-    if meta.is_file() {
-        *limit = limit.saturating_sub(1);
-        let stamp = crate::file_io::path_stamp(path)
-            .ok()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "err".into());
-        out.push(format!("{}:{stamp}", path.display()));
-        return;
-    }
-    if !meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        out.push(format!("{}:unreadable", path.display()));
-        return;
-    };
-    let mut children: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .collect();
-    children.sort();
-    for child in children {
-        if *limit == 0 {
-            break;
-        }
-        let Ok(child_meta) = std::fs::symlink_metadata(&child) else {
-            continue;
-        };
-        if child_meta.file_type().is_symlink() {
-            continue;
-        }
-        if child_meta.is_dir() || (child_meta.is_file() && is_yara_file(&child)) {
-            collect_rule_stamps(&child, depth + 1, limit, out);
-        }
-    }
-}
-
-/// Computes a lightweight metadata stamp for the selected YARA rule sets so TUI
-/// can detect registry edits, enable/disable changes, and source file edits.
-pub(super) fn yara_library_stamp(
-    cache: &Path,
-    selection: &crate::yara_library::YaraLibrarySelection,
-) -> String {
-    let registry_path = cache.join("yara-library.json");
-    let registry_stamp = crate::file_io::path_stamp(&registry_path)
-        .ok()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "missing".into());
-    let sets = match crate::engine_service::yara_library_list(cache) {
-        Ok(sets) => sets,
-        Err(err) => return format!("reg:{registry_stamp}:err:{err}"),
-    };
-    let mut parts = vec![format!("reg:{registry_stamp}")];
-    let mut limit = 1024usize;
-    for set in sets {
-        let included = match selection {
-            crate::yara_library::YaraLibrarySelection::AllEnabled => set.enabled,
-            crate::yara_library::YaraLibrarySelection::Named(names) => {
-                names.iter().any(|name| name == &set.name)
-            }
-        };
-        if !included {
-            continue;
-        }
-        parts.push(format!(
-            "set:{}:{}:{}",
-            set.name,
-            set.enabled,
-            set.path.display()
-        ));
-        collect_rule_stamps(&set.path, 0, &mut limit, &mut parts);
-        if let Some(check) = &set.last_check {
-            for fp in &check.fingerprint {
-                if limit == 0 {
-                    break;
-                }
-                let stamp = crate::file_io::path_stamp(&fp.path)
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "missing".into());
-                parts.push(format!("fp:{}:{stamp}", fp.path.display()));
-                limit = limit.saturating_sub(1);
-            }
-        }
-    }
-    parts.join("|")
-}
-
-/// Completes a filesystem path prefix for the rule import input field.
+/// Completes a filesystem path prefix for the rule import input field (invoked only on Ctrl+L).
 pub(super) fn complete_path_prefix(root: &Path, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let expanded = if trimmed.is_empty() {
@@ -283,7 +214,6 @@ pub(super) fn complete_path_prefix(root: &Path, raw: &str) -> Option<String> {
         let suffix = if first.1 { "/" } else { "" };
         return Some(format!("{base_display}{}{suffix}", first.0));
     }
-    // Longest common prefix among candidates.
     let mut common = first.0.clone();
     for (candidate, _) in matches.iter().skip(1) {
         let shared = common
@@ -302,7 +232,103 @@ pub(super) fn complete_path_prefix(root: &Path, raw: &str) -> Option<String> {
 }
 
 impl App {
+    pub(super) fn clear_yara_result_state(&mut self) {
+        self.yara_result_snapshots.clear();
+        self.yara_freshness.clear();
+        self.rules_page.pending_activation = None;
+        self.rules_page.freshness_version = self.rules_page.freshness_version.wrapping_add(1);
+        if let Some(cancel) = self.rules_page.freshness_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.rules_page.freshness_rx = None;
+    }
+
+    pub(super) fn clear_yara_result_state_for_plugin(&mut self, plugin: Plugin) {
+        let name = plugin.name();
+        let prefix = format!("{name}:");
+        self.yara_result_snapshots
+            .retain(|key, _| key != name && !key.starts_with(&prefix));
+        self.yara_freshness
+            .retain(|key, _| key != name && !key.starts_with(&prefix));
+        if self
+            .rules_page
+            .pending_activation
+            .as_ref()
+            .is_some_and(|pending| pending.plugin == plugin)
+        {
+            self.rules_page.pending_activation = None;
+        }
+    }
+
+    pub(super) fn schedule_yara_freshness_check(&mut self, activation: Option<(Plugin, String)>) {
+        if self.yara_result_snapshots.is_empty() {
+            return;
+        }
+        // Cancel any superseded check so repeated triggers coalesce into one latest check.
+        if let Some(cancel) = self.rules_page.freshness_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.rules_page.freshness_rx = None;
+        if let Some(worker) = self.rules_page.freshness_worker.take()
+            && worker.is_finished()
+        {
+            let _ = worker.join();
+        }
+        self.rules_page.freshness_version = self.rules_page.freshness_version.wrapping_add(1);
+        let version = self.rules_page.freshness_version;
+        if let Some((plugin, request_key)) = activation {
+            self.yara_freshness
+                .insert(request_key.clone(), YaraFreshness::Checking);
+            self.rules_page.pending_activation = Some(PendingYaraActivation {
+                plugin,
+                request_key,
+                check_version: version,
+            });
+        } else if let Some(pending) = self.rules_page.pending_activation.as_mut() {
+            pending.check_version = version;
+        }
+        let targets: Vec<(String, crate::yara_library::YaraLibrarySelection)> = self
+            .yara_result_snapshots
+            .iter()
+            .map(|(key, snap)| (key.clone(), snap.selection.clone()))
+            .collect();
+        let cache = self.cache.clone();
+        let job = Job::default();
+        let cancel = job.cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.rules_page.freshness_cancel = Some(cancel);
+        self.rules_page.freshness_rx = Some(receiver);
+        self.rules_page.freshness_worker = Some(thread::spawn(move || {
+            let mut computed: Vec<(
+                crate::yara_library::YaraLibrarySelection,
+                Result<crate::yara_library::SourceManifest, String>,
+            )> = Vec::new();
+            let mut outcomes = Vec::with_capacity(targets.len());
+            for (key, selection) in targets {
+                if job.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let result = if let Some((_, existing)) =
+                    computed.iter().find(|(seen, _)| *seen == selection)
+                {
+                    existing.clone()
+                } else {
+                    let res =
+                        crate::engine_service::yara_library_manifest(&cache, &selection, &job)
+                            .map_err(|err| format!("{err:#}"));
+                    computed.push((selection, res.clone()));
+                    res
+                };
+                outcomes.push((key, result));
+            }
+            if !job.cancel.load(Ordering::Relaxed) {
+                let _ = sender.send((version, outcomes));
+            }
+        }));
+    }
+
     pub(super) fn refresh_rules_page(&mut self) {
+        self.schedule_yara_freshness_check(None);
         if self.rules_page.query_rx.is_some() {
             return;
         }
@@ -328,6 +354,8 @@ impl App {
             self.status = "规则库操作进行中，请稍候".into();
             return;
         }
+        // Bump version before starting mutation so any earlier in-flight list query or check is dropped.
+        self.rules_page.version = self.rules_page.version.wrapping_add(1);
         self.rules_page.mutation_id = self.rules_page.mutation_id.wrapping_add(1);
         let id = self.rules_page.mutation_id;
         let version = self.rules_page.version;
@@ -372,6 +400,11 @@ impl App {
                                 // Keep existing displayed rule sets intact on error.
                                 self.rules_page.error = Some(error.clone());
                                 self.last_error = Some(error.clone());
+                                if let Some(Dialog::WindowsParameters { yara_library, .. }) =
+                                    self.dialog.as_mut()
+                                {
+                                    yara_library.load_error = Some(error.clone());
+                                }
                                 if self.job.is_none() {
                                     self.status = format!("读取规则库失败: {error}");
                                 }
@@ -408,6 +441,8 @@ impl App {
                                 if outcome.mutated {
                                     self.rules_page.revision =
                                         self.rules_page.revision.wrapping_add(1);
+                                    self.rules_page.version =
+                                        self.rules_page.version.wrapping_add(1);
                                 }
                                 match outcome.sets {
                                     Ok(sets) => {
@@ -431,7 +466,7 @@ impl App {
                                         }
                                     }
                                 }
-                                self.refresh_yara_staleness();
+                                self.schedule_yara_freshness_check(None);
                             }
                             Err(error) => {
                                 // Keep existing displayed rule sets intact on error.
@@ -459,7 +494,103 @@ impl App {
                 }
             }
         }
+        if let Some(receiver) = &self.rules_page.freshness_rx {
+            match receiver.try_recv() {
+                Ok((version, outcomes)) => {
+                    self.rules_page.freshness_rx = None;
+                    self.rules_page.freshness_cancel = None;
+                    if let Some(worker) = self.rules_page.freshness_worker.take() {
+                        let _ = worker.join();
+                    }
+                    if version == self.rules_page.freshness_version {
+                        changed = true;
+                        let displayed = self.displayed_request_key();
+                        for (key, outcome) in outcomes {
+                            let Some(snapshot) = self.yara_result_snapshots.get(&key) else {
+                                continue;
+                            };
+                            let next = match outcome {
+                                Ok(current) if current == snapshot.manifest => YaraFreshness::Fresh,
+                                Ok(_) => YaraFreshness::Stale,
+                                Err(err) => YaraFreshness::Unconfirmed(err),
+                            };
+                            if key == displayed
+                                && self.page == Page::Analysis
+                                && self.job.is_none()
+                                && let YaraFreshness::Unconfirmed(err) = &next
+                            {
+                                self.status = format!("无法确认 YARA 规则是否变化：{err}");
+                            }
+                            self.yara_freshness.insert(key, next);
+                        }
+                        if let Some(pending) = self.rules_page.pending_activation.take()
+                            && pending.check_version == version
+                        {
+                            self.complete_pending_yara_activation(pending);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rules_page.freshness_rx = None;
+                    self.rules_page.freshness_cancel = None;
+                    if let Some(worker) = self.rules_page.freshness_worker.take() {
+                        let _ = worker.join();
+                    }
+                    changed = true;
+                    let err = "规则变化检查线程已结束".to_string();
+                    for key in self
+                        .yara_result_snapshots
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    {
+                        self.yara_freshness
+                            .insert(key, YaraFreshness::Unconfirmed(err.clone()));
+                    }
+                    if let Some(pending) = self.rules_page.pending_activation.take() {
+                        self.complete_pending_yara_activation(pending);
+                    }
+                }
+            }
+        }
         changed
+    }
+
+    fn complete_pending_yara_activation(&mut self, pending: PendingYaraActivation) {
+        if self.plugin != pending.plugin || self.request_key() != pending.request_key {
+            return;
+        }
+        let plugin_in_flight = (self.job.is_some()
+            && self
+                .active_request
+                .as_ref()
+                .is_some_and(|request| request.plugin == pending.plugin))
+            || self
+                .pending_execution
+                .as_ref()
+                .is_some_and(|queued| queued.plugin == pending.plugin);
+        let freshness = self.yara_freshness.get(&pending.request_key).cloned();
+        if freshness == Some(YaraFreshness::Fresh)
+            && let Some(result) = self.results.shared(&pending.request_key).cloned()
+            && self.result_matches_symbol(&result)
+        {
+            if !plugin_in_flight {
+                self.results.insert(pending.plugin.name().into(), result);
+                self.result_requests
+                    .insert(pending.plugin.name().into(), self.parameter_summary());
+                self.bind_plugin_request(pending.plugin, pending.request_key);
+                self.refresh_plugin_status(pending.plugin);
+            }
+            return;
+        }
+        if self.image.is_some() {
+            self.request_analysis(false);
+        } else if let Some(YaraFreshness::Unconfirmed(err)) = freshness {
+            self.status = format!("无法确认 YARA 规则是否变化：{err}");
+        } else {
+            self.status = "尚未选用镜像；1 资源库选用".into();
+        }
     }
 
     pub(super) fn apply_rule_sets(
@@ -495,15 +626,22 @@ impl App {
         if let Some(Dialog::WindowsParameters { yara_library, .. }) = self.dialog.as_mut() {
             yara_library.available = self.rules_page.sets.clone();
             yara_library.load_error = None;
+            yara_library.loaded = true;
         }
     }
 
     pub(super) fn apply_yara_rules_checked(
         &mut self,
+        rules_version: u64,
         checked: Vec<crate::yara_library::RuleSet>,
         full_list: Result<Vec<crate::yara_library::RuleSet>, String>,
     ) {
+        if rules_version != self.rules_page.version {
+            // A newer mutation superseded this check; ignore stale check payload.
+            return;
+        }
         self.rules_page.revision = self.rules_page.revision.wrapping_add(1);
+        self.rules_page.version = self.rules_page.version.wrapping_add(1);
         match full_list {
             Ok(sets) => self.apply_rule_sets(sets, None, true),
             Err(err) => {
@@ -524,7 +662,7 @@ impl App {
                 self.rules_page.error = Some(err);
             }
         }
-        self.refresh_yara_staleness();
+        self.schedule_yara_freshness_check(None);
         if checked.len() == 1
             && let Some(only) = checked.first()
         {
@@ -566,50 +704,6 @@ impl App {
                 fail
             );
         }
-    }
-
-    pub(super) fn refresh_yara_staleness(&mut self) {
-        if !self.plugin.is_yara_scan() {
-            return;
-        }
-        let Some(selection) = self.analysis_options.yara_library.clone() else {
-            return;
-        };
-        let key = self.displayed_request_key();
-        let Some(recorded) = self.result_yara_stamps.get(&key) else {
-            return;
-        };
-        let current = yara_library_stamp(&self.cache, &selection);
-        if *recorded != current {
-            self.stale_yara_results.insert(key);
-        } else {
-            self.stale_yara_results.remove(&key);
-        }
-    }
-
-    pub(super) fn result_matches_yara_library(
-        &mut self,
-        request_key: &str,
-        plugin: Plugin,
-        options: &crate::analysis::Options,
-    ) -> bool {
-        if !plugin.is_yara_scan() {
-            return true;
-        }
-        let Some(selection) = &options.yara_library else {
-            return true;
-        };
-        let Some(recorded) = self.result_yara_stamps.get(request_key) else {
-            return false;
-        };
-        let current = yara_library_stamp(&self.cache, selection);
-        let matches = *recorded == current;
-        if matches {
-            self.stale_yara_results.remove(request_key);
-        } else {
-            self.stale_yara_results.insert(request_key.to_owned());
-        }
-        matches
     }
 
     pub(super) fn selected_rule_set(&self) -> Option<&crate::yara_library::RuleSet> {
@@ -770,7 +864,10 @@ impl App {
             };
             Some(set.name.clone())
         };
-        self.start_work(Work::CheckYaraRules(target));
+        // Bump version so any older in-flight list query cannot overwrite this check's result.
+        self.rules_page.version = self.rules_page.version.wrapping_add(1);
+        let rules_version = self.rules_page.version;
+        self.start_work(Work::CheckYaraRules(target, rules_version));
     }
 
     pub(super) fn rules_copy_selected(&mut self) {
