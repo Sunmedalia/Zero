@@ -34,6 +34,7 @@ pub(super) struct RulesPage {
     pub(super) freshness_dispatch_count: usize,
     state: RefCell<ListState>,
     query_id: u64,
+    query_version: u64,
     query_rx: Option<mpsc::Receiver<RulesQueryEvent>>,
     query_worker: Option<thread::JoinHandle<()>>,
     mutation_id: u64,
@@ -62,6 +63,7 @@ impl Default for RulesPage {
             freshness_dispatch_count: 0,
             state: RefCell::new(ListState::default()),
             query_id: 0,
+            query_version: 0,
             query_rx: None,
             query_worker: None,
             mutation_id: 0,
@@ -187,18 +189,24 @@ fn is_yara_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"))
 }
 
+fn escape_multiline(text: &str) -> String {
+    text.split('\n')
+        .map(escaped_cow)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Completes a filesystem path prefix for the rule import input field (invoked only on Ctrl+L).
 pub(super) fn complete_path_prefix(root: &Path, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
+    if trimmed == "~" {
+        return store::expand_home("~").is_dir().then(|| "~/".into());
+    }
     let expanded = if trimmed.is_empty() {
         root.to_path_buf()
     } else {
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root.join(p)
-        }
+        let p = store::expand_home(trimmed);
+        if p.is_absolute() { p } else { root.join(p) }
     };
     let (dir, prefix, base_display) = if trimmed.is_empty()
         || trimmed.ends_with(std::path::MAIN_SEPARATOR)
@@ -352,12 +360,21 @@ impl App {
     }
 
     pub(super) fn refresh_rules_page(&mut self) {
-        if self.rules_page.query_rx.is_some() {
+        if self.rules_page.query_rx.is_some()
+            && self.rules_page.query_version == self.rules_page.version
+        {
             return;
+        }
+        self.rules_page.query_rx = None;
+        if let Some(worker) = self.rules_page.query_worker.take()
+            && worker.is_finished()
+        {
+            let _ = worker.join();
         }
         self.rules_page.query_id = self.rules_page.query_id.wrapping_add(1);
         let id = self.rules_page.query_id;
         let version = self.rules_page.version;
+        self.rules_page.query_version = version;
         let cache = self.cache.clone();
         let (sender, receiver) = mpsc::channel();
         self.rules_page.query_rx = Some(receiver);
@@ -426,7 +443,9 @@ impl App {
                                     self.dialog.as_mut()
                                 {
                                     yara_library.load_error = Some(error.clone());
+                                    yara_library.loaded = true;
                                 }
+                                self.clamp_windows_parameters_field();
                                 if self.job.is_none() {
                                     self.status = format!("读取规则库失败: {error}");
                                 }
@@ -443,6 +462,13 @@ impl App {
                     changed = true;
                     let error = "规则库查询线程已结束".to_string();
                     self.rules_page.error = Some(error.clone());
+                    if let Some(Dialog::WindowsParameters { yara_library, .. }) =
+                        self.dialog.as_mut()
+                    {
+                        yara_library.load_error = Some(error.clone());
+                        yara_library.loaded = true;
+                    }
+                    self.clamp_windows_parameters_field();
                     if self.job.is_none() {
                         self.status = error;
                     }
@@ -451,13 +477,14 @@ impl App {
         }
         if let Some(receiver) = &self.rules_page.mutation_rx {
             match receiver.try_recv() {
-                Ok((id, version, result)) => {
+                Ok((id, start_version, result)) => {
                     self.rules_page.mutation_rx = None;
                     if let Some(worker) = self.rules_page.mutation_worker.take() {
                         let _ = worker.join();
                     }
-                    if id == self.rules_page.mutation_id && version == self.rules_page.version {
+                    if id == self.rules_page.mutation_id {
                         changed = true;
+                        let concurrent_update = start_version != self.rules_page.version;
                         match result {
                             Ok(outcome) => {
                                 if outcome.mutated {
@@ -487,6 +514,9 @@ impl App {
                                             );
                                         }
                                     }
+                                }
+                                if concurrent_update && outcome.mutated {
+                                    self.refresh_rules_page();
                                 }
                                 if outcome.mutated {
                                     self.schedule_yara_freshness_check_force();
@@ -535,7 +565,13 @@ impl App {
                         let next = match outcome {
                             Ok(current) if current == snapshot.manifest => YaraFreshness::Fresh,
                             Ok(_) => YaraFreshness::Stale,
-                            Err(err) => YaraFreshness::Unconfirmed(err),
+                            Err(err) => {
+                                self.logs.push_back(format!("YARA 规则变化核对失败: {err}"));
+                                if self.logs.len() > 200 {
+                                    self.logs.pop_front();
+                                }
+                                YaraFreshness::Unconfirmed(err)
+                            }
                         };
                         self.yara_freshness.insert(key, next);
                     }
@@ -552,6 +588,11 @@ impl App {
                         && self.yara_result_snapshots.contains_key(&key)
                     {
                         changed = true;
+                        self.logs
+                            .push_back("YARA 规则变化核对失败: 规则变化检查已中断".into());
+                        if self.logs.len() > 200 {
+                            self.logs.pop_front();
+                        }
                         self.yara_freshness
                             .insert(key, YaraFreshness::Unconfirmed("规则变化检查已中断".into()));
                     }
@@ -559,6 +600,33 @@ impl App {
             }
         }
         changed
+    }
+
+    fn clamp_windows_parameters_field(&mut self) {
+        let reset = if let Some(Dialog::WindowsParameters {
+            advanced,
+            field,
+            yara_library,
+            ..
+        }) = self.dialog.as_ref()
+        {
+            let visible = self.parameter_fields_for_dialog(*advanced, yara_library);
+            !visible.contains(field)
+        } else {
+            false
+        };
+        if reset
+            && let Some(Dialog::WindowsParameters {
+                field,
+                cursor,
+                selected,
+                ..
+            }) = self.dialog.as_mut()
+        {
+            *field = YARA_LIB_MODE_FIELD;
+            *cursor = 0;
+            *selected = true;
+        }
     }
 
     pub(super) fn apply_rule_sets(
@@ -596,6 +664,7 @@ impl App {
             yara_library.load_error = None;
             yara_library.loaded = true;
         }
+        self.clamp_windows_parameters_field();
     }
 
     pub(super) fn apply_yara_rules_checked(
@@ -855,7 +924,7 @@ impl App {
             self.status = "规则库为空，请先按 a 导入规则集".into();
             return;
         };
-        let text = self.rules_detail_text(&set);
+        let text = escape_multiline(&self.rules_detail_text(&set));
         self.dialog = Some(Dialog::Detail {
             title: "YARA 规则集详情",
             text,
@@ -991,13 +1060,14 @@ impl App {
         let inner_width = detail_area.width.saturating_sub(2).max(1);
         let mut rendered_lines: Vec<Line<'static>> = Vec::new();
         if let Some(error) = &self.rules_page.error {
-            for line in detail_lines(&format!("最近错误: {error}"), inner_width) {
+            let safe_error = escape_multiline(&format!("最近错误: {error}"));
+            for line in detail_lines(&safe_error, inner_width) {
                 rendered_lines.push(Line::styled(line, Style::default().fg(color_danger())));
             }
             rendered_lines.push(Line::raw(""));
         }
         if let Some(set) = self.selected_rule_set() {
-            let text = self.rules_detail_text(set);
+            let text = escape_multiline(&self.rules_detail_text(set));
             let mut in_error = false;
             let mut in_warn = false;
             for line in detail_lines(&text, inner_width) {

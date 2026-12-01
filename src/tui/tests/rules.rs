@@ -1586,3 +1586,264 @@ fn n4_mouse_uncheck_missing_set_resets_field_to_mode() {
         }) if yara_library.selected_sets.is_empty()
     ));
 }
+
+#[test]
+fn review_concurrent_mutation_and_stale_query_do_not_drop_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let rule = dir.path().join("a.yar");
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "set_a", &rule).unwrap();
+
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings::default(),
+    );
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    assert!(app.rules_page.sets[0].enabled);
+
+    // 1) A check completes and bumps `version` while a toggle mutation captured the prior version.
+    // The committed mutation must NOT be silently dropped.
+    let v0 = app.rules_page.version;
+    let pre_check_sets = app.rules_page.sets.clone();
+    key(&mut app, KeyCode::Char(' ')); // spawns toggle mutation (enabled -> false) at v0
+    app.apply_yara_rules_checked(v0, pre_check_sets.clone(), Ok(pre_check_sets));
+    assert_eq!(app.rules_page.version, v0.wrapping_add(1));
+    settle_rules(&mut app);
+    assert!(app.rules_page.version >= v0.wrapping_add(2));
+    assert!(
+        !app.rules_page.sets[0].enabled,
+        "committed mutation must still update UI and sync with disk after concurrent check"
+    );
+
+    // 2) An older-version query in flight must not block a newer refresh triggered by a stale check.
+    let v1 = app.rules_page.version;
+    app.refresh_rules_page(); // captures v1
+    crate::engine_service::yara_library_set_enabled(&cache, "set_a", true).unwrap();
+    app.rules_page.version = v1.wrapping_add(1);
+    app.apply_yara_rules_checked(v1, vec![], Ok(vec![]));
+    settle_rules(&mut app);
+    assert!(
+        app.rules_page.sets[0].enabled,
+        "stale-version in-flight query must be superseded so disk state is refreshed"
+    );
+}
+
+#[test]
+fn review_rules_detail_escapes_control_characters_in_pane_and_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        dir.path().join("cache"),
+        Settings::default(),
+    );
+    app.page = Page::Rules;
+    app.rules_page.loaded = true;
+    app.rules_page.error = Some("bad\x1b[31merr".into());
+    app.rules_page.sets = vec![crate::yara_library::RuleSet {
+        name: "ctrl".into(),
+        path: dir.path().join("rules.yar"),
+        enabled: true,
+        added_at: 1_700_000_000,
+        last_check: Some(crate::yara_library::CheckResult {
+            rule_count: None,
+            file_count: 1,
+            sha256: None,
+            fingerprint: vec![],
+            error: Some("line1\n\x1b[31mRED_INJECT\x1b[0m".into()),
+            warnings: vec!["warn\x1b[2Jclear".into()],
+            checked_at: 1_700_000_100,
+        }),
+    }];
+
+    let frame = render(&app, 120, 30);
+    let rendered = screen(&frame, 120);
+    assert!(!rendered.contains('\x1b'));
+    assert!(rendered.contains("RED_INJECT"));
+
+    key(&mut app, KeyCode::Char('d'));
+    if let Some(Dialog::Detail { text, .. }) = &app.dialog {
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("RED_INJECT"));
+        assert!(text.contains("warn"));
+        assert!(text.contains("line1\n"));
+    } else {
+        panic!("expected Detail dialog");
+    }
+}
+
+#[test]
+fn review_yara_rule_path_input_esc_restores_import_dialog_without_leaking_back_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        dir.path().join("cache"),
+        Settings::default(),
+    );
+    app.root = dir.path().to_path_buf();
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+
+    key(&mut app, KeyCode::Char('a'));
+    app.paste("my_rules");
+    ctrl_key(&mut app, KeyCode::Char('o'));
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Files {
+            kind: InputKind::YaraRulePath,
+            ..
+        })
+    ));
+
+    // Switch from file browser to manual path input via `p`, then cancel with Esc.
+    key(&mut app, KeyCode::Char('p'));
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Input {
+            kind: InputKind::YaraRulePath,
+            ..
+        })
+    ));
+    key(&mut app, KeyCode::Esc);
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::RulesImport { fields, .. }) if fields[0] == "my_rules"
+    ));
+    assert!(
+        app.back_dialog.is_none(),
+        "back_dialog must be consumed and not leak to subsequent dialogs"
+    );
+
+    // Closing RulesImport and then opening/closing Help must not resurrect RulesImport.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    key(&mut app, KeyCode::Char('H'));
+    assert!(matches!(app.dialog, Some(Dialog::Detail { .. })));
+    key(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn review_parameter_form_clamps_focus_on_load_and_guards_busy_import_and_inflight_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let rule = dir.path().join("ok.yar");
+    std::fs::write(&rule, VALID_RULE).unwrap();
+    crate::engine_service::yara_library_add(&cache, "ok", &rule).unwrap();
+
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        cache.clone(),
+        Settings::default(),
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library =
+        Some(crate::yara_library::YaraLibrarySelection::Named(vec![
+            "ok".into(),
+        ]));
+
+    // Before background load finishes, show loading indicator rather than "已缺失" or empty-library warning.
+    app.windows_parameters();
+    let loading_frame = render(&app, 120, 32);
+    let loading_text = screen(&loading_frame, 120);
+    assert!(loading_text.contains("正在加载规则库"));
+    assert!(!loading_text.contains("已缺失"));
+
+    // Simulate focus sitting on YARA_LIB_GOTO_RULES_FIELD when loaded non-empty sets arrive.
+    if let Some(Dialog::WindowsParameters { field, .. }) = &mut app.dialog {
+        *field = YARA_LIB_GOTO_RULES_FIELD;
+    }
+    settle_rules(&mut app);
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::WindowsParameters {
+            field: YARA_LIB_MODE_FIELD,
+            ..
+        })
+    ));
+    // Pressing Enter now cycles to next field instead of jumping to Page::Rules.
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.page, Page::Analysis);
+    assert!(app.dialog.is_some());
+    key(&mut app, KeyCode::Esc);
+
+    // busy_mutating() keeps an open RulesImport dialog alive with an inline error instead of discarding user input.
+    app.switch_page(Page::Rules);
+    settle_rules(&mut app);
+    key(&mut app, KeyCode::Char(' ')); // start background toggle mutation
+    if app.rules_page.busy_mutating() {
+        app.open_rules_import();
+        if let Some(Dialog::RulesImport { fields, .. }) = &mut app.dialog {
+            fields[0] = "draft_name".into();
+            fields[1] = rule.display().to_string();
+        }
+        ctrl_key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::RulesImport { fields, error, .. })
+                if fields[0] == "draft_name" && error.contains("操作进行中")
+        ));
+        key(&mut app, KeyCode::Esc);
+    }
+    settle_rules(&mut app);
+
+    // activate_plugin when another request for the same plugin is in flight must not mark unbound draft_key Checking.
+    app.switch_page(Page::Analysis);
+    app.select_plugin(Plugin::LinuxYarascan);
+    app.analysis_options.yara_library = Some(crate::yara_library::YaraLibrarySelection::AllEnabled);
+    let draft_key = app.request_key();
+    let dummy_result = Arc::new(store::Results {
+        plugin: Plugin::LinuxYarascan.name().into(),
+        columns: Vec::new(),
+        rows: Vec::new(),
+        complete: true,
+        diagnostics: Vec::new(),
+        banner: String::new(),
+        symbol: String::new(),
+        page_table: 0,
+        historical: false,
+        system: "linux".into(),
+        kernel_identity: serde_json::Value::Null,
+    });
+    app.results.insert(draft_key.clone(), dummy_result);
+    app.yara_result_snapshots.insert(
+        draft_key.clone(),
+        YaraResultSnapshot {
+            selection: crate::yara_library::YaraLibrarySelection::AllEnabled,
+            manifest: crate::yara_library::SourceManifest {
+                sets: vec![],
+                files: vec![],
+            },
+        },
+    );
+    app.yara_freshness
+        .insert(draft_key.clone(), YaraFreshness::Fresh);
+    // Simulate a different request for LinuxYarascan currently in flight.
+    app.job = Some(Job::default());
+    app.active_request = Some(Execution {
+        plugin: Plugin::LinuxYarascan,
+        key: format!("{}:other_request", Plugin::LinuxYarascan.name()),
+        parameters: "other".into(),
+        snapshot: ExecutionSnapshot {
+            force: false,
+            plugin: Plugin::LinuxYarascan,
+            options: crate::analysis::Options::default(),
+            dump: None,
+        },
+    });
+    app.activate_plugin(Plugin::LinuxYarascan);
+    assert_eq!(
+        app.yara_freshness.get(&draft_key),
+        Some(&YaraFreshness::Fresh),
+        "unbound draft_key must not be marked Checking while another request for the plugin is in flight"
+    );
+    app.job = None;
+    app.active_request = None;
+}

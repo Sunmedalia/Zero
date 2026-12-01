@@ -476,7 +476,15 @@ impl App {
                     selected: 0,
                 })
             }
-            Err(e) => self.status = format!("读取目录失败: {e:#}；p 手动输入路径"),
+            Err(e) => {
+                if kind == InputKind::YaraRulePath
+                    && self.dialog.is_none()
+                    && let Some(back) = self.back_dialog.take()
+                {
+                    self.dialog = Some(*back);
+                }
+                self.status = format!("读取目录失败: {e:#}；p 手动输入路径");
+            }
         }
     }
     pub(super) fn accept_path(&mut self, kind: InputKind, path: PathBuf) {
@@ -721,7 +729,7 @@ impl App {
                 field,
                 cursor,
                 selected,
-                ..
+                error,
             }) if *field < 2 => {
                 if *selected {
                     if let Some(text) = fields.get_mut(*field) {
@@ -734,6 +742,7 @@ impl App {
                     text.insert_str(*cursor, value);
                 }
                 *cursor += value.len();
+                error.clear();
             }
             Some(Dialog::GenerateSymbols {
                 fields,
@@ -1143,6 +1152,10 @@ impl App {
                     | Dialog::RemoteDetail { .. }
                     | Dialog::AssetDetail { .. }
                     | Dialog::Files {
+                        kind: InputKind::YaraRulePath,
+                        ..
+                    }
+                    | Dialog::Input {
                         kind: InputKind::YaraRulePath,
                         ..
                     }

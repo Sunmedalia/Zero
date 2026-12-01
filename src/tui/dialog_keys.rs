@@ -44,6 +44,9 @@ impl App {
                 && ((key.code == KeyCode::Char('g')
                     && key.modifiers.contains(KeyModifiers::CONTROL))
                     || (*field == YARA_LIB_GOTO_RULES_FIELD
+                        && self
+                            .parameter_fields_for_dialog(*advanced, yara_library)
+                            .contains(field)
                         && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))))
             {
                 self.switch_page(Page::Rules);
@@ -521,7 +524,9 @@ impl App {
             {
                 let name = fields.first().map_or("", String::as_str).trim().to_owned();
                 let raw_path = fields.get(1).map_or("", String::as_str).trim().to_owned();
-                if let Err(msg) = rules_page::validate_rule_set_name(&name) {
+                if self.rules_page.busy_mutating() {
+                    *error = "规则库操作进行中，请稍候".into();
+                } else if let Err(msg) = rules_page::validate_rule_set_name(&name) {
                     *error = msg.into();
                 } else if raw_path.is_empty() {
                     *error = "路径不能为空".into();

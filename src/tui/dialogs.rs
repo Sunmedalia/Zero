@@ -318,6 +318,11 @@ impl App {
                                     format!("  读取规则库失败: {}", escaped(load_error)),
                                     Style::default().fg(color_danger()),
                                 ));
+                            } else if !yara_library.loaded {
+                                lines.push(Line::styled(
+                                    "  正在加载规则库…",
+                                    Style::default().fg(color_muted()),
+                                ));
                             }
                             continue;
                         }
@@ -389,9 +394,28 @@ impl App {
                                 }
                                 Some(YaraSetEntry::Missing(name)) => {
                                     positions.push((lines.len(), index));
+                                    let (tag, detail, idle_color) = if !yara_library.loaded {
+                                        (
+                                            "正在加载规则库…",
+                                            "    正在读取规则库列表…",
+                                            color_muted(),
+                                        )
+                                    } else if yara_library.load_error.is_some() {
+                                        (
+                                            "规则库读取失败 · 暂无法核验",
+                                            "    无法读取规则库登记，请检查规则页错误或按 Space 取消选择",
+                                            color_warn(),
+                                        )
+                                    } else {
+                                        (
+                                            "已缺失 · 规则库中不存在",
+                                            "    该规则集已被移除，按 Space 取消选择或前往规则页重新导入",
+                                            color_danger(),
+                                        )
+                                    };
                                     lines.push(Line::styled(
                                         format!(
-                                            "{} [x] {} (已缺失 · 规则库中不存在) · Space 取消勾选",
+                                            "{} [x] {} ({tag}) · Space 取消勾选",
                                             if *field == index { "›" } else { " " },
                                             escaped(name),
                                         ),
@@ -400,11 +424,11 @@ impl App {
                                                 .fg(color_focus())
                                                 .bg(color_selected_bg())
                                         } else {
-                                            Style::default().fg(color_danger())
+                                            Style::default().fg(idle_color)
                                         },
                                     ));
                                     lines.push(Line::styled(
-                                        "    该规则集已被移除，按 Space 取消选择或前往规则页重新导入",
+                                        detail,
                                         Style::default().fg(color_muted()),
                                     ));
                                 }
@@ -1337,15 +1361,21 @@ struct RulesImportLayout {
     browse_width: u16,
 }
 
-fn slice_horizontal(text: &str, scroll_cols: usize, max_cols: usize) -> String {
+fn slice_horizontal(text: &str, scroll_cols: usize, max_cols: usize) -> (String, usize) {
     let mut out = String::new();
     let mut col = 0usize;
+    let mut actual_scroll = 0usize;
+    let mut started = false;
     let mut written = 0usize;
     for ch in text.chars() {
         let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
-        if col + w <= scroll_cols {
-            col += w;
-            continue;
+        if !started {
+            if col + w <= scroll_cols || col < scroll_cols {
+                col += w;
+                continue;
+            }
+            actual_scroll = col;
+            started = true;
         }
         if written + w > max_cols {
             break;
@@ -1354,7 +1384,10 @@ fn slice_horizontal(text: &str, scroll_cols: usize, max_cols: usize) -> String {
         col += w;
         written += w;
     }
-    out
+    if !started {
+        actual_scroll = col;
+    }
+    (out, actual_scroll)
 }
 
 fn build_rules_import_layout(
@@ -1396,10 +1429,10 @@ fn build_rules_import_layout(
             0
         };
         let scroll_x = cursor_cols.saturating_sub(width_usize.saturating_sub(1));
+        let (visible_value, actual_scroll) = slice_horizontal(&escaped(raw), scroll_x, width_usize);
         if let Some(slot) = value_scrolls.get_mut(index) {
-            *slot = scroll_x;
+            *slot = actual_scroll;
         }
-        let visible_value = slice_horizontal(&escaped(raw), scroll_x, width_usize);
         lines.push(Line::styled(
             visible_value,
             if field == index && selected {

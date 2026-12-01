@@ -200,7 +200,10 @@ impl App {
         }
         if self.plugin.is_yara_scan() {
             fields.push(YARA_LIB_MODE_FIELD);
-            if yara_library.available.is_empty() || !yara_library.has_enabled_sets() {
+            if yara_library.loaded
+                && yara_library.load_error.is_none()
+                && (yara_library.available.is_empty() || !yara_library.has_enabled_sets())
+            {
                 fields.push(YARA_LIB_GOTO_RULES_FIELD);
             }
             if yara_library.mode == YaraLibraryMode::Named {

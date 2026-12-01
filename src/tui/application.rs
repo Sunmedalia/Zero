@@ -1381,11 +1381,12 @@ impl App {
                         .insert(plugin.name().into(), self.parameter_summary());
                     self.bind_plugin_request(plugin, draft_key.clone());
                     self.refresh_plugin_status(plugin);
-                }
-                if plugin.is_yara_scan() && self.yara_result_snapshots.contains_key(&draft_key) {
-                    self.yara_freshness
-                        .insert(draft_key, YaraFreshness::Checking);
-                    self.schedule_current_yara_freshness_check();
+                    if plugin.is_yara_scan() && self.yara_result_snapshots.contains_key(&draft_key)
+                    {
+                        self.yara_freshness
+                            .insert(draft_key, YaraFreshness::Checking);
+                        self.schedule_current_yara_freshness_check();
+                    }
                 }
                 return;
             }
