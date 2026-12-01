@@ -3,6 +3,27 @@ use crate::bytes::Row as _;
 
 impl App {
     pub(super) fn windows_parameters(&mut self) {
+        let yara_library = if self.plugin.is_yara_scan() {
+            self.refresh_rules_page();
+            let (mode, selected_sets) = match &self.analysis_options.yara_library {
+                None => (YaraLibraryMode::None, Vec::new()),
+                Some(crate::yara_library::YaraLibrarySelection::AllEnabled) => {
+                    (YaraLibraryMode::AllEnabled, Vec::new())
+                }
+                Some(crate::yara_library::YaraLibrarySelection::Named(names)) => {
+                    (YaraLibraryMode::Named, names.clone())
+                }
+            };
+            YaraLibraryForm {
+                mode,
+                available: self.rules_page.sets.clone(),
+                selected_sets,
+                load_error: self.rules_page.error.clone(),
+                loaded: self.rules_page.loaded,
+            }
+        } else {
+            YaraLibraryForm::default()
+        };
         self.dialog = Some(Dialog::WindowsParameters {
             advanced: false,
             fields: Box::new([
@@ -125,7 +146,13 @@ impl App {
                 17
             } else if self.plugin == Plugin::WinPrintkey {
                 0
-            } else if self.plugin.is_yara_scan() || self.plugin.is_regex_scan() {
+            } else if self.plugin.is_yara_scan() {
+                if self.analysis_options.yara_library.is_some() {
+                    YARA_LIB_MODE_FIELD
+                } else {
+                    7
+                }
+            } else if self.plugin.is_regex_scan() {
                 7
             } else if self.plugin == Plugin::LinuxPagecacheFiles {
                 30
@@ -139,6 +166,7 @@ impl App {
             cursor: 0,
             selected: true,
             error: String::new(),
+            yara_library,
         });
     }
     pub(super) fn open_asset_detail(&mut self) {
@@ -316,6 +344,15 @@ impl App {
                 return self
                     .cache_page_key(KeyEvent::new(action_of(command).key, KeyModifiers::NONE));
             }
+            Command::PageRules => self.switch_page(Page::Rules),
+            Command::RulesImport => self.open_rules_import(),
+            Command::RulesToggle => self.rules_toggle_selected(),
+            Command::RulesRemove => self.rules_remove_selected(),
+            Command::RulesCheck => self.rules_check(false),
+            Command::RulesCheckAll => self.rules_check(true),
+            Command::RulesRefresh => self.refresh_rules_page(),
+            Command::RulesCopy => self.rules_copy_selected(),
+            Command::RulesDetail => self.rules_open_detail_dialog(),
             Command::TaskLog => self.open_task_log(),
             Command::History => self.open_history(),
             Command::Diagnostics => self.diagnostics(),
@@ -412,6 +449,7 @@ impl App {
         let base = match kind {
             InputKind::Image | InputKind::ImageDirectory => &self.settings.image_dir,
             InputKind::Symbols | InputKind::SymbolsDirectory => &self.settings.symbols,
+            InputKind::YaraRulePath => ".",
             _ => &self.settings.export_dir,
         };
         let mut root = self.directory(base);
@@ -438,10 +476,59 @@ impl App {
                     selected: 0,
                 })
             }
-            Err(e) => self.status = format!("读取目录失败: {e:#}；p 手动输入路径"),
+            Err(e) => {
+                if kind == InputKind::YaraRulePath
+                    && self.dialog.is_none()
+                    && let Some(back) = self.back_dialog.take()
+                {
+                    self.dialog = Some(*back);
+                }
+                self.status = format!("读取目录失败: {e:#}；p 手动输入路径");
+            }
         }
     }
     pub(super) fn accept_path(&mut self, kind: InputKind, path: PathBuf) {
+        if kind == InputKind::YaraRulePath {
+            let display = self.display_path(&path);
+            let mut restored = self
+                .back_dialog
+                .take()
+                .map(|b| *b)
+                .unwrap_or(Dialog::RulesImport {
+                    fields: [String::new(), String::new()],
+                    field: 1,
+                    cursor: 0,
+                    selected: false,
+                    error: String::new(),
+                });
+            if let Dialog::RulesImport {
+                fields,
+                field,
+                cursor,
+                selected,
+                error,
+            } = &mut restored
+            {
+                fields[1] = display;
+                if fields[0].trim().is_empty()
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    let sanitized: String = stem
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !sanitized.is_empty() {
+                        fields[0] = sanitized;
+                    }
+                }
+                *field = 1;
+                *cursor = fields[1].len();
+                *selected = false;
+                error.clear();
+            }
+            self.dialog = Some(restored);
+            return;
+        }
         let kind = if path.is_file() && matches!(kind, InputKind::Image | InputKind::Symbols) {
             match crate::browser::file_kind(&path) {
                 crate::browser::FileKind::Image => InputKind::Image,
@@ -517,6 +604,7 @@ impl App {
             InputKind::ImageDirectory => self.settings.image_dir.clone(),
             InputKind::SymbolsDirectory => self.settings.symbols.clone(),
             InputKind::ExportDirectory => self.settings.export_dir.clone(),
+            InputKind::YaraRulePath => String::new(),
             InputKind::History => store::history_paths(&self.directory(&self.settings.history_dir))
                 .first()
                 .map(|p| p.display().to_string())
@@ -623,7 +711,7 @@ impl App {
                 cursor,
                 selected,
                 ..
-            }) if *field != 6 => {
+            }) if *field != 6 && *field < 34 => {
                 if *selected {
                     if let Some(text) = fields.get_mut(*field) {
                         text.clear();
@@ -635,6 +723,26 @@ impl App {
                     text.insert_str(*cursor, value);
                 }
                 *cursor += value.len();
+            }
+            Some(Dialog::RulesImport {
+                fields,
+                field,
+                cursor,
+                selected,
+                error,
+            }) if *field < 2 => {
+                if *selected {
+                    if let Some(text) = fields.get_mut(*field) {
+                        text.clear();
+                    }
+                    *cursor = 0;
+                    *selected = false;
+                }
+                if let Some(text) = fields.get_mut(*field) {
+                    text.insert_str(*cursor, value);
+                }
+                *cursor += value.len();
+                error.clear();
             }
             Some(Dialog::GenerateSymbols {
                 fields,
@@ -707,7 +815,7 @@ impl App {
     /// Help is generated from the action table, so a new binding cannot be
     /// added without appearing here.
     pub(super) fn help(&mut self) {
-        let mut text = "ZERO 取证工作台\n\n1 资源库 · 2 分析 · S 自动/Linux/Windows · Ctrl+←/→ 切换页面\nTab / Shift+Tab 切换区域；↑↓ 或 j/k 导航；PgUp/PgDn/Home/End 翻页\n\n镜像与符号：\n资源库 Space 选用；Enter 选用高亮项并进入分析（匹配完成后自动进入）；再次点击高亮行等同 Space；d 查看详情。\n选用镜像后自动识别内核并匹配本地；x 进入分析；点击或 Enter 选择插件即显示已有结果或运行。\nM 使用 GitHub 完整 banner / Windows PDB 精确查询、下载并选用；多候选手动选择。独立下载 w 只保存文件。\n"
+        let mut text = "ZERO 取证工作台\n\n1 资源库 · 2 分析 · 3 缓存 · 4 规则（兼容 F2/F3/F4） · S 自动/Linux/Windows · Ctrl+←/→ 切换页面\nTab / Shift+Tab 切换区域；↑↓ 或 j/k 导航；PgUp/PgDn/Home/End 翻页\n\n镜像与符号：\n资源库 Space 选用；Enter 选用高亮项并进入分析（匹配完成后自动进入）；再次点击高亮行等同 Space；d 查看详情。\n选用镜像后自动识别内核并匹配本地；x 进入分析；点击或 Enter 选择插件即显示已有结果或运行。\nM 使用 GitHub 完整 banner / Windows PDB 精确查询、下载并选用；多候选手动选择。独立下载 w 只保存文件。\n"
             .to_owned();
         for section in [
             AssetSection::Images,
@@ -745,6 +853,16 @@ impl App {
                     .join(" · ")
             ));
         }
+        text.push_str("\n规则库（4 规则页）：\n");
+        text.push_str(
+            &ACTIONS
+                .iter()
+                .filter(|action| action.scope == Scope::Rules)
+                .map(|action| action.label)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        text.push_str("\n导入弹窗支持 Ctrl+O 浏览文件/目录、Ctrl+L 路径补全；移除仅移出登记，不删除源文件。YARA 扫描插件在 P 参数表单中可选规则库，Ctrl+G 可跳转规则页。\n");
         text.push_str("\n远程详情：w 下载到 symbols · L 在本地库定位 · c 取消下载 · Esc 返回\n\n分析：P 适用参数 · Ctrl+R 运行 · D Dump · Alt+←/→ 横向滚动\n资源库 K / 分析页 g 打开符号表生成控制台\n\n详情弹窗：c 复制全文 · t / ⤢ 展开为标签页；详情标签页 ↑↓ 滚动、c 复制、Ctrl+W 关闭\n\nCtrl+P / ? 命令面板（空格分隔多个词，不区分大小写，可用 cache、dump、pid 等英文词）\nEsc 关闭弹窗；分析页先清除筛选，再取消任务 · q 退出（弹窗确认）· Ctrl+C 立即退出\n文件弹窗：Space 选用 · Enter 打开目录／进入分析控制台，d 详情 · Shift+Space 选用符号目录 · ← 上级 · Tab 切换目录 · p 输入路径\nDump：Alt+1…7 切换模式 · Tab 字段 · Ctrl+Enter 运行\n");
         self.dialog = Some(Dialog::Detail {
             title: "详情",
@@ -865,6 +983,9 @@ impl App {
         }
         if self.page == Page::Cache {
             return self.cache_page_key(key);
+        }
+        if self.page == Page::Rules {
+            return self.rules_page_key(key);
         }
         // The resource page owns region navigation and every page-scoped
         // command; global bindings are resolved inside `asset_key` through the
@@ -1027,7 +1148,17 @@ impl App {
             }
             if matches!(
                 dialog,
-                Dialog::Detail { .. } | Dialog::RemoteDetail { .. } | Dialog::AssetDetail { .. }
+                Dialog::Detail { .. }
+                    | Dialog::RemoteDetail { .. }
+                    | Dialog::AssetDetail { .. }
+                    | Dialog::Files {
+                        kind: InputKind::YaraRulePath,
+                        ..
+                    }
+                    | Dialog::Input {
+                        kind: InputKind::YaraRulePath,
+                        ..
+                    }
             ) && let Some(back) = self.back_dialog.take()
             {
                 self.dialog = Some(*back);
@@ -1052,6 +1183,7 @@ impl App {
             Dialog::GenerateSymbols { .. } => self.generation_key(dialog, key),
             Dialog::KernelPackages { .. } => self.kernel_packages_key(dialog, key),
             Dialog::WindowsParameters { .. } => self.windows_parameters_key(dialog, key),
+            Dialog::RulesImport { .. } => self.rules_import_key(dialog, key),
             Dialog::Dump { .. } => self.dump_key(dialog, key),
             Dialog::Files { .. } => self.files_key(dialog, key),
             Dialog::Settings { .. } => self.settings_key(dialog, key),

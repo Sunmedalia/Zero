@@ -24,6 +24,14 @@ pub enum YaraLibrarySelection {
     Named(Vec<String>),
 }
 
+/// Resolved rule sets and source file hashes (including `include`d files)
+/// captured for one `YaraLibrarySelection`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceManifest {
+    pub sets: Vec<(String, PathBuf)>,
+    pub files: Vec<(PathBuf, String)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub(crate) struct FileIdentity {
     volume: u64,
@@ -379,13 +387,10 @@ pub(crate) fn check(cache: &Path, name: Option<&str>, job: &Job) -> Result<Vec<R
     })
 }
 
-pub(crate) fn compile(
-    cache: &Path,
+fn resolve_selection<'a>(
+    registry: &'a Registry,
     selection: &YaraLibrarySelection,
-    persist_baseline: bool,
-    job: &Job,
-) -> Result<(YaraSpec, Vec<String>)> {
-    let registry = Registry::load(cache)?;
+) -> Result<Vec<&'a RuleSet>> {
     let sets: Vec<_> = match selection {
         YaraLibrarySelection::AllEnabled => {
             registry.sets.values().filter(|set| set.enabled).collect()
@@ -402,15 +407,73 @@ pub(crate) fn compile(
         }
     };
     ensure!(!sets.is_empty(), "YARA 规则库没有已启用的规则集");
+    Ok(sets)
+}
+
+/// Computes the current source manifest for `selection` (read-only, cancellable,
+/// reusing the library source limits and no-follow reads).
+pub(crate) fn snapshot_sources(
+    cache: &Path,
+    selection: &YaraLibrarySelection,
+    job: &Job,
+) -> Result<SourceManifest> {
+    job.check()?;
+    let registry = Registry::load(cache)?;
+    let sets = resolve_selection(&registry, selection)?;
+    let mut manifest_sets = Vec::with_capacity(sets.len());
+    let mut manifest_files = Vec::new();
+    let mut limits = crate::yara::LibrarySourceLimits::default();
+    for set in sets {
+        job.check()?;
+        let mut fingerprint = Vec::new();
+        let _ = crate::yara::prepare_library_sources(set, &mut limits, &mut fingerprint, job)
+            .with_context(|| format!("读取 YARA 规则集 {} 失败", set.name))?;
+        manifest_sets.push((set.name.clone(), set.path.clone()));
+        manifest_files.extend(fingerprint.into_iter().map(|file| (file.path, file.sha256)));
+    }
+    job.check()?;
+    Ok(SourceManifest {
+        sets: manifest_sets,
+        files: manifest_files,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn compile(
+    cache: &Path,
+    selection: &YaraLibrarySelection,
+    persist_baseline: bool,
+    job: &Job,
+) -> Result<(YaraSpec, Vec<String>)> {
+    let (spec, diagnostics, _) = compile_with_manifest(cache, selection, persist_baseline, job)?;
+    Ok((spec, diagnostics))
+}
+
+pub(crate) fn compile_with_manifest(
+    cache: &Path,
+    selection: &YaraLibrarySelection,
+    persist_baseline: bool,
+    job: &Job,
+) -> Result<(YaraSpec, Vec<String>, SourceManifest)> {
+    let registry = Registry::load(cache)?;
+    let sets = resolve_selection(&registry, selection)?;
     let mut diagnostics = Vec::new();
     let mut sources = Vec::new();
     let mut observations = Vec::new();
+    let mut manifest_sets = Vec::with_capacity(sets.len());
+    let mut manifest_files = Vec::new();
     let mut limits = crate::yara::LibrarySourceLimits::default();
     for set in sets {
         job.check()?;
         let mut fingerprint = Vec::new();
         let source = crate::yara::prepare_library_sources(set, &mut limits, &mut fingerprint, job)
             .with_context(|| format!("读取 YARA 规则集 {} 失败", set.name))?;
+        manifest_sets.push((set.name.clone(), set.path.clone()));
+        manifest_files.extend(
+            fingerprint
+                .iter()
+                .map(|file| (file.path.clone(), file.sha256.clone())),
+        );
         let previous = registry.observed.get(&set.name);
         let baseline = previous
             .or_else(|| {
@@ -464,7 +527,14 @@ pub(crate) fn compile(
     }
     job.check()?;
     diagnostics.extend(compiled.warnings);
-    Ok((compiled.spec, diagnostics))
+    Ok((
+        compiled.spec,
+        diagnostics,
+        SourceManifest {
+            sets: manifest_sets,
+            files: manifest_files,
+        },
+    ))
 }
 
 // Resolve existing ancestors as well as a destination that is about to be created.

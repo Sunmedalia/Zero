@@ -3,6 +3,7 @@ mod application;
 mod asset_views;
 mod cache_page;
 mod kernel_diagnostics;
+mod rules_page;
 mod scrollbars;
 mod status;
 mod tabs;

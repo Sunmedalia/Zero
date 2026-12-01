@@ -62,6 +62,7 @@ impl App {
             | Dialog::Detail { .. }
             | Dialog::GenerateSymbols { .. }
             | Dialog::KernelPackages { .. } => screen.width.saturating_sub(6).min(90) as usize,
+            Dialog::RulesImport { .. } => 44,
             _ => 0,
         };
         // A rough cell estimate: CJK and wide glyphs take two columns.
@@ -92,6 +93,19 @@ impl App {
             Dialog::Detail { .. } => 12,
             Dialog::Dump { .. } => 12,
             Dialog::WindowsParameters { .. } => 18,
+            Dialog::RulesImport {
+                fields,
+                field,
+                cursor,
+                selected,
+                error,
+            } => {
+                let width = self.dialog_width(dialog, screen).saturating_sub(2).max(1);
+                build_rules_import_layout(fields, *field, *cursor, *selected, error, width)
+                    .lines
+                    .len()
+                    .cells()
+            }
             Dialog::GenerateSymbols { .. } => 16,
             Dialog::KernelPackages { .. } => screen.height,
             _ => 10,
@@ -214,6 +228,7 @@ impl App {
                     cursor,
                     selected,
                     error,
+                    yara_library,
                 } => {
                     let labels = [
                         "Hive 地址",
@@ -257,8 +272,168 @@ impl App {
                         "参数按插件保存草稿"
                     })];
                     let mut positions = Vec::new();
-                    for index in self.parameter_fields(*advanced) {
+                    for index in self.parameter_fields_for_dialog(*advanced, yara_library) {
                         if index == 6 {
+                            continue;
+                        }
+                        if index == YARA_LIB_MODE_FIELD {
+                            positions.push((lines.len(), index));
+                            lines.push(Line::styled(
+                                format!(
+                                    "{} YARA 规则库（与模式/文件/源码四选一 · Space 或 ←/→ 切换）",
+                                    if *field == index { "›" } else { " " }
+                                ),
+                                Style::default().fg(color_accent()),
+                            ));
+                            let mode_text = format!(
+                                "{} 不使用  {} 全部已启用  {} 指定规则集",
+                                if yara_library.mode == YaraLibraryMode::None {
+                                    "●"
+                                } else {
+                                    "○"
+                                },
+                                if yara_library.mode == YaraLibraryMode::AllEnabled {
+                                    "●"
+                                } else {
+                                    "○"
+                                },
+                                if yara_library.mode == YaraLibraryMode::Named {
+                                    "●"
+                                } else {
+                                    "○"
+                                },
+                            );
+                            lines.push(Line::styled(
+                                mode_text,
+                                if *field == index {
+                                    Style::default()
+                                        .fg(color_focus())
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(color_text())
+                                },
+                            ));
+                            if let Some(load_error) = &yara_library.load_error {
+                                lines.push(Line::styled(
+                                    format!("  读取规则库失败: {}", escaped(load_error)),
+                                    Style::default().fg(color_danger()),
+                                ));
+                            } else if !yara_library.loaded {
+                                lines.push(Line::styled(
+                                    "  正在加载规则库…",
+                                    Style::default().fg(color_muted()),
+                                ));
+                            }
+                            continue;
+                        }
+                        if index == YARA_LIB_GOTO_RULES_FIELD {
+                            positions.push((lines.len(), index));
+                            let hint = if yara_library.available.is_empty() {
+                                "规则库为空，请先导入规则集"
+                            } else {
+                                "规则库没有已启用的规则集"
+                            };
+                            lines.push(Line::styled(
+                                format!("{} {hint}", if *field == index { "›" } else { " " }),
+                                Style::default().fg(color_warn()),
+                            ));
+                            lines.push(Line::styled(
+                                "[前往规则页导入／管理 · Enter / Ctrl+G]",
+                                if *field == index {
+                                    Style::default()
+                                        .fg(color_focus())
+                                        .bg(color_selected_bg())
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(color_accent())
+                                },
+                            ));
+                            continue;
+                        }
+                        if index >= YARA_LIB_SET_FIELD_BASE {
+                            let set_idx = index - YARA_LIB_SET_FIELD_BASE;
+                            let entries = yara_library.display_entries();
+                            match entries.get(set_idx) {
+                                Some(YaraSetEntry::Available(set)) => {
+                                    let checked =
+                                        yara_library.selected_sets.iter().any(|n| n == &set.name);
+                                    positions.push((lines.len(), index));
+                                    let state_tag = if set.enabled {
+                                        "已启用"
+                                    } else {
+                                        "已停用"
+                                    };
+                                    let action_hint = if !set.enabled && checked {
+                                        "Space 取消勾选"
+                                    } else {
+                                        "Space 勾选"
+                                    };
+                                    lines.push(Line::styled(
+                                        format!(
+                                            "{} [{}] {} ({state_tag}) · {action_hint}",
+                                            if *field == index { "›" } else { " " },
+                                            if checked { "x" } else { " " },
+                                            escaped(&set.name),
+                                        ),
+                                        if *field == index {
+                                            Style::default()
+                                                .fg(color_focus())
+                                                .bg(color_selected_bg())
+                                        } else if !set.enabled && checked {
+                                            Style::default().fg(color_warn())
+                                        } else if set.enabled {
+                                            Style::default().fg(color_text())
+                                        } else {
+                                            Style::default().fg(color_muted())
+                                        },
+                                    ));
+                                    lines.push(Line::styled(
+                                        format!("    {}", escaped(&self.display_path(&set.path))),
+                                        Style::default().fg(color_muted()),
+                                    ));
+                                }
+                                Some(YaraSetEntry::Missing(name)) => {
+                                    positions.push((lines.len(), index));
+                                    let (tag, detail, idle_color) = if !yara_library.loaded {
+                                        (
+                                            "正在加载规则库…",
+                                            "    正在读取规则库列表…",
+                                            color_muted(),
+                                        )
+                                    } else if yara_library.load_error.is_some() {
+                                        (
+                                            "规则库读取失败 · 暂无法核验",
+                                            "    无法读取规则库登记，请检查规则页错误或按 Space 取消选择",
+                                            color_warn(),
+                                        )
+                                    } else {
+                                        (
+                                            "已缺失 · 规则库中不存在",
+                                            "    该规则集已被移除，按 Space 取消选择或前往规则页重新导入",
+                                            color_danger(),
+                                        )
+                                    };
+                                    lines.push(Line::styled(
+                                        format!(
+                                            "{} [x] {} ({tag}) · Space 取消勾选",
+                                            if *field == index { "›" } else { " " },
+                                            escaped(name),
+                                        ),
+                                        if *field == index {
+                                            Style::default()
+                                                .fg(color_focus())
+                                                .bg(color_selected_bg())
+                                        } else {
+                                            Style::default().fg(idle_color)
+                                        },
+                                    ));
+                                    lines.push(Line::styled(
+                                        detail,
+                                        Style::default().fg(color_muted()),
+                                    ));
+                                }
+                                None => {}
+                            }
                             continue;
                         }
                         positions.push((lines.len(), index));
@@ -324,7 +499,7 @@ impl App {
                             (2u16).min(inner.height.saturating_sub(top)),
                         );
                         self.hits.borrow_mut().dump_fields.push((rect, index));
-                        if index == *field && !selected && row + 1 >= offset {
+                        if index == *field && index < 34 && !selected && row + 1 >= offset {
                             let x = inner.x
                                 + (Span::raw(escaped(fields.get(index).map_or("", |text| {
                                     text.get(..(*cursor).min(text.len())).unwrap_or(text)
@@ -349,6 +524,100 @@ impl App {
                             .borrow_mut()
                             .buttons
                             .push((Rect::new(inner.x, inner.y, inner.width, 1), KeyCode::F(7)));
+                    }
+                }
+                Dialog::RulesImport {
+                    fields,
+                    field,
+                    cursor,
+                    selected,
+                    error,
+                } => {
+                    let inner = popup.inner(ratatui::layout::Margin::new(1, 1));
+                    let layout = build_rules_import_layout(
+                        fields,
+                        *field,
+                        *cursor,
+                        *selected,
+                        error,
+                        inner.width.max(1),
+                    );
+                    let focused_row = match *field {
+                        0 => layout.field_rows.first().map_or(0, |r| r.1),
+                        1 => layout.field_rows.get(1).map_or(0, |r| r.1),
+                        2 => layout.submit_row,
+                        _ => layout.browse_row,
+                    };
+                    let viewport = inner.height as usize;
+                    let max_offset = layout.lines.len().saturating_sub(viewport);
+                    let offset = focused_row
+                        .saturating_sub(viewport.saturating_sub(2))
+                        .min(max_offset);
+                    frame.render_widget(
+                        Paragraph::new(layout.lines)
+                            .style(Style::default().fg(color_text()).bg(color_surface()))
+                            .scroll((offset.cells(), 0))
+                            .block(panel().title("导入 YARA 规则集 · Tab 切换 · Esc 取消")),
+                        popup,
+                    );
+                    let view_end = offset.saturating_add(viewport);
+                    for (index, &(start_row, val_row, end_row)) in
+                        layout.field_rows.iter().enumerate()
+                    {
+                        let vis_start = start_row.max(offset);
+                        let vis_end = end_row.min(view_end);
+                        if vis_start < vis_end {
+                            let rect = Rect::new(
+                                inner.x,
+                                inner.y + (vis_start - offset).cells(),
+                                inner.width,
+                                (vis_end - vis_start).cells(),
+                            );
+                            self.hits.borrow_mut().dump_fields.push((rect, index));
+                        }
+                        if index == *field && !selected && val_row >= offset && val_row < view_end {
+                            let scroll_x = layout.value_scrolls.get(index).copied().unwrap_or(0);
+                            let prefix_width =
+                                Span::raw(escaped(fields.get(index).map_or("", |text| {
+                                    text.get(..(*cursor).min(text.len())).unwrap_or(text)
+                                })))
+                                .width();
+                            let x = inner.x
+                                + prefix_width
+                                    .saturating_sub(scroll_x)
+                                    .cells()
+                                    .min(inner.width.saturating_sub(1));
+                            let y = inner.y + (val_row - offset).cells();
+                            if y < inner.bottom() {
+                                frame.set_cursor_position((x, y));
+                            }
+                        }
+                    }
+                    if layout.submit_row >= offset && layout.submit_row < view_end {
+                        let rect = Rect::new(
+                            inner.x + layout.submit_col,
+                            inner.y + (layout.submit_row - offset).cells(),
+                            layout
+                                .submit_width
+                                .min(inner.width.saturating_sub(layout.submit_col)),
+                            1,
+                        );
+                        if rect.width > 0 {
+                            self.hits.borrow_mut().buttons.push((rect, KeyCode::Enter));
+                        }
+                    }
+                    if layout.browse_row >= offset && layout.browse_row < view_end {
+                        let rect = Rect::new(
+                            inner.x + layout.browse_col,
+                            inner.y + (layout.browse_row - offset).cells(),
+                            layout
+                                .browse_width
+                                .min(inner.width.saturating_sub(layout.browse_col)),
+                            1,
+                        );
+                        if rect.width > 0 {
+                            self.hits.borrow_mut().rules_browse_button = rect;
+                        }
                     }
                 }
                 Dialog::Dump {
@@ -539,6 +808,7 @@ impl App {
                             InputKind::Image => "选择镜像",
                             InputKind::Symbols => "选择符号",
                             InputKind::History => "导出记录",
+                            InputKind::YaraRulePath => "选择 YARA 规则文件或目录",
                             _ => "选择目录",
                         }
                     );
@@ -931,6 +1201,7 @@ impl App {
                         InputKind::InspectStruct => {
                             "ISF/PDB 结构体名 · 如 task_struct / _EPROCESS / mm_struct"
                         }
+                        InputKind::YaraRulePath => "YARA 规则文件或目录路径 · .yar / .yara",
                     };
                     frame.render_widget(
                         Paragraph::new(Line::from(Span::styled(
@@ -1075,5 +1346,179 @@ impl App {
                 );
             }
         }
+    }
+}
+
+struct RulesImportLayout {
+    lines: Vec<Line<'static>>,
+    field_rows: [(usize, usize, usize); 2],
+    value_scrolls: [usize; 2],
+    submit_row: usize,
+    submit_col: u16,
+    submit_width: u16,
+    browse_row: usize,
+    browse_col: u16,
+    browse_width: u16,
+}
+
+fn slice_horizontal(text: &str, scroll_cols: usize, max_cols: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut actual_scroll = 0usize;
+    let mut started = false;
+    let mut written = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if !started {
+            if col + w <= scroll_cols || col < scroll_cols {
+                col += w;
+                continue;
+            }
+            actual_scroll = col;
+            started = true;
+        }
+        if written + w > max_cols {
+            break;
+        }
+        out.push(ch);
+        col += w;
+        written += w;
+    }
+    if !started {
+        actual_scroll = col;
+    }
+    (out, actual_scroll)
+}
+
+fn build_rules_import_layout(
+    fields: &[String; 2],
+    field: usize,
+    cursor: usize,
+    selected: bool,
+    error: &str,
+    inner_width: u16,
+) -> RulesImportLayout {
+    let width = inner_width.max(1);
+    let width_usize = width as usize;
+    let labels = [
+        "规则集名称（英文字母、数字、下划线或连字符）",
+        "规则路径（.yar / .yara 文件或目录 · Ctrl+O 浏览 · Ctrl+L 补全）",
+    ];
+    let mut lines: Vec<Line<'static>> = detail_lines("仅登记路径，不复制或修改源文件", width)
+        .into_iter()
+        .map(|line| Line::styled(line, Style::default().fg(color_muted())))
+        .collect();
+    let mut field_rows = [(0usize, 0usize, 0usize); 2];
+    let mut value_scrolls = [0usize; 2];
+    for (index, label) in labels.iter().enumerate() {
+        let start_row = lines.len();
+        let prompt = format!("{} {label}", if field == index { "›" } else { " " });
+        for wrapped in detail_lines(&prompt, width) {
+            lines.push(Line::styled(wrapped, Style::default().fg(color_accent())));
+        }
+        let value_row = lines.len();
+        let raw = fields.get(index).map_or("", String::as_str);
+        let safe_cursor = cursor.min(raw.len());
+        let cursor_cols = if field == index {
+            let mut boundary = safe_cursor;
+            while boundary > 0 && !raw.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            Span::raw(escaped(raw.get(..boundary).unwrap_or(raw))).width()
+        } else {
+            0
+        };
+        let scroll_x = cursor_cols.saturating_sub(width_usize.saturating_sub(1));
+        let (visible_value, actual_scroll) = slice_horizontal(&escaped(raw), scroll_x, width_usize);
+        if let Some(slot) = value_scrolls.get_mut(index) {
+            *slot = actual_scroll;
+        }
+        lines.push(Line::styled(
+            visible_value,
+            if field == index && selected {
+                Style::default().bg(color_selected_bg()).fg(color_focus())
+            } else {
+                Style::default().fg(color_text())
+            },
+        ));
+        let end_row = lines.len();
+        if let Some(slot) = field_rows.get_mut(index) {
+            *slot = (start_row, value_row, end_row);
+        }
+    }
+    let submit_label = "[导入规则 · Ctrl+Enter]";
+    let browse_label = "[浏览文件 · Ctrl+O]";
+    let submit_w = Span::raw(submit_label).width().cells();
+    let browse_w = Span::raw(browse_label).width().cells();
+    let submit_style = if field == 2 {
+        Style::default()
+            .fg(color_focus())
+            .bg(color_selected_bg())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(color_focus())
+    };
+    let browse_style = if field == 3 {
+        Style::default()
+            .fg(color_focus())
+            .bg(color_selected_bg())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(color_accent())
+    };
+    let (submit_row, submit_col, browse_row, browse_col) = if 2u16
+        .saturating_add(submit_w)
+        .saturating_add(3)
+        .saturating_add(browse_w)
+        <= width
+    {
+        let row = lines.len();
+        lines.push(Line::from(vec![
+            Span::styled(
+                if field == 2 { "› " } else { "  " },
+                Style::default().fg(color_accent()),
+            ),
+            Span::styled(submit_label, submit_style),
+            Span::styled(
+                if field == 3 { " › " } else { "   " },
+                Style::default().fg(color_accent()),
+            ),
+            Span::styled(browse_label, browse_style),
+        ]));
+        (row, 2, row, 2 + submit_w + 3)
+    } else {
+        let s_row = lines.len();
+        lines.push(Line::from(vec![
+            Span::styled(
+                if field == 2 { "› " } else { "  " },
+                Style::default().fg(color_accent()),
+            ),
+            Span::styled(submit_label, submit_style),
+        ]));
+        let b_row = lines.len();
+        lines.push(Line::from(vec![
+            Span::styled(
+                if field == 3 { "› " } else { "  " },
+                Style::default().fg(color_accent()),
+            ),
+            Span::styled(browse_label, browse_style),
+        ]));
+        (s_row, 2, b_row, 2)
+    };
+    if !error.is_empty() {
+        for wrapped in detail_lines(error, width) {
+            lines.push(Line::styled(wrapped, Style::default().fg(color_danger())));
+        }
+    }
+    RulesImportLayout {
+        lines,
+        field_rows,
+        value_scrolls,
+        submit_row,
+        submit_col,
+        submit_width: submit_w,
+        browse_row,
+        browse_col,
+        browse_width: browse_w,
     }
 }

@@ -100,6 +100,8 @@ impl App {
             self.draw_assets(frame, parts.rect(1));
         } else if self.page == Page::Cache {
             self.draw_cache_page(frame, parts.rect(1));
+        } else if self.page == Page::Rules {
+            self.draw_rules_page(frame, parts.rect(1));
         } else {
             self.draw_workbench(frame, area, parts.rect(1));
         }

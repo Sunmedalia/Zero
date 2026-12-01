@@ -8,6 +8,8 @@ pub(super) enum ScrollTarget {
     Assets(AssetSection),
     CacheScopes,
     CacheItems,
+    RulesList,
+    RulesDetail,
     Detail,
     DetailTab,
     Popup,
@@ -96,6 +98,13 @@ impl App {
                 self.cache_page.row = 0;
             }
             ScrollTarget::CacheItems => self.cache_page.row = index,
+            ScrollTarget::RulesList => {
+                if self.rules_page.row != index {
+                    self.rules_page.row = index;
+                    self.rules_page.detail_scroll = 0;
+                }
+            }
+            ScrollTarget::RulesDetail => self.rules_page.detail_scroll = index,
             ScrollTarget::Detail => self.detail_scroll = index,
             ScrollTarget::DetailTab => {
                 if let Some(OpenTab::Detail { scroll, .. }) =
@@ -155,7 +164,10 @@ impl App {
             };
             let index = if matches!(
                 drag.bar.target,
-                ScrollTarget::Detail | ScrollTarget::DetailTab | ScrollTarget::Popup
+                ScrollTarget::Detail
+                    | ScrollTarget::DetailTab
+                    | ScrollTarget::Popup
+                    | ScrollTarget::RulesDetail
             ) {
                 offset
             } else if offset == 0 {

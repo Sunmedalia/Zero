@@ -113,28 +113,35 @@ fn shot(app: &App, output: &Path, name: &str, title: &str) -> Result<()> {
     terminal.draw(|f| app.draw(f))?;
     let buffer = terminal.backend().buffer();
     let rendered = svg(buffer, title);
+    let plain_text = (0..buffer.area.height)
+        .map(|y| {
+            let mut line = String::new();
+            let mut x = 0;
+            while x < buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                line.push_str(symbol);
+                x += unicode_width::UnicodeWidthStr::width(symbol).max(1).cells();
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     for root in [app.root.clone(), app.root.canonicalize()?] {
+        let needle = root.display().to_string();
         anyhow::ensure!(
-            !rendered.contains(&escape(&root.display().to_string())),
+            !rendered.contains(&escape(&needle)) && !plain_text.contains(&needle),
             "截图包含本机项目路径"
+        );
+    }
+    for forbidden in ["/private/", "/var/folders", "/Users/", "/Volumes/", "/tmp/"] {
+        anyhow::ensure!(
+            !plain_text.contains(forbidden),
+            "截图包含本机或临时路径片段: {forbidden}"
         );
     }
     std::fs::write(output.join(name), rendered)?;
     if std::env::var_os("ZERO_SHOTS_TEXT").is_some() {
-        let text = (0..buffer.area.height)
-            .map(|y| {
-                let mut line = String::new();
-                let mut x = 0;
-                while x < buffer.area.width {
-                    let symbol = buffer[(x, y)].symbol();
-                    line.push_str(symbol);
-                    x += unicode_width::UnicodeWidthStr::width(symbol).max(1).cells();
-                }
-                line
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(output.join(name.replace(".svg", ".txt")), text)?;
+        std::fs::write(output.join(name.replace(".svg", ".txt")), plain_text)?;
     }
     Ok(())
 }
@@ -222,6 +229,27 @@ pub fn run(image: &Path, symbols: &Path, output: &Path) -> Result<()> {
     app.switch_page(Page::Cache);
     settle(&mut app)?;
     shot(&app, output, "cache.svg", "zero — cache management")?;
+    let rules_dir = root.join("rules");
+    std::fs::create_dir_all(&rules_dir)?;
+    let sample_rule = rules_dir.join("endpoint.yar");
+    std::fs::write(
+        &sample_rule,
+        "rule elf_header { strings: $m = { 7f 45 4c 46 } condition: $m }\n",
+    )?;
+    let _ = crate::engine_service::yara_library_add(&app.cache, "endpoint", &sample_rule)?;
+    let _ =
+        crate::engine_service::yara_library_check(&app.cache, Some("endpoint"), &Job::default())?;
+    app.switch_page(Page::Rules);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.job.is_some() || !app.rules_page.loaded {
+        app.drain();
+        anyhow::ensure!(Instant::now() < deadline, "规则页截图刷新超时");
+        thread::sleep(Duration::from_millis(10));
+    }
+    for set in &mut app.rules_page.sets {
+        set.path = PathBuf::from("/opt/zero/rules/endpoint.yar");
+    }
+    shot(&app, output, "rules.svg", "zero — YARA rule library")?;
     Ok(())
 }
 

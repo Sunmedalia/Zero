@@ -86,6 +86,9 @@ return;
         match tab {
             OpenTab::Plugin(plugin) => {
                 self.select_plugin_after_save(plugin);
+                if plugin.is_yara_scan() {
+                    self.schedule_current_yara_freshness_check();
+                }
             }
             OpenTab::Detail { .. } => {
                 self.history = None;
@@ -113,6 +116,7 @@ return;
             .retain(|key, _| key != name && !key.starts_with(&prefix));
         self.views
             .retain(|key, _| key != name && !key.starts_with(&prefix));
+        self.clear_yara_result_state_for_plugin(plugin);
     }
     pub(super) fn next_result_tab(&mut self, back: bool) {
         if self.open_tabs.is_empty() {

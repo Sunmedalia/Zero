@@ -44,6 +44,7 @@ impl App {
         self.prepared_stamp = None;
         self.verified = None;
         self.result_origins.clear();
+        self.clear_yara_result_state();
         self.analysis_options.os = os;
         let banner = self.results.get(Plugin::Banners.name()).cloned();
         self.windows = match os {
@@ -261,6 +262,9 @@ impl App {
         Self {
             terminal_size: std::cell::Cell::new(None),
             cache_page: Default::default(),
+            rules_page: Default::default(),
+            yara_result_snapshots: HashMap::new(),
+            yara_freshness: HashMap::new(),
             open_tabs: Vec::new(),
             drag: None,
             column_drag: None,
@@ -389,6 +393,9 @@ impl App {
                 Page::Cache => {
                     "Tab 切换范围/条目 · Enter 打开 · Delete 删除 · x 清理已勾选 · r 刷新".into()
                 }
+                Page::Rules => {
+                    "a 导入规则 · Space 启停 · t 校验 · T 全部校验 · Delete 移除 · r 刷新".into()
+                }
                 Page::Analysis if self.image.is_none() => "尚未选用镜像；1 资源库选用".into(),
                 Page::Analysis => "点击或 Enter 运行插件 · / 筛选 · ? 命令面板".into(),
                 Page::Assets => "Space 选用 · Enter 选用并进入分析 · ? 命令面板".into(),
@@ -403,7 +410,13 @@ impl App {
         if page == Page::Cache {
             self.refresh_cache_page();
         }
-        if page != Page::Analysis {
+        if page == Page::Rules {
+            self.refresh_rules_page();
+        }
+        if page == Page::Analysis {
+            self.schedule_current_yara_freshness_check();
+        }
+        if page != Page::Analysis && page != Page::Rules {
             self.refresh_assets();
         }
     }
@@ -515,6 +528,7 @@ impl App {
         self.prepared_stamp = None;
         self.verified = None;
         self.result_origins.clear();
+        self.clear_yara_result_state();
         self.symbol_retry = None;
         self.preparation = Preparation::ChooseImage;
         self.preparation_candidates.clear();
@@ -829,6 +843,18 @@ impl App {
             actions.push(("命令面板 ?", KeyCode::Char('?')));
             return actions;
         }
+        if self.page == Page::Rules {
+            let mut actions = ACTIONS
+                .iter()
+                .filter(|a| a.scope == Scope::Rules && (a.placement & FOOTER != 0))
+                .map(|a| (a.label, a.key))
+                .collect::<Vec<_>>();
+            if self.job.is_some() {
+                actions.insert(0, ("取消 Esc", KeyCode::Esc));
+            }
+            actions.push(("命令面板 ?", KeyCode::Char('?')));
+            return actions;
+        }
         if self.page != Page::Analysis {
             return Vec::new();
         }
@@ -1083,7 +1109,7 @@ impl App {
     pub(super) fn picker_filter(kind: InputKind) -> crate::browser::Filter {
         use crate::browser::Filter;
         match kind {
-            InputKind::Image | InputKind::Symbols => Filter::Files,
+            InputKind::Image | InputKind::Symbols | InputKind::YaraRulePath => Filter::Files,
             InputKind::History => Filter::Exports,
             _ => Filter::Directories,
         }
@@ -1244,6 +1270,9 @@ impl App {
     pub(super) fn select_plugin(&mut self, plugin: Plugin) {
         self.save_view();
         self.select_plugin_after_save(plugin);
+        if plugin.is_yara_scan() {
+            self.schedule_current_yara_freshness_check();
+        }
     }
     pub(super) fn select_plugin_after_save(&mut self, plugin: Plugin) {
         self.history_source = None;
@@ -1350,8 +1379,14 @@ impl App {
                     self.results.insert(plugin.name().into(), result);
                     self.result_requests
                         .insert(plugin.name().into(), self.parameter_summary());
-                    self.bind_plugin_request(plugin, draft_key);
+                    self.bind_plugin_request(plugin, draft_key.clone());
                     self.refresh_plugin_status(plugin);
+                    if plugin.is_yara_scan() && self.yara_result_snapshots.contains_key(&draft_key)
+                    {
+                        self.yara_freshness
+                            .insert(draft_key, YaraFreshness::Checking);
+                        self.schedule_current_yara_freshness_check();
+                    }
                 }
                 return;
             }
@@ -1366,6 +1401,11 @@ impl App {
                         .is_none_or(|parameters| *parameters == self.parameter_summary())
             }
         };
+        if cached && plugin.is_yara_scan() && self.yara_result_snapshots.contains_key(&draft_key) {
+            self.yara_freshness
+                .insert(draft_key, YaraFreshness::Checking);
+            self.schedule_current_yara_freshness_check();
+        }
         if !cached && self.image.is_some() {
             self.request_analysis(false);
         } else if !cached && self.image.is_none() {

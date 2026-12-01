@@ -182,6 +182,7 @@ fn validate_inputs(plugin: Plugin, options: &Options) -> Result<()> {
 pub(crate) struct CompiledYaraScan {
     pub(crate) spec: crate::yara::YaraSpec,
     diagnostics: Vec<String>,
+    manifest: Option<crate::yara_library::SourceManifest>,
 }
 
 impl CompiledYaraScan {
@@ -213,9 +214,13 @@ pub(crate) fn validate_and_compile_pattern(
         crate::byte_regex::ByteRegex::compile(text, false)?;
         Ok(None)
     } else if let Some(selection) = &options.yara_library {
-        let (spec, diagnostics) =
-            crate::yara_library::compile(cache, selection, persist_baseline, job)?;
-        Ok(Some(CompiledYaraScan { spec, diagnostics }))
+        let (spec, diagnostics, manifest) =
+            crate::yara_library::compile_with_manifest(cache, selection, persist_baseline, job)?;
+        Ok(Some(CompiledYaraScan {
+            spec,
+            diagnostics,
+            manifest: Some(manifest),
+        }))
     } else if plugin.is_yara_scan() {
         Ok(Some(CompiledYaraScan {
             spec: crate::yara::YaraSpec::from_inputs(
@@ -224,6 +229,7 @@ pub(crate) fn validate_and_compile_pattern(
                 options.yara_rules.as_deref(),
             )?,
             diagnostics: Vec::new(),
+            manifest: None,
         }))
     } else {
         Ok(None)
@@ -260,6 +266,34 @@ pub fn analyze_for_snapshot(
     output: Option<&std::path::Path>,
     job: &Job,
 ) -> Result<(Outcome, Vec<crate::yara_library::SourceFingerprint>)> {
+    analyze_internal(session, request, dump, options, output, job)
+        .map(|(outcome, sources, _)| (outcome, sources))
+}
+
+/// Run an analysis and also return the exact YARA rule-library manifest compiled for it.
+pub(crate) fn analyze_with_yara_manifest(
+    session: &mut Session,
+    request: &Request<'_>,
+    dump: Option<&DumpOptions>,
+    options: &Options,
+    job: &Job,
+) -> Result<(Outcome, Option<crate::yara_library::SourceManifest>)> {
+    analyze_internal(session, request, dump, options, None, job)
+        .map(|(outcome, _, manifest)| (outcome, manifest))
+}
+
+fn analyze_internal(
+    session: &mut Session,
+    request: &Request<'_>,
+    dump: Option<&DumpOptions>,
+    options: &Options,
+    output: Option<&std::path::Path>,
+    job: &Job,
+) -> Result<(
+    Outcome,
+    Vec<crate::yara_library::SourceFingerprint>,
+    Option<crate::yara_library::SourceManifest>,
+)> {
     options.pe.validate(request.plugin)?;
     ensure!(
         options.min_length.is_none() || request.plugin == Plugin::WinTruecryptPassphrase,
@@ -300,7 +334,8 @@ pub fn analyze_for_snapshot(
             crate::yara_library::validate_source_export(output, sources, job)?;
             crate::store::export_rows(output, result, result.rows.iter(), job)?;
         }
-        Ok((outcome, sources.to_vec()))
+        let manifest = compiled_yara.as_ref().and_then(|c| c.manifest.clone());
+        Ok((outcome, sources.to_vec(), manifest))
     };
     ensure!(options.pids.len() <= 4096, "PID 列表超过 4096 项");
     ensure!(

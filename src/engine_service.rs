@@ -69,7 +69,7 @@ impl EngineContext {
         Ok((report, banner))
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn analyze(
+    pub(crate) fn analyze_with_yara_manifest(
         &self,
         session: &mut Session,
         image: &Path,
@@ -80,7 +80,7 @@ impl EngineContext {
         dump: Option<&crate::dump::DumpOptions>,
         options: &crate::analysis::Options,
         job: &Job,
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, Option<crate::yara_library::SourceManifest>)> {
         let mut options = options.clone();
         for attachment in &mut options.pagefiles {
             attachment.path = self.expand(&attachment.path);
@@ -91,7 +91,7 @@ impl EngineContext {
             dump.directory = self.expand(&dump.directory);
             dump
         });
-        crate::analysis::analyze(
+        crate::analysis::analyze_with_yara_manifest(
             session,
             &linux::Request {
                 image: &self.expand(image),
@@ -207,4 +207,12 @@ pub fn yara_library_check(
     job: &Job,
 ) -> Result<Vec<crate::yara_library::RuleSet>> {
     crate::yara_library::check(cache, name, job)
+}
+
+pub fn yara_library_manifest(
+    cache: &Path,
+    selection: &crate::yara_library::YaraLibrarySelection,
+    job: &Job,
+) -> Result<crate::yara_library::SourceManifest> {
+    crate::yara_library::snapshot_sources(cache, selection, job)
 }

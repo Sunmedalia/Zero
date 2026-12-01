@@ -171,8 +171,20 @@ impl App {
     }
 }
 
+pub(super) const YARA_LIB_MODE_FIELD: usize = 34;
+pub(super) const YARA_LIB_GOTO_RULES_FIELD: usize = 35;
+pub(super) const YARA_LIB_SET_FIELD_BASE: usize = 100;
+
 impl App {
+    #[cfg(test)]
     pub(super) fn parameter_fields(&self, advanced: bool) -> Vec<usize> {
+        self.parameter_fields_for_dialog(advanced, &YaraLibraryForm::default())
+    }
+    pub(super) fn parameter_fields_for_dialog(
+        &self,
+        advanced: bool,
+        yara_library: &YaraLibraryForm,
+    ) -> Vec<usize> {
         let mut fields = Vec::new();
         if self.plugin == Plugin::WinTruecryptPassphrase {
             fields.push(22);
@@ -187,6 +199,19 @@ impl App {
             fields.extend([0, 1]);
         }
         if self.plugin.is_yara_scan() {
+            fields.push(YARA_LIB_MODE_FIELD);
+            if yara_library.loaded
+                && yara_library.load_error.is_none()
+                && (yara_library.available.is_empty() || !yara_library.has_enabled_sets())
+            {
+                fields.push(YARA_LIB_GOTO_RULES_FIELD);
+            }
+            if yara_library.mode == YaraLibraryMode::Named {
+                fields.extend(
+                    YARA_LIB_SET_FIELD_BASE
+                        ..(YARA_LIB_SET_FIELD_BASE + yara_library.display_entries().len()),
+                );
+            }
             fields.extend([7, 32, 33]);
         } else if self.plugin.is_regex_scan() {
             fields.push(7);
