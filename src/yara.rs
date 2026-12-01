@@ -297,7 +297,9 @@ pub enum YaraScanner<'a> {
     Rules(yara_x::Scanner<'a>),
 }
 
-impl YaraScanner<'_> {
+type SeenKey<'r> = (u64, &'r str, &'r str, &'r str);
+
+impl<'r> YaraScanner<'r> {
     #[allow(clippy::too_many_arguments)]
     fn scan_buffer(
         &mut self,
@@ -306,7 +308,7 @@ impl YaraScanner<'_> {
         accept_start_below: Option<usize>,
         limit: usize,
         job: &Job,
-        seen: &mut HashSet<(u64, String, String)>,
+        seen: &mut HashSet<SeenKey<'r>>,
         out: &mut Vec<YaraHit>,
     ) -> Result<Option<StopReason>> {
         job.check()?;
@@ -325,9 +327,7 @@ impl YaraScanner<'_> {
                     let address = base
                         .checked_add(offset as u64)
                         .context("模式命中地址溢出")?;
-                    let rule = "pattern".to_owned();
-                    let component = "$pattern".to_owned();
-                    if !seen.insert((address, rule.clone(), component.clone())) {
+                    if !seen.insert((address, "default", "pattern", "$pattern")) {
                         continue;
                     }
                     if out.len() >= limit {
@@ -336,8 +336,8 @@ impl YaraScanner<'_> {
                     let stop = buffer.len().min(offset + CONTEXT);
                     out.push(YaraHit {
                         address,
-                        rule,
-                        component,
+                        rule: "pattern".to_owned(),
+                        component: "$pattern".to_owned(),
                         bytes: buffer.at(offset..stop)?.to_vec(),
                     });
                 }
@@ -351,14 +351,12 @@ impl YaraScanner<'_> {
                 };
                 for matched_rule in results.matching_rules() {
                     job.check()?;
-                    let rule_name = if matched_rule.namespace() == "default" {
-                        matched_rule.identifier().to_owned()
-                    } else {
-                        format!("{}:{}", matched_rule.namespace(), matched_rule.identifier())
-                    };
+                    let namespace = matched_rule.namespace();
+                    let identifier = matched_rule.identifier();
+                    let mut formatted_rule: Option<String> = None;
                     let mut emitted_pattern = false;
                     for pattern in matched_rule.patterns() {
-                        let component = pattern.identifier().to_owned();
+                        let component = pattern.identifier();
                         for m in pattern.matches() {
                             emitted_pattern = true;
                             let offset = m.range().start;
@@ -368,35 +366,45 @@ impl YaraScanner<'_> {
                             let address = base
                                 .checked_add(offset as u64)
                                 .context("YARA 命中地址溢出")?;
-                            if !seen.insert((address, rule_name.clone(), component.clone())) {
+                            if !seen.insert((address, namespace, identifier, component)) {
                                 continue;
                             }
                             if out.len() >= limit {
                                 return Ok(Some(StopReason::HitLimit));
                             }
+                            let rule = if namespace == "default" {
+                                identifier.to_owned()
+                            } else {
+                                formatted_rule
+                                    .get_or_insert_with(|| format!("{namespace}:{identifier}"))
+                                    .clone()
+                            };
                             let stop = buffer.len().min(offset + CONTEXT);
                             out.push(YaraHit {
                                 address,
-                                rule: rule_name.clone(),
-                                component: component.clone(),
+                                rule,
+                                component: component.to_owned(),
                                 bytes: buffer.at(offset..stop)?.to_vec(),
                             });
                         }
                     }
-                    if !emitted_pattern {
-                        let component = "(condition)".to_owned();
-                        if seen.insert((base, rule_name.clone(), component.clone())) {
-                            if out.len() >= limit {
-                                return Ok(Some(StopReason::HitLimit));
-                            }
-                            let stop = buffer.len().min(CONTEXT);
-                            out.push(YaraHit {
-                                address: base,
-                                rule: rule_name,
-                                component,
-                                bytes: buffer.at(..stop)?.to_vec(),
-                            });
+                    if !emitted_pattern && seen.insert((base, namespace, identifier, "(condition)"))
+                    {
+                        if out.len() >= limit {
+                            return Ok(Some(StopReason::HitLimit));
                         }
+                        let rule = if namespace == "default" {
+                            identifier.to_owned()
+                        } else {
+                            format!("{namespace}:{identifier}")
+                        };
+                        let stop = buffer.len().min(CONTEXT);
+                        out.push(YaraHit {
+                            address: base,
+                            rule,
+                            component: "(condition)".to_owned(),
+                            bytes: buffer.at(..stop)?.to_vec(),
+                        });
                     }
                 }
                 Ok(None)
@@ -561,8 +569,8 @@ pub fn scan_region_sparse_with_scanner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_region_rules<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
-    scanner: &mut YaraScanner<'_>,
+fn scan_region_rules<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
+    scanner: &mut YaraScanner<'r>,
     start: u64,
     end: u64,
     budget: &mut u64,
@@ -585,12 +593,12 @@ fn scan_region_rules<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     let mut base = start;
     let mut page = start & !(PAGE - 1);
     let mut page_buf = [0u8; PAGE_SIZE];
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<SeenKey<'r>> = HashSet::new();
 
-    let flush_tail = |scanner: &mut YaraScanner<'_>,
+    let flush_tail = |scanner: &mut YaraScanner<'r>,
                       buffer: &mut Vec<u8>,
                       base: &mut u64,
-                      seen: &mut HashSet<(u64, String, String)>,
+                      seen: &mut HashSet<SeenKey<'r>>,
                       out: &mut RegionScan|
      -> Result<bool> {
         if buffer.is_empty() {
@@ -669,9 +677,9 @@ pub fn scan_physical(image: &Image, spec: &YaraSpec, job: &Job) -> Result<Physic
     scan_physical_impl::<CHUNK, OVERLAP>(image, spec, HIT_LIMIT, job)
 }
 
-fn scan_physical_impl<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
+fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     image: &Image,
-    spec: &YaraSpec,
+    spec: &'r YaraSpec,
     limit: usize,
     job: &Job,
 ) -> Result<PhysicalScan> {
@@ -712,17 +720,17 @@ fn scan_physical_impl<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     }
 
     let mut hits = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<SeenKey<'r>> = HashSet::new();
     let mut buffer = Vec::new();
     let mut base = 0u64;
     let mut previous_end = None;
     let mut reported = 0u64;
     let mut scanner = spec.scanner();
 
-    let flush_tail = |scanner: &mut YaraScanner<'_>,
+    let flush_tail = |scanner: &mut YaraScanner<'r>,
                       buffer: &mut Vec<u8>,
                       base: u64,
-                      seen: &mut HashSet<(u64, String, String)>,
+                      seen: &mut HashSet<SeenKey<'r>>,
                       hits: &mut Vec<YaraHit>,
                       coverage: &mut PhysicalCoverage|
      -> Result<bool> {
@@ -1707,5 +1715,193 @@ mod tests {
         };
         assert_eq!(second.rows.len(), 1);
         assert_eq!(second.rows[0][1], "sliver_v2");
+    }
+
+    #[test]
+    fn dedup_cross_chunk_duplicate_hit_emitted_once() {
+        let spec =
+            YaraSpec::from_rules_source(r#"rule dup { strings: $a = "NEEDLE" condition: $a }"#)
+                .unwrap();
+        let mut bytes = vec![0u8; 32];
+        bytes[2..8].copy_from_slice(b"NEEDLE");
+        bytes[14..20].copy_from_slice(b"NEEDLE");
+        bytes[20..26].copy_from_slice(b"NEEDLE");
+
+        // Chunked physical scan with overlap emits each address once.
+        let image = make_image(&bytes);
+        let scan = scan_physical_impl::<16, 8>(&image, &spec, 100, &Job::default()).unwrap();
+        let summary: Vec<(u64, &str, &str)> = scan
+            .hits
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(2, "dup", "$a"), (14, "dup", "$a"), (20, "dup", "$a")]
+        );
+
+        // Direct overlapping scan_buffer calls sharing `seen` deduplicate the repeated hit.
+        let mut scanner = spec.scanner();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let job = Job::default();
+        assert_eq!(
+            scanner
+                .scan_buffer(&bytes[..24], 0, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            scanner
+                .scan_buffer(&bytes[12..], 12, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        let direct: Vec<(u64, &str, &str)> = out
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            direct,
+            vec![(2, "dup", "$a"), (14, "dup", "$a"), (20, "dup", "$a")]
+        );
+    }
+
+    #[test]
+    fn dedup_same_rule_name_across_namespaces_emitted_separately() {
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source(r#"rule shared { strings: $a = "TOKEN" condition: $a }"#)
+            .unwrap();
+        compiler.new_namespace("alt");
+        compiler
+            .add_source(r#"rule shared { strings: $a = "TOKEN" condition: $a }"#)
+            .unwrap();
+        let spec = YaraSpec::Rules(CompiledRules {
+            rules: Arc::new(compiler.build()),
+            source: "test-ns".into(),
+            digest: "test-ns".into(),
+            file_count: 1,
+            library: None,
+        });
+
+        let payload = b"....TOKEN....";
+        let mut scanner = spec.scanner();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let job = Job::default();
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x100, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        // Re-scanning the same buffer with the same `seen` must not duplicate either rule.
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x100, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        let summary: Vec<(u64, &str, &str)> = out
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(0x104, "shared", "$a"), (0x104, "alt:shared", "$a")]
+        );
+    }
+
+    #[test]
+    fn dedup_condition_only_hits_and_pattern_hits_do_not_collide() {
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source(
+                r#"
+                rule cond_default { condition: filesize > 0 }
+                rule pat_at_base { strings: $a = "HEAD" condition: $a }
+                "#,
+            )
+            .unwrap();
+        compiler.new_namespace("ns");
+        compiler
+            .add_source(r#"rule cond_default { condition: filesize > 0 }"#)
+            .unwrap();
+        let spec = YaraSpec::Rules(CompiledRules {
+            rules: Arc::new(compiler.build()),
+            source: "test-cond".into(),
+            digest: "test-cond".into(),
+            file_count: 1,
+            library: None,
+        });
+
+        let payload = b"HEAD_payload";
+        let mut scanner = spec.scanner();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let job = Job::default();
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x2000, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        // Second scan at the same base deduplicates all three entries.
+        assert_eq!(
+            scanner
+                .scan_buffer(payload, 0x2000, None, 100, &job, &mut seen, &mut out)
+                .unwrap(),
+            None
+        );
+        let summary: Vec<(u64, &str, &str)> = out
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0x2000, "cond_default", "(condition)"),
+                (0x2000, "pat_at_base", "$a"),
+                (0x2000, "ns:cond_default", "(condition)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dedup_hit_limit_truncates_in_deterministic_order() {
+        let spec = YaraSpec::from_rules_source(
+            r#"
+            rule first { strings: $a = "AAAA" condition: $a }
+            rule second { strings: $b = "BBBB" condition: $b }
+            "#,
+        )
+        .unwrap();
+        let mut bytes = vec![0u8; 40];
+        bytes[0..4].copy_from_slice(b"AAAA");
+        bytes[8..12].copy_from_slice(b"BBBB");
+        bytes[16..20].copy_from_slice(b"AAAA");
+        bytes[24..28].copy_from_slice(b"BBBB");
+        let image = make_image(&bytes);
+
+        let limited = scan_physical_impl::<16, 8>(&image, &spec, 2, &Job::default()).unwrap();
+        assert_eq!(
+            limited.coverage.stop_reason.as_deref(),
+            Some(StopReason::HitLimit.diagnostic().as_str())
+        );
+        assert_eq!(limited.coverage.hits, 2);
+        let summary: Vec<(u64, &str, &str)> = limited
+            .hits
+            .iter()
+            .map(|h| (h.address, h.rule.as_str(), h.component.as_str()))
+            .collect();
+        assert_eq!(summary, vec![(0, "first", "$a"), (8, "second", "$b")]);
+
+        let zero = scan_physical_impl::<16, 8>(&image, &spec, 0, &Job::default()).unwrap();
+        assert_eq!(
+            zero.coverage.stop_reason.as_deref(),
+            Some(StopReason::HitLimit.diagnostic().as_str())
+        );
+        assert!(zero.hits.is_empty());
     }
 }
