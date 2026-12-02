@@ -164,6 +164,9 @@ struct InspectArgs {
     length: Option<usize>,
     struct_name: Option<String>,
     disasm: Option<bool>,
+    view: Option<zero_tui::inspector::InspectView>,
+    telescope: Option<bool>,
+    telescope_depth: Option<usize>,
     offline: Option<bool>,
     output: Option<PathBuf>,
 }
@@ -240,7 +243,7 @@ fn tools() -> Value {
         {"name":"zero_cache_list","description":"Inspect regenerable local cache without deleting it.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"zero_dossier","description":"Correlate all relevant process-centric plugins (lineage, cmdline, envars, open files/handles, sockets/netscan, memory maps/VADs, malfind, shell history) for a single PID into a structured Process Dossier with coverage diagnostics.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"pid":{"type":"integer","minimum":0},"symbols":{"type":"string"},"symbol_choice":{"type":"string"},"os":{"type":"string","enum":["auto","linux","windows"]},"arch":{"type":"string","enum":["auto","x86","x64","arm64"]},"offline":{"type":"boolean"},"no_cache":{"type":"boolean"},"output":{"type":"string"}},"required":["image","pid"],"additionalProperties":false}},
         {"name":"zero_triage","description":"Run a multi-plugin forensic triage playbook (auto, linux-quick, windows-quick) and aggregate structural signals by entity (PID) and kernel subsystem.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"playbook":{"type":"string","enum":["auto","linux-quick","windows-quick"]},"symbols":{"type":"string"},"symbol_choice":{"type":"string"},"os":{"type":"string","enum":["auto","linux","windows"]},"arch":{"type":"string","enum":["auto","x86","x64","arm64"]},"offline":{"type":"boolean"},"no_cache":{"type":"boolean"},"output":{"type":"string"}},"required":["image"],"additionalProperties":false}},
-        {"name":"zero_inspect","description":"Inspect kernel virtual, process virtual (by PID), or physical memory: returns VA->PA translation, Hex/ASCII dump (with ?? for absent pages), ISF/PDB struct field decoding (including followable pointer targets), and Capstone x86/x64 disassembly with kernel symbol annotations.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"symbols":{"type":"string"},"symbol_choice":{"type":"string"},"os":{"type":"string","enum":["auto","linux","windows"]},"arch":{"type":"string","enum":["auto","x86","x64","arm64"]},"pagefiles":{"type":"array","items":{"type":"object","properties":{"index":{"type":"integer","minimum":0,"maximum":15},"path":{"type":"string"}},"required":["index","path"],"additionalProperties":false}},"swapfile":{"type":"string"},"space":{"type":"string","enum":["kernel","physical","pid"]},"pid":{"type":"integer","minimum":0},"address":{"type":"string","description":"Address in 0x hex or decimal"},"symbol":{"type":"string","description":"Kernel symbol name from ISF (resolved with KASLR/kernel base)"},"length":{"type":"integer","minimum":1,"maximum":4096},"struct_name":{"type":"string","description":"ISF/PDB user_types struct name to decode at address"},"disasm":{"type":"boolean"},"offline":{"type":"boolean"},"output":{"type":"string"}},"required":["image"],"additionalProperties":false}}
+        {"name":"zero_inspect","description":"Inspect kernel virtual, process virtual (by PID), or physical memory: returns VA->PA translation, Hex/ASCII dump (with ?? for absent pages), ISF/PDB struct field decoding (including followable pointer targets), Capstone x86/x64 disassembly with kernel symbol annotations, and pwndbg-style bounded recursive telescope pointer chain expansion with region/VMA/VAD/symbol/string/code annotations.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"symbols":{"type":"string"},"symbol_choice":{"type":"string"},"os":{"type":"string","enum":["auto","linux","windows"]},"arch":{"type":"string","enum":["auto","x86","x64","arm64"]},"pagefiles":{"type":"array","items":{"type":"object","properties":{"index":{"type":"integer","minimum":0,"maximum":15},"path":{"type":"string"}},"required":["index","path"],"additionalProperties":false}},"swapfile":{"type":"string"},"space":{"type":"string","enum":["kernel","physical","pid"]},"pid":{"type":"integer","minimum":0},"address":{"type":"string","description":"Address in 0x hex or decimal"},"symbol":{"type":"string","description":"Kernel symbol name from ISF (resolved with KASLR/kernel base)"},"length":{"type":"integer","minimum":1,"maximum":4096},"struct_name":{"type":"string","description":"ISF/PDB user_types struct name to decode at address"},"disasm":{"type":"boolean"},"view":{"type":"string","enum":["all","hex","struct","disasm","telescope"],"description":"Preferred inspection view; setting view=telescope enables bounded pointer-chain expansion"},"telescope":{"type":"boolean","description":"Enable pwndbg-style bounded recursive pointer chain expansion"},"telescope_depth":{"type":"integer","minimum":1,"maximum":16,"description":"Maximum dereference depth for telescope (default 6, max 16)"},"offline":{"type":"boolean"},"output":{"type":"string"}},"required":["image"],"additionalProperties":false}}
     ]})
 }
 
@@ -888,6 +891,18 @@ fn call(
                 swapfile: a.swapfile.map(|p| path(root, &p)),
                 ..Default::default()
             };
+            let view = a.view.unwrap_or_default();
+            let disasm = a.disasm.unwrap_or(matches!(
+                view,
+                zero_tui::inspector::InspectView::All | zero_tui::inspector::InspectView::Disasm
+            ));
+            let telescope = a
+                .telescope
+                .unwrap_or(matches!(view, zero_tui::inspector::InspectView::Telescope));
+            let telescope_depth = a
+                .telescope_depth
+                .unwrap_or(zero_tui::inspector::DEFAULT_TELESCOPE_DEPTH);
+            zero_tui::inspector::validate_telescope_depth(telescope_depth)?;
             let req = zero_tui::inspector::InspectRequest {
                 image: &path(root, &a.image),
                 symbols: &symbols,
@@ -903,7 +918,9 @@ fn call(
                     .length
                     .unwrap_or(zero_tui::inspector::DEFAULT_INSPECT_BYTES),
                 struct_name: a.struct_name.as_deref(),
-                disasm: a.disasm.unwrap_or(true),
+                disasm,
+                telescope,
+                telescope_depth,
             };
             match zero_tui::inspector::inspect(session, &req, job)? {
                 zero_tui::inspector::InspectOutcome::Choose(labels) => {

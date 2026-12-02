@@ -36,6 +36,294 @@ pub struct Line {
 /// A borrowed table row: the stored cells plus the single cell a tree
 /// decoration replaces.
 pub type Cells<'a> = (&'a [String], Option<(usize, String)>);
+/// Maximum distinct entries materialized into a `FrequencyTable` to bound memory
+/// allocation and UI copy/render cost on high-cardinality columns.
+pub const MAX_FREQUENCY_ENTRIES: usize = 5_000;
+
+/// One aggregated value row in a VisiData-style column Frequency Table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrequencyEntry {
+    pub value: String,
+    pub count: usize,
+    pub percent: f64,
+}
+
+/// Column frequency distribution computed directly from an indexed result view
+/// without copying row cells during counting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrequencyTable {
+    pub column_index: usize,
+    pub column_name: String,
+    pub total_rows: usize,
+    pub unique_values: usize,
+    pub truncated: bool,
+    pub entries: Vec<FrequencyEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueryTerm {
+    negated: bool,
+    column: Option<String>,
+    exact: bool,
+    value: String,
+    raw_literal: String,
+}
+
+#[derive(Debug)]
+enum CompiledTarget {
+    AnySubstr(String),
+    ColumnsSubstr(Vec<usize>, String),
+    ColumnsExact(Vec<usize>, String),
+}
+
+#[derive(Debug)]
+struct CompiledTerm {
+    negated: bool,
+    target: CompiledTarget,
+}
+
+/// Parse a folded or raw filter expression into AND-combined terms supporting:
+/// - whitespace-separated multi-term conjunction (`ssh root`)
+/// - negation prefix (`!svchost`, `!pid:4`, `!"System Idle"`)
+/// - column targeting (`col:value` substring, `col:=value` exact, `col:=""` empty)
+/// - double-quoted values/column names (`name:"System Idle"`, `"File Output":=ok`)
+fn parse_query(input: &str) -> Vec<QueryTerm> {
+    let mut terms = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        while i < chars.len() && chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let negated = if chars.get(i) == Some(&'!') {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        if i >= chars.len() || chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            // Bare `!` while typing: ignore rather than blanking the table.
+            continue;
+        }
+
+        // Read one token until unquoted whitespace, tracking the first unquoted `:`.
+        let mut before_colon = String::new();
+        let mut after_colon = String::new();
+        let mut saw_colon = false;
+        let mut saw_quote_after_colon = false;
+        let mut in_quotes = false;
+
+        while i < chars.len() {
+            let Some(&ch) = chars.get(i) else {
+                break;
+            };
+            if !in_quotes && ch.is_whitespace() {
+                break;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                if saw_colon {
+                    saw_quote_after_colon = true;
+                }
+                i += 1;
+                continue;
+            }
+            if in_quotes
+                && ch == '\\'
+                && let Some(&next) = chars.get(i + 1)
+                && matches!(next, '"' | '\\')
+            {
+                if saw_colon {
+                    after_colon.push(next);
+                } else {
+                    before_colon.push(next);
+                }
+                i += 2;
+                continue;
+            }
+            if !in_quotes && !saw_colon && ch == ':' {
+                saw_colon = true;
+                i += 1;
+                continue;
+            }
+            if saw_colon {
+                after_colon.push(ch);
+            } else {
+                before_colon.push(ch);
+            }
+            i += 1;
+        }
+
+        if saw_colon {
+            let raw_literal = format!("{before_colon}:{after_colon}").to_lowercase();
+            let col_folded = before_colon.to_lowercase();
+            let (exact, val_raw) = if let Some(rest) = after_colon.strip_prefix('=') {
+                (true, rest)
+            } else {
+                (false, after_colon.as_str())
+            };
+            let value = val_raw.to_lowercase();
+            if col_folded.is_empty() {
+                if !raw_literal.is_empty() {
+                    terms.push(QueryTerm {
+                        negated,
+                        column: None,
+                        exact: false,
+                        value: raw_literal.clone(),
+                        raw_literal,
+                    });
+                }
+                continue;
+            }
+            // Ignore incomplete negated `col:` while the user has not typed a value yet,
+            // unless `=` was explicitly written (e.g. `!path:=""` excludes empty cells).
+            if negated && !exact && value.is_empty() && !saw_quote_after_colon {
+                continue;
+            }
+            terms.push(QueryTerm {
+                negated,
+                column: Some(col_folded),
+                exact,
+                value,
+                raw_literal,
+            });
+        } else {
+            let value = before_colon.to_lowercase();
+            if value.is_empty() {
+                continue;
+            }
+            terms.push(QueryTerm {
+                negated,
+                column: None,
+                exact: false,
+                value: value.clone(),
+                raw_literal: value,
+            });
+        }
+    }
+    terms
+}
+
+fn resolve_columns(columns: &[String], needle: &str) -> Vec<usize> {
+    columns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| {
+            let folded = col.to_lowercase();
+            (folded == needle || folded.replace(' ', "_") == needle).then_some(idx)
+        })
+        .collect()
+}
+
+fn compile_query(columns: &[String], query: &str) -> Vec<CompiledTerm> {
+    parse_query(query)
+        .into_iter()
+        .map(|term| {
+            let target = match term.column {
+                Some(col) => {
+                    let matched = resolve_columns(columns, &col);
+                    if matched.is_empty() {
+                        // Unknown column name (e.g. `C:\Windows`, `fe80::1`, `12:34:56`):
+                        // fall back to literal substring across all columns.
+                        CompiledTarget::AnySubstr(term.raw_literal)
+                    } else if term.exact {
+                        CompiledTarget::ColumnsExact(matched, term.value)
+                    } else {
+                        CompiledTarget::ColumnsSubstr(matched, term.value)
+                    }
+                }
+                None => CompiledTarget::AnySubstr(term.value),
+            };
+            CompiledTerm {
+                negated: term.negated,
+                target,
+            }
+        })
+        .collect()
+}
+
+fn term_matches_row(row: &[String], term: &CompiledTerm) -> bool {
+    let matched = match &term.target {
+        CompiledTarget::AnySubstr(needle) => {
+            needle.is_empty() || row.iter().any(|cell| contains_folded(cell, needle))
+        }
+        CompiledTarget::ColumnsSubstr(cols, needle) => {
+            needle.is_empty()
+                || cols
+                    .iter()
+                    .any(|&col| contains_folded(row.cell(col), needle))
+        }
+        CompiledTarget::ColumnsExact(cols, needle) => {
+            cols.iter().any(|&col| eq_folded(row.cell(col), needle))
+        }
+    };
+    if term.negated { !matched } else { matched }
+}
+
+fn term_implied_by(prev: &QueryTerm, next: &QueryTerm) -> bool {
+    if prev == next {
+        return true;
+    }
+    if prev.negated || next.negated || prev.exact {
+        return false;
+    }
+    match (&prev.column, &next.column) {
+        (None, None) | (None, Some(_)) => next.value.contains(&prev.value),
+        (Some(p_col), Some(n_col)) if p_col == n_col && !next.exact => {
+            next.value.contains(&prev.value) && next.raw_literal.contains(&prev.raw_literal)
+        }
+        _ => false,
+    }
+}
+
+fn quote_filter_atom(text: &str, quote_empty: bool) -> String {
+    let needs_quotes = (quote_empty && text.is_empty())
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | ':' | '!'))
+        || text.ends_with('\\');
+    if !needs_quotes {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Format an exact column filter clause (e.g. `PID:=4`, `Name:="System Idle"`, `!State:=LISTEN`)
+/// suitable for Frequency Table drill-down or exclusion.
+pub fn format_column_filter(column: &str, value: &str, negate: bool) -> String {
+    let prefix = if negate { "!" } else { "" };
+    let col = quote_filter_atom(column, true);
+    let val = quote_filter_atom(value, true);
+    format!("{prefix}{col}:={val}")
+}
+
+/// Append a filter clause to an existing query unless that exact clause is already present.
+pub fn append_filter_clause(existing: &str, clause: &str) -> String {
+    let existing_trimmed = existing.trim();
+    if existing_trimmed.is_empty() {
+        return clause.to_owned();
+    }
+    let existing_terms = parse_query(existing_trimmed);
+    let new_terms = parse_query(clause);
+    if !new_terms.is_empty() && new_terms.iter().all(|t| existing_terms.contains(t)) {
+        return existing_trimmed.to_owned();
+    }
+    format!("{existing_trimmed} {clause}")
+}
+
 /// Rows between two cancellation checks.
 const CANCEL_STRIDE: usize = 4096;
 impl Index {
@@ -66,7 +354,14 @@ impl Index {
     /// Whether rows matching `previous` are a superset of rows matching
     /// `next`, so `next` may be filtered from `previous`'s rows alone.
     pub fn narrows(previous: &str, next: &str) -> bool {
-        Self::fold(next).contains(&Self::fold(previous))
+        let prev_terms = parse_query(previous);
+        if prev_terms.is_empty() {
+            return true;
+        }
+        let next_terms = parse_query(next);
+        prev_terms
+            .iter()
+            .all(|p| next_terms.iter().any(|n| term_implied_by(p, n)))
     }
     /// Build the index, optionally restricted to `base` (rows already known to
     /// contain a substring of `query`, in any order). Returns `None` once
@@ -159,7 +454,7 @@ impl Index {
             query,
         })
     }
-    /// Filter and sort source rows using an already folded query.
+    /// Filter and sort source rows using an already folded (or raw) query expression.
     pub(crate) fn filtered_rows(
         result: &Results,
         query: &str,
@@ -168,12 +463,13 @@ impl Index {
         base: Option<&[usize]>,
         cancel: &dyn Fn() -> bool,
     ) -> Option<Vec<usize>> {
+        let compiled = compile_query(&result.columns, query);
         let keep = |i: usize| {
-            query.is_empty()
+            compiled.is_empty()
                 || result
                     .rows
                     .get(i)
-                    .is_some_and(|row| row.iter().any(|cell| contains_folded(cell, query)))
+                    .is_some_and(|row| compiled.iter().all(|term| term_matches_row(row, term)))
         };
         let mut filtered = Vec::new();
         match base {
@@ -244,6 +540,105 @@ impl Index {
                 .map(|value| (column, format!("{}{marker} {value}", "  ".repeat(depth))))
         });
         Some((row.as_slice(), decoration))
+    }
+
+    /// Compute a VisiData-style descending frequency distribution for `column`
+    /// over `self.filtered`, borrowing cells without copying rows while counting,
+    /// capped at [`MAX_FREQUENCY_ENTRIES`] materialized entries.
+    pub fn frequency_table(
+        &self,
+        result: &Results,
+        column: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<FrequencyTable> {
+        self.frequency_table_limited(result, column, MAX_FREQUENCY_ENTRIES, cancel)
+    }
+
+    /// Compute a VisiData-style descending frequency distribution for `column`
+    /// over `self.filtered`, materializing at most `limit` top entries while
+    /// preserving the true `unique_values` count and setting `truncated` when
+    /// distinct values exceed `limit`.
+    pub fn frequency_table_limited(
+        &self,
+        result: &Results,
+        column: usize,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<FrequencyTable> {
+        let column_name = result.columns.get(column)?.clone();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for (n, &row_idx) in self.filtered.iter().enumerate() {
+            if n % CANCEL_STRIDE == 0 && cancel() {
+                return None;
+            }
+            let value = result.rows.get(row_idx).map_or("", |row| row.cell(column));
+            *counts.entry(value).or_insert(0) += 1;
+        }
+        if cancel() {
+            return None;
+        }
+        let total_rows = self.filtered.len();
+        let unique_values = counts.len();
+        // Precompute SortKey once per distinct value instead of re-parsing in every comparison.
+        let mut keyed: Vec<(SortKey<'_>, usize)> = Vec::with_capacity(unique_values);
+        for (n, (value, count)) in counts.into_iter().enumerate() {
+            if n % CANCEL_STRIDE == 0 && cancel() {
+                return None;
+            }
+            keyed.push((sort_key(value), count));
+        }
+        if cancel() {
+            return None;
+        }
+        let cmp = |(key_a, cnt_a): &(SortKey<'_>, usize), (key_b, cnt_b): &(SortKey<'_>, usize)| {
+            cnt_b
+                .cmp(cnt_a)
+                .then_with(|| compare_keys(key_a, key_b))
+                .then_with(|| key_a.1.cmp(key_b.1))
+        };
+        let truncated = keyed.len() > limit;
+        if truncated {
+            if limit == 0 {
+                keyed.clear();
+            } else {
+                keyed.select_nth_unstable_by(limit, cmp);
+                keyed.truncate(limit);
+                keyed.sort_unstable_by(cmp);
+            }
+        } else {
+            keyed.sort_unstable_by(cmp);
+        }
+        if cancel() {
+            return None;
+        }
+        let entries = keyed
+            .into_iter()
+            .map(|(key, count)| FrequencyEntry {
+                value: key.1.to_owned(),
+                count,
+                percent: if total_rows == 0 {
+                    0.0
+                } else {
+                    (count as f64) * 100.0 / (total_rows as f64)
+                },
+            })
+            .collect();
+        Some(FrequencyTable {
+            column_index: column,
+            column_name,
+            total_rows,
+            unique_values,
+            truncated,
+            entries,
+        })
+    }
+}
+
+fn eq_folded(cell: &str, needle: &str) -> bool {
+    if needle.is_ascii() && cell.is_ascii() {
+        cell.eq_ignore_ascii_case(needle)
+    } else {
+        cell.to_lowercase() == needle
     }
 }
 /// Case-insensitive substring test against an already folded needle, without
@@ -481,5 +876,182 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["▾ init", "  ▸ sshd"]
         );
+    }
+
+    #[test]
+    fn compound_filter_supports_negation_multi_term_column_and_fallback() {
+        let mut result = results(&[
+            ["4", "0", "System"],
+            ["40", "4", "svchost.exe"],
+            ["104", "40", "sshd"],
+            ["200", "40", "C:\\Windows\\System32\\cmd.exe"],
+            ["300", "40", ""],
+        ]);
+        result.columns = vec!["PID".into(), "PPID".into(), "Name".into()];
+        let none = HashSet::new();
+
+        // Negation
+        let idx = Index::build(&result, "!svchost", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![0, 2, 3, 4]);
+
+        // Multi-term AND + negation
+        let idx = Index::build(&result, "40 !cmd !sshd", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![1, 4]);
+
+        // Column substring vs exact match
+        let idx = Index::build(&result, "pid:4", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![0, 1, 2]);
+        let idx = Index::build(&result, "pid:=4", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![0]);
+
+        // Negated column exact match
+        let idx = Index::build(&result, "ppid:=40 !name:=sshd", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![3, 4]);
+
+        // Empty value exact match & negated empty value
+        let idx = Index::build(&result, "name:=\"\"", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![4]);
+        let idx = Index::build(&result, "!name:=\"\"", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![0, 1, 2, 3]);
+
+        // Windows drive path with `:` falls back to literal substring across columns
+        let idx = Index::build(&result, "C:\\Windows\\System32", None, false, None, &none);
+        assert_eq!(idx.filtered, vec![3]);
+
+        // Incomplete `!` while typing does not blank the table
+        let idx = Index::build(&result, "!", None, false, None, &none);
+        assert_eq!(idx.filtered.len(), 5);
+    }
+
+    #[test]
+    fn narrowing_is_sound_for_negation_exact_and_column_clauses() {
+        assert!(Index::narrows("", "!svchost"));
+        assert!(Index::narrows("pid:4", "pid:40"));
+        assert!(Index::narrows("pid:4", "pid:4 name:ssh"));
+        assert!(Index::narrows("!svchost", "!svchost sshd"));
+        assert!(Index::narrows("pid:=4", "pid:=4 !other"));
+        // Negated substring extension is NOT a subset!
+        assert!(!Index::narrows("!foo", "!foobar"));
+        // Exact match change is NOT a subset!
+        assert!(!Index::narrows("pid:=4", "pid:=40"));
+        // Bare word `pid` does NOT imply `pid:4` (could match another column)
+        assert!(!Index::narrows("pid", "pid:4"));
+        // Non-column colon fallback with `=` is NOT a subset of without `=`
+        assert!(!Index::narrows("foo:bar", "foo:=bar"));
+    }
+
+    #[test]
+    fn frequency_table_aggregates_counts_percentages_sorting_and_drilldown_roundtrip() {
+        let mut result = results(&[
+            ["1", "0", "svchost.exe"],
+            ["2", "1", "svchost.exe"],
+            ["3", "1", "svchost.exe"],
+            ["4", "1", "System Idle"],
+            ["5", "1", "System Idle"],
+            ["6", "1", ""],
+            ["7", "1", "C:\\Windows\\cmd.exe"],
+        ]);
+        result.columns = vec!["PID".into(), "PPID".into(), "Process Name".into()];
+        let none = HashSet::new();
+        let index = Index::build(&result, "", None, false, None, &none);
+        let freq = index.frequency_table(&result, 2, &|| false).unwrap();
+
+        assert_eq!(freq.column_index, 2);
+        assert_eq!(freq.column_name, "Process Name");
+        assert_eq!(freq.total_rows, 7);
+        assert_eq!(freq.unique_values, 4);
+        assert_eq!(freq.entries[0].value, "svchost.exe");
+        assert_eq!(freq.entries[0].count, 3);
+        assert!((freq.entries[0].percent - (300.0 / 7.0)).abs() < 1e-6);
+        assert_eq!(freq.entries[1].value, "System Idle");
+        assert_eq!(freq.entries[1].count, 2);
+
+        // Round-trip every entry via format_column_filter -> Index::build
+        for entry in &freq.entries {
+            let clause = format_column_filter(&freq.column_name, &entry.value, false);
+            let drilled = Index::build(&result, &clause, None, false, None, &none);
+            assert_eq!(
+                drilled.filtered.len(),
+                entry.count,
+                "drilldown clause {clause:?} for {:?}",
+                entry.value
+            );
+            let excluded_clause = format_column_filter(&freq.column_name, &entry.value, true);
+            let excluded = Index::build(&result, &excluded_clause, None, false, None, &none);
+            assert_eq!(
+                excluded.filtered.len(),
+                freq.total_rows - entry.count,
+                "exclude clause {excluded_clause:?} for {:?}",
+                entry.value
+            );
+        }
+
+        // append_filter_clause deduplicates identical clauses
+        let q1 = append_filter_clause("", "PID:=4");
+        assert_eq!(q1, "PID:=4");
+        let q2 = append_filter_clause(&q1, "PID:=4");
+        assert_eq!(q2, "PID:=4");
+        let q3 = append_filter_clause(&q1, "\"Process Name\":=\"System Idle\"");
+        assert_eq!(q3, "PID:=4 \"Process Name\":=\"System Idle\"");
+
+        // Cancellation returns None
+        assert!(index.frequency_table(&result, 2, &|| true).is_none());
+        assert!(!freq.truncated);
+    }
+
+    #[test]
+    fn frequency_table_limited_truncates_preserves_unique_count_and_sorts_by_sort_key() {
+        let mut result = results(&[
+            ["10", "1", "a"],
+            ["2", "1", "b"],
+            ["0x10", "1", "c"],
+            ["255", "1", "d"],
+            ["0xff", "1", "e"],
+            ["10", "1", "f"],
+        ]);
+        result.columns = vec!["PID".into(), "PPID".into(), "Name".into()];
+        let none = HashSet::new();
+        let index = Index::build(&result, "", None, false, None, &none);
+
+        // Full order on PID: "10" (count 2), then count-1 ties sorted numerically:
+        // "2", "0x10" (16), then "0xff" / "255" (both 255, tie-broken lexicographically).
+        let full = index
+            .frequency_table_limited(&result, 0, 10, &|| false)
+            .unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.total_rows, 6);
+        assert_eq!(full.unique_values, 5);
+        assert_eq!(
+            full.entries
+                .iter()
+                .map(|e| (e.value.as_str(), e.count))
+                .collect::<Vec<_>>(),
+            vec![("10", 2), ("2", 1), ("0x10", 1), ("0xff", 1), ("255", 1)]
+        );
+
+        // Limited to top 3 entries -> keeps true unique_values=5, sets truncated=true.
+        let capped = index
+            .frequency_table_limited(&result, 0, 3, &|| false)
+            .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.total_rows, 6);
+        assert_eq!(capped.unique_values, 5);
+        assert_eq!(capped.entries.len(), 3);
+        assert_eq!(
+            capped
+                .entries
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10", "2", "0x10"]
+        );
+
+        // Limit 0 still reports true unique_values and truncated=true without panicking.
+        let zero = index
+            .frequency_table_limited(&result, 0, 0, &|| false)
+            .unwrap();
+        assert!(zero.truncated);
+        assert_eq!(zero.unique_values, 5);
+        assert!(zero.entries.is_empty());
     }
 }

@@ -338,7 +338,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Live memory inspector: Hex/ASCII, ISF/PDB struct decoding, and Capstone disassembly.
+    /// Live memory inspector: Hex/ASCII, ISF/PDB struct decoding, Capstone disassembly, and pwndbg-style telescope.
     Inspect {
         #[arg(long)]
         image: PathBuf,
@@ -358,6 +358,10 @@ enum Command {
         struct_name: Option<String>,
         #[arg(long)]
         disasm: bool,
+        #[arg(long)]
+        telescope: bool,
+        #[arg(long, default_value_t = zero_tui::inspector::DEFAULT_TELESCOPE_DEPTH)]
+        telescope_depth: usize,
         #[arg(long, value_enum, default_value = "all")]
         view: zero_tui::inspector::InspectView,
         #[arg(long)]
@@ -712,12 +716,15 @@ fn main() -> Result<()> {
         length,
         struct_name,
         disasm,
+        telescope,
+        telescope_depth,
         view,
         output,
         json,
     }) = &cli.command
     {
         zero_tui::inspector::validate_space(*space, *pid)?;
+        zero_tui::inspector::validate_telescope_depth(*telescope_depth)?;
         anyhow::ensure!(cli.addresses.len() <= 1, "inspect 只接受一个 --address");
         let job = Job::new(|s| eprintln!("{s}"));
         let symbols = symbols
@@ -745,6 +752,8 @@ fn main() -> Result<()> {
             length: *length,
             struct_name: struct_name.as_deref(),
             disasm: *disasm || matches!(view, zero_tui::inspector::InspectView::Disasm),
+            telescope: *telescope || matches!(view, zero_tui::inspector::InspectView::Telescope),
+            telescope_depth: *telescope_depth,
         };
         match zero_tui::inspector::inspect(&mut session, &req, &job)? {
             zero_tui::inspector::InspectOutcome::Choose(labels) => {
