@@ -188,10 +188,12 @@ impl Linux<'_> {
             ("PageSize", "4096".into()),
             (
                 "VABits",
-                if arm == 0 {
-                    "48".into()
-                } else {
+                if arm != 0 {
                     arm.to_string()
+                } else if self.vm.is_x86_la57() {
+                    "57".into()
+                } else {
+                    "48".into()
                 },
             ),
             (

@@ -216,6 +216,7 @@ pub(crate) fn fixture() -> (Vec<u8>, Isf) {
     b[0x25000..0x25008].copy_from_slice(b"b=c\0d\0\0\0");
     let isf = Isf {
         slide: std::sync::atomic::AtomicU64::new(0),
+        x86_la57: std::sync::atomic::AtomicBool::new(false),
         validation_diagnostics: Default::default(),
         data,
         label: "fixture".into(),

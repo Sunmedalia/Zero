@@ -1847,3 +1847,187 @@ fn review_parameter_form_clamps_focus_on_load_and_guards_busy_import_and_infligh
     app.job = None;
     app.active_request = None;
 }
+
+#[test]
+fn yara_detail_text_renders_escaped_tags_and_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        None,
+        dir.path().join("symbols"),
+        dir.path().join("cache"),
+        Settings::default(),
+    );
+    app.page = Page::Analysis;
+    app.select_plugin(Plugin::LinuxYarascan);
+    let key = app.request_key();
+    let result = Arc::new(store::Results {
+        plugin: Plugin::LinuxYarascan.name().into(),
+        columns: vec![
+            "Offset".into(),
+            "Rule".into(),
+            "Component".into(),
+            "Value".into(),
+        ],
+        rows: vec![
+            vec![
+                "0x100".into(),
+                "set_a:malware".into(),
+                "$a".into(),
+                "4d 5a".into(),
+            ],
+            vec![
+                "0x200".into(),
+                "plain_rule".into(),
+                "$b".into(),
+                "90 90".into(),
+            ],
+        ],
+        complete: true,
+        diagnostics: Vec::new(),
+        banner: String::new(),
+        symbol: String::new(),
+        page_table: 0,
+        historical: false,
+        system: "linux".into(),
+        kernel_identity: serde_json::json!({
+            "yara_rule_metadata": {
+                "set_a:malware": {
+                    "tags": ["c2", "bad\u{1b}[31mtag"],
+                    "meta": {
+                        "author": "zero\u{1b}[2Jteam",
+                        "severity": 9,
+                        "refs": ["T1055", "T1059"]
+                    }
+                }
+            }
+        }),
+    });
+    app.results.insert(key.clone(), result);
+    app.bind_plugin_request(Plugin::LinuxYarascan, key);
+    app.row = 0;
+    let detail = app.detail_text();
+    assert!(
+        detail.contains("规则标签 (Tags): c2, bad\\u{1b}[31mtag"),
+        "{detail}"
+    );
+    assert!(detail.contains("规则元信息 (Meta):"), "{detail}");
+    assert!(detail.contains("author: zero\\u{1b}[2Jteam"), "{detail}");
+    assert!(detail.contains("severity: 9"), "{detail}");
+    assert!(detail.contains("refs: T1055, T1059"), "{detail}");
+    assert!(!detail.contains('\u{1b}'));
+
+    // Row without metadata entry does not append metadata sections.
+    app.row = 1;
+    let plain_detail = app.detail_text();
+    assert!(!plain_detail.contains("规则标签"));
+    assert!(!plain_detail.contains("规则元信息"));
+}
+
+#[test]
+fn yara_vma_and_vad_inspector_jump_uses_pid_user_space() {
+    for (plugin, columns, row, expected_addr) in [
+        (
+            Plugin::Vmayarascan,
+            vec![
+                "PID",
+                "Process",
+                "Rule",
+                "Component",
+                "Start",
+                "End",
+                "Address",
+                "Match",
+                "Hex",
+            ],
+            vec![
+                "4242",
+                "implant",
+                "demo",
+                "$a",
+                "0x7f000000",
+                "0x7f010000",
+                "0x7f001234",
+                "MZ",
+                "4d 5a",
+            ],
+            0x7f00_1234u64,
+        ),
+        (
+            Plugin::VmaRegExScan,
+            vec!["PID", "Process", "Offset", "Text", "Hex"],
+            vec!["4242", "implant", "0x7f005678", "hit", "68 69 74"],
+            0x7f00_5678u64,
+        ),
+        (
+            Plugin::WinVadyarascan,
+            vec![
+                "PID",
+                "Process",
+                "Rule",
+                "Component",
+                "Start",
+                "End",
+                "Address",
+                "Match",
+                "Hex",
+            ],
+            vec![
+                "4242",
+                "implant.exe",
+                "demo",
+                "$a",
+                "0x140000000",
+                "0x140010000",
+                "0x140002345",
+                "MZ",
+                "4d 5a",
+            ],
+            0x1_4000_2345u64,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            dir.path().join("symbols"),
+            dir.path().join("cache"),
+            Settings::default(),
+        );
+        app.page = Page::Analysis;
+        app.select_plugin(plugin);
+        let key = app.request_key();
+        let result = Arc::new(store::Results {
+            plugin: plugin.name().into(),
+            columns: columns.into_iter().map(String::from).collect(),
+            rows: vec![row.into_iter().map(String::from).collect()],
+            complete: true,
+            diagnostics: Vec::new(),
+            banner: String::new(),
+            symbol: String::new(),
+            page_table: 0,
+            historical: false,
+            system: if plugin.is_windows() {
+                "windows".into()
+            } else {
+                "linux".into()
+            },
+            kernel_identity: serde_json::Value::Null,
+        });
+        app.results.insert(key.clone(), result);
+        app.bind_plugin_request(plugin, key);
+        app.row = 0;
+
+        app.open_memory_inspector_from_row();
+        let query = app
+            .inspector_query
+            .as_ref()
+            .expect("inspector query should be launched");
+        assert_eq!(
+            query.space,
+            crate::inspector::SpaceKind::Pid,
+            "plugin {} must inspect user-mode hit in SpaceKind::Pid",
+            plugin.name()
+        );
+        assert_eq!(query.pid, Some(4242));
+        assert_eq!(query.address, Some(expected_addr));
+    }
+}

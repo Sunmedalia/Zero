@@ -21,9 +21,11 @@ crossterm = "0.29"
 csv = "1"
 des = "0.8"
 flate2 = "1"
+gimli = { version = "0.33.0", default-features = false, features = ["read", "std"] }
 hmac = "0.12"
 md-5 = "0.10"
 memchr = "2"
+object = { version = "0.39.1", default-features = false, features = ["read_core", "elf", "std"] }
 pdb = "0.8"
 pcre2-sys = "0.2.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
@@ -50,6 +52,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+gimli = { version = "0.33.0", default-features = false, features = ["read", "std", "write"] }
+object = { version = "0.39.1", default-features = false, features = ["read_core", "elf", "std", "write"] }
 
 [profile.release]
 lto = "thin"

@@ -424,6 +424,18 @@ impl App {
                         } else {
                             None
                         },
+                        yara_vars: if self.plugin.is_yara_scan() && fields.at(7)?.trim().is_empty()
+                        {
+                            self.analysis_options.yara_vars.clone()
+                        } else {
+                            Default::default()
+                        },
+                        yara_tags: if self.plugin.is_yara_scan() && fields.at(7)?.trim().is_empty()
+                        {
+                            self.analysis_options.yara_tags.clone()
+                        } else {
+                            Vec::new()
+                        },
                         pid,
                         hive,
                         key: if self.plugin == Plugin::WinPrintkey {
@@ -1311,34 +1323,38 @@ impl App {
                     InputKind::InspectAddress => {
                         let raw = value.trim();
                         if !raw.is_empty() {
+                            let prev_tab = match self.back_dialog.as_deref() {
+                                Some(Dialog::MemoryInspector { tab, .. }) => *tab,
+                                _ => workbench::InspectorTab::Hex,
+                            };
                             let mut q = self.inspector_query.clone().unwrap_or_default();
                             if let Some(rest) = raw.strip_prefix("physical:") {
                                 match parse_address(rest) {
                                     Ok(addr) => {
+                                        self.push_inspector_history(prev_tab);
                                         q.space = crate::inspector::SpaceKind::Physical;
                                         q.pid = None;
                                         q.address = Some(addr);
                                         q.symbol_name = None;
                                         self.back_dialog = None;
-                                        self.launch_inspector_query(
-                                            q,
-                                            workbench::InspectorTab::Hex,
-                                        );
+                                        self.launch_inspector_query(q, prev_tab);
                                     }
                                     Err(err) => self.status = err,
                                 }
                             } else if let Ok(addr) = parse_address(raw) {
+                                self.push_inspector_history(prev_tab);
                                 q.address = Some(addr);
                                 q.symbol_name = None;
                                 self.back_dialog = None;
-                                self.launch_inspector_query(q, workbench::InspectorTab::Hex);
+                                self.launch_inspector_query(q, prev_tab);
                             } else {
+                                self.push_inspector_history(prev_tab);
                                 q.space = crate::inspector::SpaceKind::Kernel;
                                 q.pid = None;
                                 q.address = None;
                                 q.symbol_name = Some(raw.to_owned());
                                 self.back_dialog = None;
-                                self.launch_inspector_query(q, workbench::InspectorTab::Hex);
+                                self.launch_inspector_query(q, prev_tab);
                             }
                         } else if let Some(back) = self.back_dialog.take() {
                             self.dialog = Some(*back);
@@ -1382,6 +1398,7 @@ impl App {
                 KeyCode::Enter => {
                     self.descending = self.sort == Some(*column) && !self.descending;
                     self.sort = Some(*column);
+                    self.selected_column = Some(*column);
                     self.row = 0;
                     return;
                 }

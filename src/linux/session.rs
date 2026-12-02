@@ -251,7 +251,7 @@ impl Session {
             }
             let result = banner_result(&image, job)?;
             if request.use_cache {
-                store::save(
+                store::save_any(
                     request.cache,
                     &key,
                     &store::Owner::new(&image.digest, request.image),
@@ -276,6 +276,7 @@ impl Session {
             }
             let mut result = crate::yara::physical_results(&image, request.plugin, spec, job)?;
             spec.annotate_library_result(&mut result, job)?;
+            image.apply_container_diagnostics(&mut result);
             if request.use_cache && !image.digest.is_empty() {
                 store::save_any(
                     request.cache,
@@ -323,13 +324,17 @@ impl Session {
         };
         let identity = if let Some(spec) = &yara_spec {
             if request.plugin == Plugin::Vmayarascan {
-                format!(
-                    "{}:{}:pid={:?}:pids={:?}",
-                    request.plugin.name(),
-                    spec.cache_identity(),
-                    options.pid,
-                    options.pids
-                )
+                let pids: std::collections::BTreeSet<u32> =
+                    options.pids.iter().copied().chain(options.pid).collect();
+                if pids.is_empty() {
+                    format!("{}:{}", request.plugin.name(), spec.cache_identity())
+                } else {
+                    format!(
+                        "{}:{}:pids={pids:?}",
+                        request.plugin.name(),
+                        spec.cache_identity()
+                    )
+                }
             } else {
                 format!("{}:{}", request.plugin.name(), spec.cache_identity())
             }
@@ -519,7 +524,7 @@ impl Session {
         } else if request.plugin == Plugin::VmaRegExScan {
             engine.vma_regex_scan(options, job)?
         } else if request.plugin == Plugin::Vmayarascan {
-            engine.vma_yara_scan_with_options(
+            engine.vma_yara_scan(
                 yara_spec.context("linux.vmayarascan 缺少预编译的规则或字节模式")?,
                 options,
                 job,
@@ -566,6 +571,7 @@ impl Session {
         if let Some(spec) = yara_spec {
             spec.annotate_library_result(&mut result, job)?;
         }
+        image.apply_container_diagnostics(&mut result);
         job.check()?;
         if request.use_cache && dump.is_none() && !request.plugin.is_dump() {
             store::save_any(

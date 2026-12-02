@@ -413,9 +413,12 @@ pub fn local_generated(
         }
         if let Ok(matches) = matching(&dir, image, job) {
             for isf in matches {
-                // Image-derived ISFs are not debug-package results; never reuse them here.
-                if isf.data.key("metadata")["zero"].is_object()
-                    && isf.data.key("metadata")["zero"].key("source").as_str() != Some("image")
+                // Image-derived and experimental native-dwarf ISFs are not default
+                // dwarf2json debug-package results; never reuse them implicitly here.
+                let zero_meta = &isf.data.key("metadata")["zero"];
+                if zero_meta.is_object()
+                    && zero_meta.key("source").as_str() != Some("image")
+                    && zero_meta.key("converter").as_str() != Some("native-dwarf")
                     && Path::new(&isf.label).is_file()
                 {
                     return Ok(Some(Path::new(&isf.label).canonicalize()?));
@@ -1052,5 +1055,52 @@ mod merge_tests {
         assert_eq!(build.banners.len(), 2);
         assert_eq!(build.sources.len(), 1);
         assert_eq!(build.debug_url, "https://primary.test/debug.deb");
+    }
+
+    #[test]
+    fn local_generated_skips_experimental_native_dwarf_and_reuses_default_dwarf2json() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("symbols");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(cache.join("symbols/isf")).unwrap();
+
+        let banner = b"Linux version 6.8.0-reuse-check (gcc) #1 SMP\0";
+        let img_path = dir.path().join("mem.raw");
+        fs::write(&img_path, banner).unwrap();
+        let image = Image::open(&img_path, &cache, &Job::default()).unwrap();
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(banner);
+        let native_isf = serde_json::json!({
+            "metadata": {"format": "6.2.0", "zero": {"architecture": "x86_64", "converter": "native-dwarf"}},
+            "base_types": {"pointer": {"size": 8, "signed": false, "kind": "int", "endian": "little"}},
+            "user_types": {},
+            "enums": {},
+            "symbols": {"linux_banner": {"address": 0xffffffff80000000u64, "constant_data": encoded}}
+        });
+        let native_path = cache.join("symbols/isf/native.json");
+        fs::write(&native_path, serde_json::to_vec(&native_isf).unwrap()).unwrap();
+
+        // Experimental native-dwarf ISF must NOT be picked up by default local_generated reuse.
+        assert_eq!(
+            local_generated(&image, &library, &cache, &Job::default()).unwrap(),
+            None
+        );
+
+        // Standard dwarf2json ISF (no "native-dwarf" converter tag) IS reused.
+        let default_isf = serde_json::json!({
+            "metadata": {"format": "6.2.0", "zero": {"architecture": "x86_64"}},
+            "base_types": {"pointer": {"size": 8, "signed": false, "kind": "int", "endian": "little"}},
+            "user_types": {},
+            "enums": {},
+            "symbols": {"linux_banner": {"address": 0xffffffff80000000u64, "constant_data": encoded}}
+        });
+        let default_path = library.join("default.json");
+        fs::write(&default_path, serde_json::to_vec(&default_isf).unwrap()).unwrap();
+        assert_eq!(
+            local_generated(&image, &library, &cache, &Job::default()).unwrap(),
+            Some(default_path.canonicalize().unwrap())
+        );
     }
 }

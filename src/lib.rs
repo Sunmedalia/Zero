@@ -40,7 +40,7 @@ use std::sync::{
 };
 
 // Upgrade Windows/Linux forensic capabilities (handles KCB, dumpfiles VACB/physaddr, malfind RX-dirty/WOW64, etwpatch/processghosting/suspicious_threads, check_afinfo 4.18+/netfilter netdev/perf_events PMU+eBPF/check_syscall ia32, pstree 13-col+lineage, printkey all-hives, consoles ScreenText, recover_fs tmpfs+archive, timeliner filter+sources, netscan/netstat include_corrupt, expanded --pids).
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-137");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

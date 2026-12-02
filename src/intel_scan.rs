@@ -7,6 +7,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Linux64,
+    Linux64La57,
     Linux32,
     LinuxPae,
     Windows64,
@@ -18,6 +19,7 @@ impl Kind {
         match self {
             Self::Windows32 | Self::Linux32 => &[22, 12],
             Self::WindowsPae | Self::LinuxPae => &[30, 21, 12],
+            Self::Linux64La57 => &[48, 39, 30, 21, 12],
             _ => &[39, 30, 21, 12],
         }
     }
@@ -33,24 +35,23 @@ impl Kind {
             Self::Windows32 | Self::Linux32 => 32,
             Self::WindowsPae | Self::LinuxPae => 40,
             Self::Windows64 => 45,
-            Self::Linux64 => 52,
+            Self::Linux64 | Self::Linux64La57 => 52,
         }
     }
     fn va_bits(self) -> u32 {
-        if matches!(
-            self,
-            Self::Windows32 | Self::Linux32 | Self::WindowsPae | Self::LinuxPae
-        ) {
-            32
-        } else {
-            48
+        match self {
+            Self::Windows32 | Self::Linux32 | Self::WindowsPae | Self::LinuxPae => 32,
+            Self::Linux64La57 => 57,
+            Self::Linux64 | Self::Windows64 => 48,
         }
     }
     fn valid(self, e: u64) -> bool {
         e & 1 != 0
             || (matches!(self, Self::Linux32 | Self::LinuxPae) && e & 0x100 != 0)
-            || (!matches!(self, Self::Linux64 | Self::Linux32 | Self::LinuxPae)
-                && e & (1 << 11) != 0
+            || (!matches!(
+                self,
+                Self::Linux64 | Self::Linux64La57 | Self::Linux32 | Self::LinuxPae
+            ) && e & (1 << 11) != 0
                 && e & (1 << 10) == 0)
     }
     fn large(self, shift: u32) -> bool {
@@ -202,6 +203,16 @@ impl<'a> Mapper<'a> {
             )
         })
     }
+    /// Conservative skip hint for an explicit zero page-table entry.
+    pub(crate) fn absent_end(&mut self, at: u64, limit: u64) -> Option<u64> {
+        match self.translate(at) {
+            Ok(_) => None,
+            Err(fault) if fault.entry == 0 && fault.bits < 64 => {
+                Some((at | ((1u64 << fault.bits) - 1)).checked_add(1)?.min(limit))
+            }
+            Err(_) => None,
+        }
+    }
     fn captured(&self, at: u64, length: u64) -> bool {
         let Some(end) = at.checked_add(length) else {
             return false;
@@ -243,8 +254,10 @@ impl<'a> Mapper<'a> {
                     };
                     let page = fault.entry >> bit;
                     ensure!(
-                        !matches!(self.kind, Kind::Linux64 | Kind::Linux32 | Kind::LinuxPae)
-                            && fault.entry & ((1 << 11) | (1 << 10) | 1) == 0
+                        !matches!(
+                            self.kind,
+                            Kind::Linux64 | Kind::Linux64La57 | Kind::Linux32 | Kind::LinuxPae
+                        ) && fault.entry & ((1 << 11) | (1 << 10) | 1) == 0
                             && fault.entry & 128 != 0
                             && page != 0
                             && page <= u64::MAX >> fault.bits,
@@ -296,8 +309,10 @@ impl<'a> Mapper<'a> {
                         32
                     };
                     let page = fault.entry >> bit;
-                    if !matches!(self.kind, Kind::Linux64 | Kind::Linux32 | Kind::LinuxPae)
-                        && fault.entry & ((1 << 11) | (1 << 10) | 1) == 0
+                    if !matches!(
+                        self.kind,
+                        Kind::Linux64 | Kind::Linux64La57 | Kind::Linux32 | Kind::LinuxPae
+                    ) && fault.entry & ((1 << 11) | (1 << 10) | 1) == 0
                         && fault.entry & 128 != 0
                         && page != 0
                         && page <= u64::MAX >> fault.bits

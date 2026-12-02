@@ -416,6 +416,7 @@ impl App {
                     column: self.sort.unwrap_or(0),
                 })
             }
+            Command::Frequency => self.open_frequency_table(None),
             Command::Rows => self.open_input(InputKind::PageSize),
             Command::PrevPage => self.move_result_page(false),
             Command::NextPage => self.move_result_page(true),
@@ -863,7 +864,7 @@ impl App {
                 .join(" · "),
         );
         text.push_str("\n导入弹窗支持 Ctrl+O 浏览文件/目录、Ctrl+L 路径补全；移除仅移出登记，不删除源文件。YARA 扫描插件在 P 参数表单中可选规则库，Ctrl+G 可跳转规则页。\n");
-        text.push_str("\n远程详情：w 下载到 symbols · L 在本地库定位 · c 取消下载 · Esc 返回\n\n分析：P 适用参数 · Ctrl+R 运行 · D Dump · Alt+←/→ 横向滚动\n资源库 K / 分析页 g 打开符号表生成控制台\n\n详情弹窗：c 复制全文 · t / ⤢ 展开为标签页；详情标签页 ↑↓ 滚动、c 复制、Ctrl+W 关闭\n\nCtrl+P / ? 命令面板（空格分隔多个词，不区分大小写，可用 cache、dump、pid 等英文词）\nEsc 关闭弹窗；分析页先清除筛选，再取消任务 · q 退出（弹窗确认）· Ctrl+C 立即退出\n文件弹窗：Space 选用 · Enter 打开目录／进入分析控制台，d 详情 · Shift+Space 选用符号目录 · ← 上级 · Tab 切换目录 · p 输入路径\nDump：Alt+1…7 切换模式 · Tab 字段 · Ctrl+Enter 运行\n");
+        text.push_str("\n远程详情：w 下载到 symbols · L 在本地库定位 · c 取消下载 · Esc 返回\n\n分析：P 适用参数 · Ctrl+R 运行 · D Dump · Alt+←/→ 横向滚动\n大表格探索：/ 筛选支持多词组合、!反选、列名:值、列名:=精确与引号 · ←/→ 切换选中列（非树视图） · F 频次聚合表（Enter 下钻 / ! 排除 / ←→ 切列）\n内存检查器（x）：1 Hex / 2 结构体 / 3 反汇编 / 4 Telescope 指针链 · Enter 跟随指针 · ←/→ 历史面包屑后退/前进 · 结构体字段与 Hex 字节联动高亮（Hex 下 n/p 切字段）\n资源库 K / 分析页 g 打开符号表生成控制台\n\n详情弹窗：c 复制全文 · t / ⤢ 展开为标签页；详情标签页 ↑↓ 滚动、c 复制、Ctrl+W 关闭\n\nCtrl+P / ? 命令面板（空格分隔多个词，不区分大小写，可用 cache、dump、pid、freq、telescope 等英文词）\nEsc 关闭弹窗；分析页先清除筛选，再取消任务 · q 退出（弹窗确认）· Ctrl+C 立即退出\n文件弹窗：Space 选用 · Enter 打开目录／进入分析控制台，d 详情 · Shift+Space 选用符号目录 · ← 上级 · Tab 切换目录 · p 输入路径\nDump：Alt+1…7 切换模式 · Tab 字段 · Ctrl+Enter 运行\n");
         self.dialog = Some(Dialog::Detail {
             title: "详情",
             text,
@@ -1080,17 +1081,19 @@ impl App {
                     self.row = self.visible().len().saturating_sub(1);
                 }
             }
-            KeyCode::Left | KeyCode::Right
-                if self.focus == Focus::Content && self.plugin.is_tree() =>
-            {
-                if let (Some(tree), Some(row)) =
-                    (self.plugin.tree_columns(), self.visible().get(self.row))
-                {
-                    if key.code == KeyCode::Left {
-                        self.collapsed.insert(row.cell(tree.id).to_owned());
-                    } else {
-                        self.collapsed.remove(row.cell(tree.id));
+            KeyCode::Left | KeyCode::Right if self.focus == Focus::Content => {
+                if self.plugin.is_tree() && self.history.is_none() {
+                    if let (Some(tree), Some(row)) =
+                        (self.plugin.tree_columns(), self.visible().get(self.row))
+                    {
+                        if key.code == KeyCode::Left {
+                            self.collapsed.insert(row.cell(tree.id).to_owned());
+                        } else {
+                            self.collapsed.remove(row.cell(tree.id));
+                        }
                     }
+                } else {
+                    self.step_selected_column(if key.code == KeyCode::Left { -1 } else { 1 });
                 }
             }
             KeyCode::Enter => self.enter_focused(),
@@ -1197,6 +1200,7 @@ impl App {
             Dialog::MemoryInspector { .. } => self.memory_inspector_key(dialog, key),
             Dialog::Input { .. } => self.input_key(dialog, key),
             Dialog::Sort { .. } => self.sort_key(dialog, key),
+            Dialog::Frequency { .. } => self.frequency_key(dialog, key),
             Dialog::Symbols { .. } => self.symbols_key(dialog, key),
         }
     }

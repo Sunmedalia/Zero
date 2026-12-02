@@ -296,6 +296,7 @@ impl App {
             View {
                 query: self.query.clone(),
                 sort: self.sort,
+                selected_column: self.selected_column,
                 descending: self.descending,
                 row: self.row,
                 collapsed: self.collapsed.clone(),
@@ -324,6 +325,7 @@ impl App {
         self.clear_column_interaction();
         self.query.clear();
         self.sort = None;
+        self.selected_column = None;
         self.row = 0;
         self.horizontal = 0;
         self.column_widths.clear();
@@ -333,6 +335,7 @@ impl App {
         self.clear_column_interaction();
         self.query = view.query;
         self.sort = view.sort;
+        self.selected_column = view.selected_column;
         self.descending = view.descending;
         self.row = view.row;
         self.collapsed = view.collapsed;

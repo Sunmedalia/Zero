@@ -33,6 +33,119 @@ struct Histent {
     histnum: u64,
 }
 impl Linux<'_> {
+    /// Collect one process's VMAs (start, end, rwxp permissions, path/label) and append any
+    /// partial/truncation diagnostics for inspector annotation.
+    pub(crate) fn inspect_process_vmas(
+        &self,
+        task: u64,
+        job: &Job,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Vec<(u64, u64, String, String)>> {
+        const LIMIT: usize = 65_536;
+        let mm = match self.number(task, "task_struct", "mm") {
+            Ok(mm) => mm,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Linux 进程 VMA 标注读取 mm 失败: {err:#}"));
+                return Ok(Vec::new());
+            }
+        };
+        if mm == 0 {
+            return Ok(Vec::new());
+        }
+        let mut dummy = self.result(Plugin::Maps);
+        let nodes = match self.vma_nodes(mm, job, &mut dummy) {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Linux 进程 VMA 标注失败: {err:#}"));
+                return Ok(Vec::new());
+            }
+        };
+        if !dummy.diagnostics.is_empty() {
+            diagnostics.push(format!(
+                "Linux 进程 VMA 标注部分缺失 ({} 条): {}",
+                dummy.diagnostics.len(),
+                dummy
+                    .diagnostics
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if nodes.len() > LIMIT {
+            diagnostics.push(format!(
+                "Linux 进程 VMA 标注达到上限 {LIMIT} 条（共 {} 条，其余区间未载入）",
+                nodes.len()
+            ));
+        }
+        let root = self.process_root(task).ok();
+        let start_brk = self.number(mm, "mm_struct", "start_brk").ok();
+        let brk = self.number(mm, "mm_struct", "brk").ok();
+        let start_stack = self.number(mm, "mm_struct", "start_stack").ok();
+        let vdso = self.number(mm, "mm_struct", "context.vdso").ok();
+        let mut out = Vec::new();
+        let mut skipped = 0usize;
+        for node in nodes.into_iter().take(LIMIT) {
+            job.check()?;
+            let Ok(start) = self.number(node, "vm_area_struct", "vm_start") else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(end) = self.number(node, "vm_area_struct", "vm_end") else {
+                skipped += 1;
+                continue;
+            };
+            if start >= end {
+                skipped += 1;
+                continue;
+            }
+            let flags = self.number(node, "vm_area_struct", "vm_flags").unwrap_or(0);
+            let perm = permissions(flags);
+            let file = self.number(node, "vm_area_struct", "vm_file").unwrap_or(0);
+            let path = if file == 0 {
+                if let (Some(sb), Some(b)) = (start_brk, brk)
+                    && sb != 0
+                    && b != 0
+                    && start <= b
+                    && end >= sb
+                {
+                    String::from("[heap]")
+                } else if let Some(ss) = start_stack
+                    && ss != 0
+                    && start <= ss
+                    && end >= ss
+                {
+                    String::from("[stack]")
+                } else if let Some(v) = vdso
+                    && v != 0
+                    && start == v
+                {
+                    String::from("[vdso]")
+                } else {
+                    String::from("[anonymous]")
+                }
+            } else {
+                match root.map_or_else(
+                    || self.file_path(task, file, job),
+                    |r| self.file_path_from(r, file, job),
+                ) {
+                    Ok(p) if !p.is_empty() => p,
+                    _ => {
+                        job.check()?;
+                        String::from("[file]")
+                    }
+                }
+            };
+            out.push((start, end, perm, path));
+        }
+        if skipped > 0 {
+            diagnostics.push(format!("Linux 进程 VMA 标注跳过 {skipped} 个不可读区间"));
+        }
+        Ok(out)
+    }
     pub(super) fn maps(
         &self,
         task: u64,
@@ -330,17 +443,13 @@ impl Linux<'_> {
     ) -> Result<Results> {
         self.vma_yara_scan(
             &crate::yara::YaraSpec::Pattern(Box::new(pattern.clone())),
+            &crate::analysis::Options::default(),
             job,
         )
     }
 
-    /// vmayarascan: every readable VMA of each task, scanned with YARA-X rules or literal byte patterns.
-    #[cfg(test)]
-    pub(crate) fn vma_yara_scan(&self, spec: &crate::yara::YaraSpec, job: &Job) -> Result<Results> {
-        self.vma_yara_scan_with_options(spec, &crate::analysis::Options::default(), job)
-    }
-
-    pub(crate) fn vma_yara_scan_with_options(
+    /// vmayarascan: every readable VMA of each matching task, scanned with YARA-X rules or literal byte patterns.
+    pub(crate) fn vma_yara_scan(
         &self,
         spec: &crate::yara::YaraSpec,
         options: &crate::analysis::Options,
@@ -350,25 +459,14 @@ impl Linux<'_> {
         use crate::pattern::HIT_LIMIT;
         use crate::yara::StopReason;
 
-        let pid_filter: Option<HashSet<String>> =
-            if options.pid.is_none() && options.pids.is_empty() {
-                None
-            } else {
-                let mut set = HashSet::new();
-                if let Some(pid) = options.pid {
-                    set.insert(pid.to_string());
-                }
-                for &pid in &options.pids {
-                    set.insert(pid.to_string());
-                }
-                Some(set)
-            };
+        let pids: std::collections::BTreeSet<u32> =
+            options.pids.iter().copied().chain(options.pid).collect();
         let mut scanner = spec.scanner();
-        for task in tasks
-            .into_iter()
-            .filter(|t| pid_filter.as_ref().is_none_or(|set| set.contains(&t.pid)))
-        {
+        for task in tasks {
             job.check()?;
+            if !pids.is_empty() && !task.pid.parse::<u32>().is_ok_and(|pid| pids.contains(&pid)) {
+                continue;
+            }
             let read = (|| -> Result<bool> {
                 let mm = self.number(task.address, "task_struct", "mm")?;
                 if mm == 0 {
@@ -395,7 +493,7 @@ impl Linux<'_> {
                         );
                         continue;
                     }
-                    let scan = crate::yara::scan_region_with_scanner(
+                    let scan = crate::yara::scan_region_sparse_with_scanner(
                         &mut scanner,
                         start,
                         end,
@@ -403,6 +501,7 @@ impl Linux<'_> {
                         HIT_LIMIT.saturating_sub(r.rows.len()),
                         job,
                         |at, out| vm.read(at, out),
+                        |at, limit| vm.absent_end(at, limit),
                     )?;
                     unreadable += scan.unreadable;
                     if !scan.hits.is_empty() {
@@ -953,7 +1052,7 @@ mod tests {
         )
         .unwrap();
         let result = engine(&image, &isf)
-            .vma_yara_scan(&spec, &Job::default())
+            .vma_yara_scan(&spec, &crate::analysis::Options::default(), &Job::default())
             .unwrap();
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.rows[0][2], "c2_beacon");
@@ -962,6 +1061,43 @@ mod tests {
         assert_eq!(result.rows[1][2], "c2_beacon");
         assert_eq!(result.rows[1][3], "$magic");
         assert_eq!(result.rows[1][4], hex(0x200100));
+
+        // Pre-scan PID list filtering skips non-matching tasks cleanly.
+        let skipped = engine(&image, &isf)
+            .vma_yara_scan(
+                &spec,
+                &crate::analysis::Options {
+                    pids: vec![999_999],
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(skipped.rows.is_empty());
+        assert!(skipped.complete);
+
+        let matched_pid = result.rows[0][0].parse::<u32>().unwrap();
+        let matched = engine(&image, &isf)
+            .vma_yara_scan(
+                &spec,
+                &crate::analysis::Options {
+                    pids: vec![999_999, matched_pid],
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert_eq!(matched.rows.len(), 2);
+
+        // Conservative zero-entry sparse page-table skip jumps across unmapped 2 MiB PMD gaps
+        // without missing mapped pages.
+        let linux = engine(&image, &isf);
+        let (_, tasks) = linux.tasks(Plugin::Vmayarascan, &Job::default()).unwrap();
+        let vm = linux.process_vm(tasks[0].address).unwrap().unwrap();
+        assert_eq!(vm.absent_end(0x0, 0x40_0000), Some(0x20_0000));
+        assert_eq!(vm.absent_end(0x20_0000, 0x40_0000), None);
+        assert_eq!(vm.absent_end(0x20_1000, 0x40_0000), None);
+        assert_eq!(vm.absent_end(0x20_2000, 0x40_0000), Some(0x20_3000));
     }
 
     #[test]

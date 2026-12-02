@@ -1999,6 +1999,113 @@ fn mcp_yara_library_tools_share_analysis_registry() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn cli_and_mcp_yara_vars_tags_and_rule_metadata_end_to_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rule = r#"
+        rule flagged_hit : critical c2 {
+            meta:
+                author = "zero-test"
+                severity = 8
+            strings:
+                $a = "TARGET_SENTINEL"
+            condition:
+                $a and min_score >= 5 and active and env_name == "prod"
+        }
+        rule noise_hit : noise {
+            meta:
+                author = "ignored"
+            strings:
+                $b = "TARGET_SENTINEL"
+            condition:
+                $b
+        }
+    "#;
+    fs::write(dir.path().join("image.raw"), b"xxxx TARGET_SENTINEL yyyy")?;
+    let cli_out = dir.path().join("cli_hits.json");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "--os",
+            "linux",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.yarascan",
+            "--yara-rules",
+            rule,
+            "--yara-var",
+            "min_score=7",
+            "--yara-var",
+            "active=true",
+            "--yara-var",
+            "env_name=prod",
+            "--yara-tag",
+            "critical",
+            "--output",
+            cli_out.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&fs::read(&cli_out)?)?;
+    assert_eq!(cli_json["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_json["rows"][0][1], "flagged_hit");
+    let cli_meta = &cli_json["kernel_identity"]["yara_rule_metadata"]["flagged_hit"];
+    assert_eq!(cli_meta["tags"], json!(["critical", "c2"]));
+    assert_eq!(cli_meta["meta"]["author"], "zero-test");
+    assert_eq!(cli_meta["meta"]["severity"], 8);
+
+    // MCP: same rule with passing vars+tag vs failing vars must isolate cache and expose metadata.
+    let input = [
+        (
+            "zero_analyze",
+            json!({
+                "image": "image.raw",
+                "plugin": "linux.yarascan",
+                "os": "linux",
+                "offline": true,
+                "yara_rules": rule,
+                "yara_vars": { "min_score": 6, "active": true, "env_name": "prod" },
+                "yara_tags": ["c2"]
+            }),
+        ),
+        (
+            "zero_analyze",
+            json!({
+                "image": "image.raw",
+                "plugin": "linux.yarascan",
+                "os": "linux",
+                "offline": true,
+                "yara_rules": rule,
+                "yara_vars": { "min_score": 1, "active": true, "env_name": "prod" },
+                "yara_tags": ["c2"]
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (name, arguments))| mcp_call(id as u64, name, arguments).to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let replies = mcp_exchange(dir.path(), &input)?;
+    let hit_reply = &replies[0]["result"]["structuredContent"];
+    assert_eq!(hit_reply["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(hit_reply["rows"][0][1], "flagged_hit");
+    assert_eq!(
+        hit_reply["kernel_identity"]["yara_rule_metadata"]["flagged_hit"]["tags"],
+        json!(["critical", "c2"])
+    );
+    let miss_reply = &replies[1]["result"]["structuredContent"];
+    assert_eq!(miss_reply["rows"].as_array().unwrap().len(), 0);
+    Ok(())
+}
+
 fn mcp_call(id: u64, name: &str, arguments: serde_json::Value) -> serde_json::Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
 }
@@ -2071,6 +2178,119 @@ fn inspect_cli_and_mcp_preserve_physical_bytes_at_end_of_image() -> Result<()> {
             .as_str()
             .is_some_and(|error| error.contains("只接受物理地址"))
     );
+    Ok(())
+}
+
+#[test]
+fn inspect_telescope_cli_and_mcp_expand_pointer_chains_and_validate_depth() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut img = vec![0u8; 256];
+    // Slot 0 @ 0x00 -> 0x40 -> 0x80 -> ASCII "telescope-ok"
+    img[0x00..0x08].copy_from_slice(&0x40u64.to_le_bytes());
+    img[0x40..0x48].copy_from_slice(&0x80u64.to_le_bytes());
+    img[0x80..0x8d].copy_from_slice(b"telescope-ok\0");
+    // Slot 1 @ 0x08 -> self-cycle 0x08
+    img[0x08..0x10].copy_from_slice(&0x08u64.to_le_bytes());
+    fs::write(dir.path().join("phys.raw"), &img)?;
+
+    let text_out = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "inspect",
+            "--image",
+            "phys.raw",
+            "--space",
+            "physical",
+            "--address",
+            "0x0",
+            "--length",
+            "16",
+            "--view",
+            "telescope",
+        ])
+        .output()?;
+    assert!(
+        text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(stdout.contains("Telescope 指针链"), "{stdout}");
+    assert!(stdout.contains("\"telescope-ok\""), "{stdout}");
+    assert!(stdout.contains("[环 -> 0x8]"), "{stdout}");
+
+    let requests = [
+        mcp_call(
+            1,
+            "zero_inspect",
+            json!({
+                "image": "phys.raw",
+                "space": "physical",
+                "address": "0x0",
+                "length": 16,
+                "view": "telescope",
+                "telescope_depth": 6,
+                "offline": true
+            }),
+        ),
+        mcp_call(
+            2,
+            "zero_inspect",
+            json!({
+                "image": "phys.raw",
+                "space": "physical",
+                "address": "0x0",
+                "length": 16,
+                "view": "telescope",
+                "telescope_depth": 99,
+                "offline": true
+            }),
+        ),
+    ];
+    let input = requests.map(|r| r.to_string()).join("\n");
+    let replies = mcp_exchange(dir.path(), &input)?;
+    assert_eq!(replies[0]["result"]["isError"], false, "{replies:?}");
+    let slots = replies[0]["result"]["structuredContent"]["telescope"]
+        .as_array()
+        .unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["stop_reason"], "string");
+    assert_eq!(slots[0]["preview"]["text"], "telescope-ok");
+    assert_eq!(slots[1]["stop_reason"], "cycle");
+    assert_eq!(replies[1]["result"]["isError"], true);
+
+    // CLI inspect also strictly rejects out-of-range --telescope-depth (0 and 99) instead of clamping.
+    for bad_depth in ["0", "99"] {
+        let bad_out = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+            .current_dir(dir.path())
+            .args([
+                "--offline",
+                "inspect",
+                "--image",
+                "phys.raw",
+                "--space",
+                "physical",
+                "--address",
+                "0x0",
+                "--length",
+                "16",
+                "--view",
+                "telescope",
+                "--telescope-depth",
+                bad_depth,
+            ])
+            .output()?;
+        assert!(
+            !bad_out.status.success(),
+            "expected failure for --telescope-depth {bad_depth}"
+        );
+        let stderr = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            stderr.contains("telescope_depth"),
+            "depth={bad_depth} stderr={stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -3331,5 +3551,240 @@ fn kernel_module_cli_and_mcp_validate_selectors_before_image_access() -> Result<
     }
     assert!(!dir.path().join("manifest.json").exists());
     assert!(!dir.path().join("evidence").exists());
+    Ok(())
+}
+
+#[test]
+fn kdump_and_aff4_containers_run_full_linux_discovery_and_plugins() -> Result<()> {
+    let (raw, mut isf) = discoverable();
+    assert!(raw.len().is_multiple_of(4096));
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+    let job = Job::default();
+
+    // 1. Pack synthetic Linux RAM into a kdump v6 compressed dump with filtered zero pages,
+    //    mixed zlib/zstd/raw pages, and VMCOREINFO in kdump_sub_header.
+    let block_size = 4096usize;
+    let total_pages = raw.len() / block_size;
+    let max_mapnr = (total_pages + 4) as u64;
+    let single_bm = (max_mapnr as usize).div_ceil(8).div_ceil(block_size) * block_size;
+    let bitmap_blocks = ((single_bm * 2) / block_size) as u32;
+
+    let mut hdr = vec![0u8; block_size];
+    hdr[0..8].copy_from_slice(zero_tui::containers::kdump::KDUMP_SIGNATURE);
+    hdr[8..12].copy_from_slice(&6u32.to_le_bytes());
+    hdr[272..278].copy_from_slice(b"x86_64");
+    hdr[424..428]
+        .copy_from_slice(&zero_tui::containers::kdump::DUMP_DH_COMPRESSED_ZSTD.to_le_bytes());
+    hdr[428..432].copy_from_slice(&(block_size as u32).to_le_bytes());
+    hdr[432..436].copy_from_slice(&1u32.to_le_bytes()); // sub_hdr_size
+    hdr[436..440].copy_from_slice(&bitmap_blocks.to_le_bytes());
+    hdr[440..444].copy_from_slice(&(max_mapnr as u32).to_le_bytes());
+
+    let vmcore_text = "OSRELEASE=synthetic\nPAGESIZE=4096\nKERNELOFFSET=0\n";
+    let mut sub = vec![0u8; block_size];
+    sub[8..12].copy_from_slice(&zero_tui::containers::kdump::DL_EXCLUDE_ZERO.to_le_bytes());
+    let vmcore_off = (block_size + 256) as u64;
+    sub[32..40].copy_from_slice(&vmcore_off.to_le_bytes());
+    sub[40..48].copy_from_slice(&(vmcore_text.len() as u64).to_le_bytes());
+    sub[96..104].copy_from_slice(&max_mapnr.to_le_bytes());
+    sub[256..256 + vmcore_text.len()].copy_from_slice(vmcore_text.as_bytes());
+
+    let mut bm1 = vec![0u8; single_bm];
+    let mut bm2 = vec![0u8; single_bm];
+    let mut dumped: Vec<(u32, Vec<u8>)> = Vec::new();
+    for pfn in 0..total_pages {
+        let page = &raw[pfn * block_size..(pfn + 1) * block_size];
+        bm1[pfn >> 3] |= 1u8 << (pfn & 7);
+        if page.iter().all(|&b| b == 0) {
+            // Filtered zero page (bitmap1=1, bitmap2=0 with DL_EXCLUDE_ZERO)
+            continue;
+        }
+        bm2[pfn >> 3] |= 1u8 << (pfn & 7);
+        let (flags, payload) = match pfn % 3 {
+            0 => {
+                let mut enc =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(page)?;
+                (
+                    zero_tui::containers::kdump::DUMP_DH_COMPRESSED_ZLIB,
+                    enc.finish()?,
+                )
+            }
+            1 => {
+                let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+                enc.write_all(page)?;
+                (
+                    zero_tui::containers::kdump::DUMP_DH_COMPRESSED_ZSTD,
+                    enc.finish()?,
+                )
+            }
+            _ => (0, page.to_vec()),
+        };
+        dumped.push((flags, payload));
+    }
+
+    let desc_off = block_size * (1 + 1 + bitmap_blocks as usize);
+    let data_base = desc_off + dumped.len() * 24;
+    let mut descs = Vec::with_capacity(dumped.len() * 24);
+    let mut data_buf = Vec::new();
+    for (flags, payload) in dumped {
+        let off = (data_base + data_buf.len()) as u64;
+        data_buf.extend_from_slice(&payload);
+        descs.extend_from_slice(&off.to_le_bytes());
+        descs.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        descs.extend_from_slice(&flags.to_le_bytes());
+        descs.extend_from_slice(&0u64.to_le_bytes());
+    }
+    let mut kdump_bytes = Vec::new();
+    kdump_bytes.extend_from_slice(&hdr);
+    kdump_bytes.extend_from_slice(&sub);
+    kdump_bytes.extend_from_slice(&bm1);
+    kdump_bytes.extend_from_slice(&bm2);
+    kdump_bytes.extend_from_slice(&descs);
+    kdump_bytes.extend_from_slice(&data_buf);
+
+    let kdump_path = dir.path().join("kernel.kdump");
+    fs::write(&kdump_path, &kdump_bytes)?;
+
+    // 2. Pack the same synthetic Linux RAM into a standard AFF4 ZIP container using
+    //    `aff4:Map` (mapping non-zero pages to Zstd bevy chunks and zero pages to `aff4:Zero`).
+    let vol = "aff4://deadbeef-0000-4000-8000-000000000001";
+    let mut bevy_data = Vec::new();
+    let mut bevy_idx = Vec::new();
+    let mut map_bin = Vec::new();
+    let mut stream_chunks = 0u64;
+    for pfn in 0..total_pages {
+        let phys = (pfn * block_size) as u64;
+        let page = &raw[pfn * block_size..(pfn + 1) * block_size];
+        if page.iter().all(|&b| b == 0) {
+            map_bin.extend_from_slice(&phys.to_le_bytes());
+            map_bin.extend_from_slice(&(block_size as u64).to_le_bytes());
+            map_bin.extend_from_slice(&0u64.to_le_bytes());
+            map_bin.extend_from_slice(&1u32.to_le_bytes()); // target 1 = aff4:Zero
+        } else {
+            let chunk_off = bevy_data.len() as u64;
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+            enc.write_all(page)?;
+            let comp = enc.finish()?;
+            let stored = if comp.len() < block_size {
+                comp
+            } else {
+                page.to_vec()
+            };
+            bevy_idx.extend_from_slice(&chunk_off.to_le_bytes());
+            bevy_idx.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            bevy_data.extend_from_slice(&stored);
+            let target_off = stream_chunks * block_size as u64;
+            stream_chunks += 1;
+            map_bin.extend_from_slice(&phys.to_le_bytes());
+            map_bin.extend_from_slice(&(block_size as u64).to_le_bytes());
+            map_bin.extend_from_slice(&target_off.to_le_bytes());
+            map_bin.extend_from_slice(&0u32.to_le_bytes()); // target 0 = PhysicalMemory/data
+        }
+    }
+    let stream_size = stream_chunks * block_size as u64;
+    let turtle = format!(
+        r#"
+@prefix aff4: <http://aff4.org/Schema#> .
+<{vol}> a aff4:ZipVolume .
+<{vol}/PhysicalMemory>
+    a aff4:Map, aff4:Image ;
+    aff4:category aff4:memory/physical ;
+    aff4:size {} .
+<{vol}/PhysicalMemory/data>
+    a aff4:ImageStream ;
+    aff4:chunkSize {block_size} ;
+    aff4:chunksPerSegment 256 ;
+    aff4:compressionMethod <https://facebook.github.io/zstd/> ;
+    aff4:size {stream_size} .
+"#,
+        raw.len()
+    );
+    let idx_text = format!("{vol}/PhysicalMemory/data\nhttp://aff4.org/Schema#Zero\n");
+    let aff4_path = dir.path().join("capture.aff4");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&aff4_path)?);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes, opts) in [
+            ("container.description", vol.as_bytes(), stored),
+            ("information.turtle", turtle.as_bytes(), deflated),
+            ("PhysicalMemory/idx", idx_text.as_bytes(), deflated),
+            ("PhysicalMemory/map", map_bin.as_slice(), deflated),
+            ("PhysicalMemory/data/00000000", bevy_data.as_slice(), stored),
+            (
+                "PhysicalMemory/data/00000000.index",
+                bevy_idx.as_slice(),
+                stored,
+            ),
+        ] {
+            writer.start_file(name, opts)?;
+            writer.write_all(bytes)?;
+        }
+        writer.finish()?;
+    }
+
+    // 3. Verify BOTH containers end-to-end through Image::open, linux::discover, Pslist, Lsmod, Systeminfo!
+    for (path, expected_format) in [(&kdump_path, "Linux kdump"), (&aff4_path, "AFF4")] {
+        let img = Image::open(path, &cache, &job)?;
+        assert_eq!(img.format, expected_format);
+        let banners = img.banners(&job)?;
+        assert_eq!(banners.len(), 1, "{expected_format}");
+        isf.locations = banners.iter().map(|(addr, _)| *addr).collect();
+
+        let root = zero_tui::linux::discover(&img, &isf, &job)?;
+        assert_eq!(root, 0x1000, "{expected_format}");
+
+        let engine = Linux {
+            vm: VirtualMemory::new(&img, root),
+            isf: &isf,
+        };
+        let pslist = engine.run(Plugin::Pslist, &job)?;
+        assert!(
+            pslist.complete,
+            "{expected_format}: {:?}",
+            pslist.diagnostics
+        );
+        assert_eq!(pslist.rows.len(), 2, "{expected_format}");
+
+        let lsmod = engine.run(Plugin::Lsmod, &job)?;
+        assert!(lsmod.complete, "{expected_format}: {:?}", lsmod.diagnostics);
+        assert_eq!(lsmod.rows.len(), 1, "{expected_format}");
+        assert_eq!(lsmod.rows[0][1], "test");
+
+        let sysinfo = engine.run(Plugin::Systeminfo, &job)?;
+        assert!(sysinfo.complete);
+        assert!(
+            sysinfo
+                .rows
+                .iter()
+                .any(|r| r[0] == "ImageFormat" && r[1] == expected_format),
+            "{expected_format}: {:?}",
+            sysinfo.rows
+        );
+    }
+
+    // 4. Verify workspace format label classification for new extensions
+    for (name, expected) in [
+        ("capture.aff4", "AFF4"),
+        ("crash.kdump", "Linux kdump"),
+        ("kernel.vmcore", "Linux kdump"),
+        ("vmcore", "Linux kdump"),
+    ] {
+        let asset = zero_tui::workspace::Asset {
+            path: dir.path().join(name),
+            kind: zero_tui::workspace::Kind::Image,
+            bytes: 0,
+            available: true,
+            directory: false,
+            stamp: None,
+            origin: "test",
+        };
+        assert_eq!(asset.format(), expected, "{name}");
+    }
     Ok(())
 }

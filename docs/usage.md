@@ -96,6 +96,21 @@ flowchart TD
 
 ![资源库](assets/assets.svg)
 
+### 支持的镜像与容器格式
+
+Zero 自动按文件魔数与头部识别只读内存镜像格式（不依赖扩展名，文件浏览器默认显示以下常见后缀）：
+
+| 格式 | 常见扩展名 | 说明 |
+| --- | --- | --- |
+| RAW / LiME | `.raw` `.bin` `.mem` `.img` `.lime` | 线性物理镜像与 LiME v1 分段镜像；空洞显式报错，不静默补零 |
+| AVML | `.avml` | Snappy 压缩的 AVML v2（含混合 LiME v1 段），按块按需解压并校验 CRC-32C |
+| ELF Core (QEMU/KVM) | `.elf` `.core` | `PT_LOAD` 物理段、`QEMU` vCPU 寄存器状态与 `VMCOREINFO` 注释 |
+| VMware Snapshot | `.vmem` `.vmsn` `.vmss` `.vmsst` | 独立内嵌快照或 `.vmem` + 同名 `.vmsn/.vmss/.vmsst` 伴随元数据 |
+| Linux `makedumpfile` / kdump | `.kdump` `.vmcore` `vmcore` | `KDUMP   ` v1–v6 压缩转储（无压缩 / zlib / LZO / Snappy / Zstd）；区分 1st/2nd bitmap 物理存在页、纯零页过滤与被排除页/空洞，按需解压并带 16 MiB 有界 LRU 页缓存，自动提取 `offset_vmcoreinfo` / `offset_note` 供 `--from-image` 符号生成联动 |
+| AFF4 | `.aff4` | 标准 AFF4 / Rekall ZIP/ZIP64 容器，解析 `information.turtle` RDF、`aff4:Map`（含稀疏零区/符号流与不可读空洞）与 `aff4:ImageStream` bevy 分段（Stored / Zlib / Deflate / Snappy / Zstd），按需随机读取，不整包解压落盘 |
+| Windows Crash / Minidump / 休眠 | `.dmp` `.dump` | 完整/内核/位图/小型转储、用户态 `MDMP` 与受支持的休眠镜像 |
+| 外层压缩封装 | `.gz` `.zst` `.xz` | 支持上述任意镜像格式的外层流式解压缓存 |
+
 ### 资源库
 
 资源库管理镜像、本地符号（JSON／JSON.XZ／ZIP）和远程符号索引。上方“镜像／本地库／远程索引”标签各占一页（Tab／Shift+Tab 循环），筛选条件与选中位置分别保留。
@@ -166,7 +181,9 @@ flowchart TD
 
 - 结果标题显示插件与完整／部分／历史状态，底边显示筛选数量、可见行范围和结果来源：“重新分析 · 用时”表示引擎刚刚分析，“读取缓存 · 用时”表示读取了磁盘上的成功缓存；用时后的“（含镜像校验）”只在镜像没有预先校验时出现（例如选用后文件被改写），表示这次请求还读取了整个镜像。切回本次会话已经显示过的结果时不访问引擎，状态行写“本次会话已加载，未重新运行”；`r` 忽略缓存重新分析。底部状态栏在“内容 │”之后始终带一个来源标记：绿色“缓存读取”或蓝色“重新分析”，其他提示替换状态文字时它也保留。
 - 镜像内容摘要（3.6 GB 约 20 秒）在选用镜像时完成，见[资源库](#资源库)。新会话的第一个插件仍要定位内核和加载符号，之后同一会话的插件只做插件本身（多为毫秒级）。部分结果同样保存在本地（部分结果缓存），下次打开直接读取。在设置中打开“镜像摘要：文件未变时复用上次摘要”（见 9.1）后，新会话选用镜像时也不必完整读取。
-- `/` 实时筛选（Esc 撤销），`s` 选择排序列（再选同列反转），数字与十六进制按数值排序。
+- `/` 实时筛选（Esc 撤销），支持空格多词组合、`!keyword` 反选、`列名:值` 按列子串筛选、`列名:=值`（及 `列名:=""`）按列精确筛选与双引号值；`s` 选择排序列（再选同列反转），数字与十六进制按数值排序。
+- 非树视图按 `←`／`→` 或点击表头／单元格切换选中列；按 `F` 打开当前列的**频次聚合表**（降序频次、占比与条形分布），支持 `←`／`→` 切列、`Enter` 一键下钻、`!` 排除该值、`c` 复制与 `t` 展开标签页。
+- `x` 打开只读**内存检查器**：支持 `1` Hex、`2` 结构体（含底部 Hex 字节联动高亮，Hex 页 `n`／`p` 切字段）、`3` Capstone 反汇编与 `4` Telescope 智能指针链（有界递归、环检测、缺页边界、模块／符号／VMA／VAD 标注与字符串／反汇编预览）；`Enter` 跟随指针，`←`／`Backspace` 后退、`→` 前进并展示导航面包屑。
 - `[`／`]` 或 PgUp／PgDn 翻页；`n` 设置每页行数（1–10000，`auto`／`0` 自动填满）。终端变小时实际行数不超过可见高度，翻页不会跳过看不到的行。
 - 短列按内容收紧，长字段限宽；Alt+←/→ 横向滚动，`d` 查看完整字段。
 - `pstree` 显示可展开的进程树，←／→ 折叠／展开。
@@ -240,9 +257,9 @@ flowchart TD
 | Enter | 插件区运行当前插件，结果区展开树或打开详情 |
 | `p`／`R`／Ctrl+R／`r` | 搜索插件／运行／运行草稿／强制重跑 |
 | `P`（Windows 表单内 Ctrl+T） | 参数（高级配置） |
-| `/`／`s`／`n`／`[` `]` | 筛选／排序／每页行数／翻页 |
-| `d` | 字段详情；↑↓、PgUp／PgDn、Home／End 滚动，`d`／Esc 关闭 |
-| ←／→ | 折叠／展开进程树 |
+| `/`／`F`／`s`／`n`／`[` `]` | 复合筛选（多词／`!反选`／`列:值`）／当前列频次聚合／排序／每页行数／翻页 |
+| `d`／`x` | 字段详情／只读内存检查器（`1..4` 切 Hex／结构体／反汇编／Telescope，`←/→` 历史面包屑） |
+| ←／→ | 进程树折叠／展开；非树结果表切换选中列 |
 | Alt+←／Alt+→ | 横向滚动 |
 | `e`／`D` | 导出／Dump |
 
@@ -350,8 +367,12 @@ zero symbols-generate --image images/memory.raw --auto --candidate 1
 zero symbols-generate --image images/memory.raw --auto --refresh
 # 保留固定 Kali 6.8.11 ARM64 的兼容入口
 zero symbols-generate --image images/kali.raw --kali
-# 其他内核显式提供调试 ELF、内核 config 与 dwarf2json
+# 其他内核显式提供调试 ELF、内核 config 与 dwarf2json（默认后端）
 zero symbols-generate --image sample.raw --elf vmlinux --config kernel.config --tool /path/to/dwarf2json --offline
+# 通过内核 GNU Build ID 与显式 HTTPS debuginfod 服务器拉取精确调试符号（或设置 DEBUGINFOD_URLS）
+zero symbols-generate --image sample.raw --debuginfod --debuginfod-url https://debuginfod.debian.net
+# 试验性纯 Rust 原生 DWARF -> ISF 后端（与默认 dwarf2json 并存，不需外部 git/go/dwarf2json）
+zero --offline symbols-generate --image sample.raw --elf vmlinux --converter native-dwarf
 ```
 
 - 索引缓存 `.zero/rust/symbols/banners_plain.json`：在线模式每 24 小时更新，断网时使用有效的旧索引。
@@ -370,8 +391,28 @@ zero symbols-generate --image sample.raw --elf vmlinux --config kernel.config --
 - deb／ddeb 支持 XZ、gzip、Zstandard 数据成员。调试包下载上限 8 GiB，仅提取所需普通文件；不执行包脚本。首次生成需要 `git`、Go，或 CLI 使用 `--tool` 指定已有转换工具。
 - `--offline` 不发起网络请求，可复用本地成品，或使用已缓存的官方索引、软件包和工具生成。清理符号／构建缓存只清理 `.zero/rust` 内的副本，不删除本地符号库成品。
 - 生成必须使用对应构建的完整调试内核，普通内核、headers、System.map 或同版本源码不能替代 DWARF 类型信息。生成后仍需通过完整 banner 校验；能生成符号不代表所有新内核插件都兼容。
+- `--debuginfod` 按内核 GNU Build ID（从 VMCOREINFO `BUILD-ID=`、ELF `PT_NOTE` 及内核只读段提取并交叉校验，或由 `--build-id` 显式指定）通过 `GET /buildid/<hex>/debuginfo` 拉取多发行版精确调试符号并缓存于 `.zero/rust/symbols/build/debuginfod/<build_id>/`。仅在显式提供 `--debuginfod-url` 或配置 `DEBUGINFOD_URLS` 环境变量白名单时发起请求，严格执行 rustls HTTPS-only（拒绝回环/链路本地 IP 与 `%`/`\` 路径转义）、大小上限、任务取消与 `--offline` 门控，并在入库前核验下载 ELF 的 `.note.gnu.build-id` 与镜像完整 `linux_banner`；通过 MCP 调用 `zero_symbols_generate` 时，`debuginfod_urls` 仅允许官方 HTTPS debuginfod 白名单（自定义镜像请通过宿主 `DEBUGINFOD_URLS` 或 CLI `--debuginfod-url` 配置）。
+- `--converter native-dwarf` 为显式可选的试验性纯 Rust（`object` + `gimli`）DWARF → ISF 转换后端，与默认 `dwarf2json` 路径并存；默认仍使用 `dwarf2json` 与 `git`/`go` 工作流，在多发行版实机验收完成前不移除原有外部工具回退能力。
 
-### 6.4 缓存
+### 6.4 内存检查器（`inspect`）
+
+只读检查内核虚拟地址、进程虚拟地址（`--space pid --pid <PID>`）或物理地址（`--space physical`），支持 Hex/ASCII、ISF/PDB 结构体、Capstone 反汇编与 pwndbg 风格 Telescope 指针链展开：
+
+```sh
+# 物理内存 Telescope 指针链展开（默认最大深度 6，自动环检测与缺页保护）
+zero --offline inspect --image images/memory.raw --space physical \
+  --address 0x1000 --length 128 --view telescope
+# 内核符号结构体 + 指针链 JSON 输出
+zero --offline inspect --image images/linux.raw --symbols symbols/linux.zip \
+  --symbol init_task --struct task_struct --telescope --telescope-depth 6 --json
+# 指定进程虚拟地址空间（自动标注 Linux VMA / Windows VAD rwx 权限与映射路径）
+zero --offline inspect --image images/memory.raw --symbols symbols/ \
+  --space pid --pid 1234 --address 0x7f0000001000 --view telescope
+```
+
+`--view` 可选 `all`、`hex`、`struct`、`disasm`、`telescope`；`--telescope` 可在 `--view all` 下同时启用指针链，`--telescope-depth` 限制递归深度（1–16，默认 6）。
+
+### 6.5 缓存
 
 ```sh
 zero cache list
@@ -575,8 +616,8 @@ zero --offline analyze --image /evidence/linux.raw --symbols /evidence/kernel.js
 
 Zero 内置纯 Rust `yara-x` 规则引擎（支持 `pe`、`elf`、`math`、`hash`、`string`、`time` 模块，无外部动态库依赖，具备单块超时、命中上限与可取消保护），覆盖物理层与进程层扫描：
 
-- **物理全盘扫描**（无需 OS 符号）：`linux.yarascan`（别名 `yarascan`，对 Windows 镜像自动映射为 `windows.yarascan`）与 `windows.yarascan`
-- **进程虚拟内存扫描**：`linux.vmayarascan`（VMA）与 `windows.vadyarascan`（VAD）
+- **物理全盘扫描**（无需 OS 符号，连续大区段支持多线程并行扫描）：`linux.yarascan`（别名 `yarascan`，对 Windows 镜像自动映射为 `windows.yarascan`）与 `windows.yarascan`
+- **进程虚拟内存扫描**（均支持 `--pid` 与 `--pids` 前置多 PID 过滤，以及页表空洞稀疏跳过）：`linux.vmayarascan`（VMA）与 `windows.vadyarascan`（VAD）
 
 四者均接受以下四选一输入（互斥）：
 
@@ -584,6 +625,13 @@ Zero 内置纯 Rust `yara-x` 规则引擎（支持 `pe`、`elf`、`math`、`hash
 - `--yara-rules <SOURCE>`：内联 YARA 规则源码
 - `--yara-library` 或可重复的 `--yara-set <名称>`：分别使用全部已启用的规则集，或使用点名的已启用规则集。两个选项互斥。
 - `--pattern <PATTERN>`：轻量字面量或十六进制字节模式。
+
+使用规则输入（`--yara-file`、`--yara-rules` 或规则库，不支持 `--pattern`）时，还可配合以下可选参数：
+
+- `--yara-var <KEY=VALUE>`：可重复指定 YARA 外部全局变量（`define_global`），支持自动识别 `true`/`false` 布尔、十进制整数与字符串，或使用 `bool:`/`int:`/`str:` 前缀显式指定类型（例如 `--yara-var threshold=10 --yara-var env=str:123`）。
+- `--yara-tag <TAG[,TAG...]>`：按规则标签过滤命中（逗号分隔或重复指定，命中规则携带任一指定标签即保留，未匹配标签不占用命中上限）。
+
+命中规则携带的 `tags` 与 `meta`（含整数、浮点、布尔、字符串、非 UTF-8 字节的 `hex:...` 及重复键数组）会自动保留在结果的 `kernel_identity.yara_rule_metadata` 中（不影响既有 4 列／9 列结果表结构），同时支持 JSON 导出、MCP 响应与 TUI 行详情展示。相同源码／规则库清单与外部变量在同一进程内会通过有界 LRU 缓存复用编译产物。
 
 | 写法 | 含义 |
 | --- | --- |
@@ -622,7 +670,7 @@ zero yara remove signatures
 
 目录递归加载 `.yar` 与 `.yara`，跳过符号链接。单次编译最多读入 1024 个文件，单文件最大 16 MiB，总大小最大 64 MiB，目录深度和 `include` 嵌套各最多 16 层。规则库中的 `include` 先相对当前文件解析，再回退到规则集根目录（登记的是文件时，根目录为其父目录）。只允许根目录内的普通文件，拒绝绝对路径、盘符、UNC 路径、任何 `..` 路径组件、符号链接、多重硬链接和循环引用。被包含文件也计入限额与指纹。
 
-MCP 提供 `zero_yara_library_list`、`zero_yara_library_add`、`zero_yara_library_remove`、`zero_yara_library_set_enabled` 和 `zero_yara_library_check`。分析工具 `zero_analyze` 使用 `yara_library: true` 或 `yara_sets: ["endpoint", "signatures"]` 选择规则库输入。
+MCP 提供 `zero_yara_library_list`、`zero_yara_library_add`、`zero_yara_library_remove`、`zero_yara_library_set_enabled` 和 `zero_yara_library_check`。分析工具 `zero_analyze` 使用 `yara_library: true` 或 `yara_sets: ["endpoint", "signatures"]` 选择规则库输入，支持 `yara_vars`（键值对象，值为字符串／整数／布尔）和 `yara_tags`（字符串数组），`linux.vmayarascan` 与 `windows.vadyarascan` 同时接受 `pids` 多 PID 过滤，命中规则的标签与元信息通过 `kernel_identity.yara_rule_metadata` 返回。
 
 TUI 按 `4` 打开规则页管理本地规则库（`a` 导入、`Space` 启用／停用、`t` 校验当前、`T` 校验全部、`Delete` 二次确认移除且不删除源文件、`r` 刷新、`C` 复制详情、`d` 弹窗查看完整警告与编译错误）。在分析页对四个 YARA 扫描插件按 `P` 打开参数表单，可选择“不使用／全部已启用／指定规则集（多选）”，与搜索模式、规则文件、内联源码四选一；规则库为空或无启用项时可一键跳转规则页。规则集或源文件变化后，TUI 会在后台异步核对并标出旧规则结果，按 `Ctrl+R`／`R` 由引擎重新分析，来源变化诊断与基线提示可在 `v` 诊断详情中查看。
 
@@ -933,15 +981,17 @@ zero --offline analyze --image images/linux-sample-1.bin --symbols /path/to/exac
   --plugin linux.pscallstack --pids 2,3874 --unresolved --output callstack.json
 ```
 
-别名为 `linux.pscallstack`。`--pid` / `--pids` 对主任务 PID 先筛选，再枚举其线程，二者取并集。
+别名为 `linux.pscallstack`、`linux.callstack`。`--pid` / `--pids` 对主任务 PID 先筛选，再枚举其线程，二者取并集。
 输出 TID 是线程标识；TUI 提供 PID 列表及 unresolved 开关，MCP 使用相同参数。
 参数参与缓存身份，不会把隐藏未解析值的结果复用于包含未解析值的请求。
 
-该插件按固定 Volatility 参考算法，从保存的 SP 起，以 8 字节步长扫描至 stack + 16 KiB。
+在启用了 ORC 展开表的现代 Linux x86_64 内核（内核导出 `__start_orc_unwind` / `__start_orc_unwind_ip` 且 ISF 包含 `orc_entry` 与 `inactive_task_frame` 布局，兼容 Linux 4.14–6.3 ORC v1 与 6.4+ ORC v2）上，该插件优先使用有界 ORC 展开器从 `inactive_task_frame` 精确展开无 Frame Pointer 的内核调用栈，并在 `kernel_identity.pscallstack.unwind_method` 与各任务报告中显式标注 `orc`。当内核缺少 ORC 表/符号、为 ARM64 架构或单个任务在首帧无法通过 ORC 展开时，自动回退至固定 Volatility 参考算法（逐字栈扫描）并显式记录展开方式与回退诊断（单任务回退标记为部分结果，避免将启发式扫描伪装为完整展开）。
+
+回退栈扫描按固定 Volatility 参考算法，从保存的 SP 起，以 8 字节步长扫描至 stack + 16 KiB。
 原始零值不输出，Position 仍包含零值所在位置；最后一个未对齐栈字可跨过窗口末端，
-但必须完整可读。它报告候选栈值，不是帧指针、ORC 或 DWARF 展开，
+但必须完整可读。栈扫描模式报告候选栈值，不是帧指针、ORC 或 DWARF 展开，
 不能将每一行当成已确认的调用/返回关系。16 KiB 是参考窗口假设，未从内核配置证明实际
-THREAD_SIZE；结果完整性只针对捕获的固定窗口。当前仅支持 64 位小端内核。
+THREAD_SIZE；结果完整性只针对捕获的固定窗口。当前仅支持 64 位小端内核（支持 x86_64 4 级与 LA57 5 级页表）。
 
 使用运行时 core / module / BPF / ftrace 符号，按该顺序查询；相同起点的 core 别名使用首项，
 重叠 ELF 符号保留原表顺序。核心查询限定于 text/inittext；模块查询遵循固定参考的

@@ -55,6 +55,7 @@ pub(crate) fn analyze_with_yara(
         }
         let mut result = crate::yara::physical_results(image, request.plugin, spec, job)?;
         spec.annotate_library_result(&mut result, job)?;
+        image.apply_container_diagnostics(&mut result);
         if request.use_cache && !image.digest.is_empty() {
             store::save_any(
                 request.cache,
@@ -311,6 +312,7 @@ pub(crate) fn analyze_resolved(
         );
         result.diagnostics.extend(hiber.info.diagnostics.clone());
     }
+    image.apply_container_diagnostics(&mut result);
     job.check()?;
     if request.use_cache
         && !matches!(
