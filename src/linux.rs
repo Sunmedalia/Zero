@@ -20,6 +20,7 @@ mod bash;
 mod boottime;
 mod callstack;
 mod capabilities;
+mod containers;
 mod discover;
 mod elfs;
 mod engine;

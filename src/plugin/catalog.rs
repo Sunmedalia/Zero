@@ -52,6 +52,9 @@ catalog! {
     WinSkeletonKeyCheck, "windows.skeleton_key_check", "skeleton_key_check", Integrity,
         "定位 lsass cryptdll RC4-HMAC 结构并检测函数指针挂钩",
         ["PID", "Process", "Skeleton Key Found", "rc4HmacInitialize", "rc4HmacDecrypt"], [7, 20, 20, 18, 18];
+    WinLsass, "windows.lsass", "lsass", Integrity,
+        "离线分析 lsass.exe 登录会话、LSA 密钥、保护模式与凭据摘要（--reveal-secrets 完整解密）",
+        ["PID", "LogonID", "Session", "User", "Domain", "LogonType", "Package", "CredKind", "Credential", "Protection", "KeyStatus", "LogonTime"], [7, 18, 8, 18, 18, 16, 12, 14, 0, 22, 22, 20];
     WinTruecryptPassphrase, "windows.truecrypt.passphrase", "truecrypt.passphrase", Memory,
         "扫描 truecrypt.sys 数据段中的缓存口令",
         ["Offset", "Length", "Password"], [18, 8, 0];
@@ -490,6 +493,9 @@ catalog! {
     LinuxMountinfo, "linux.mountinfo.full", "mountinfo.full", Files,
         "按挂载命名空间去重列出完整 mountinfo（设备号、挂载选项、共享组、超级块选项）",
         ["MNT_NS_ID", "MOUNT_ID", "PARENT_ID", "MAJOR:MINOR", "ROOT", "MOUNT_POINT", "MOUNT_OPTIONS", "FIELDS", "FSTYPE", "MOUNT_SRC", "SB_OPTIONS"], [12, 8, 9, 11, 14, 0, 18, 12, 10, 18, 14];
+    LinuxContainers, "linux.containers", "containers", Process,
+        "解析命名空间、cgroup v1/v2、OverlayFS 容器上下文与隔离边界异常线索",
+        ["PID", "PPID", "Name", "Runtime", "ContainerID", "PodUID", "CgroupVersion", "CgroupPath", "Namespaces", "OverlayFS", "HighRiskCaps", "AnomalyClues"], [6, 6, 16, 12, 16, 16, 6, 0, 0, 0, 20, 0];
     LinuxPagecacheFiles, "linux.pagecache.files", "pagecache.files", Files,
         "列出页缓存 inode 完整元数据（挂载点、设备号、类型、权限、三组时间戳）；支持类型与路径筛选",
         ["SuperblockAddr", "MountPoint", "Device", "InodeNum", "InodeAddr", "FileType", "InodePages", "CachedPages", "FileMode", "AccessTime", "ModificationTime", "ChangeTime", "FilePath", "InodeSize"], [18, 16, 8, 10, 18, 6, 8, 8, 11, 26, 26, 26, 0, 10];

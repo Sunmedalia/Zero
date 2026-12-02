@@ -795,3 +795,31 @@ fn parameter_fields_8_through_16_accept_keyboard_input_and_paste() {
     assert!(app.dialog.is_none());
     assert!(app.analysis_options.unresolved);
 }
+
+#[test]
+fn lsass_reveal_secrets_and_containers_pid_parameters_work() {
+    let mut app = app();
+    app.select_plugin(Plugin::LinuxContainers);
+    assert_eq!(app.parameter_fields(false), vec![2, 6]);
+
+    app.windows = true;
+    app.select_plugin(Plugin::WinLsass);
+    assert_eq!(app.parameter_fields(false), vec![34, 2, 6]);
+    app.windows_parameters();
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::WindowsParameters { field: 34, .. })
+    ));
+    let before = app.request_key();
+    if let Some(Dialog::WindowsParameters { fields, .. }) = &mut app.dialog {
+        fields[34] = "true".into();
+    }
+    app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(app.dialog.is_none());
+    assert!(app.analysis_options.reveal_secrets);
+    assert_ne!(before, app.request_key());
+
+    // Switching to another plugin clears reveal_secrets by default.
+    app.select_plugin(Plugin::WinPslist);
+    assert!(!app.analysis_options.reveal_secrets);
+}

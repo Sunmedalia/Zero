@@ -39,8 +39,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-// Integrate pure-Rust yara-x engine, add physical yarascan, and add Rule/Component columns to VMA/VAD YARA scans.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-134");
+// Add linux.containers cloud-native container forensics and windows.lsass offline credential analysis with --reveal-secrets.
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

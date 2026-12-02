@@ -171,8 +171,8 @@ impl App {
     }
 }
 
-pub(super) const YARA_LIB_MODE_FIELD: usize = 34;
-pub(super) const YARA_LIB_GOTO_RULES_FIELD: usize = 35;
+pub(super) const YARA_LIB_MODE_FIELD: usize = 35;
+pub(super) const YARA_LIB_GOTO_RULES_FIELD: usize = 36;
 pub(super) const YARA_LIB_SET_FIELD_BASE: usize = 100;
 
 impl App {
@@ -188,6 +188,9 @@ impl App {
         let mut fields = Vec::new();
         if self.plugin == Plugin::WinTruecryptPassphrase {
             fields.push(22);
+        }
+        if self.plugin == Plugin::WinLsass {
+            fields.push(34);
         }
         if self.plugin == Plugin::WinStrings {
             fields.push(21);

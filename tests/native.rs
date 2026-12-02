@@ -3333,3 +3333,251 @@ fn kernel_module_cli_and_mcp_validate_selectors_before_image_access() -> Result<
     assert!(!dir.path().join("evidence").exists());
     Ok(())
 }
+
+#[test]
+fn containers_and_lsass_plugins_cli_mcp_and_gating_end_to_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    // 1. `zero plugins` lists both linux.containers and windows.lsass with 12 columns.
+    let plugins_out = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .arg("plugins")
+        .output()?;
+    assert!(plugins_out.status.success());
+    let catalog: serde_json::Value = serde_json::from_slice(&plugins_out.stdout)?;
+    let list = catalog["plugins"].as_array().unwrap();
+    let containers = list
+        .iter()
+        .find(|p| p["name"] == "linux.containers")
+        .expect("linux.containers registered");
+    assert_eq!(containers["os"], "linux");
+    assert_eq!(containers["columns"].as_array().unwrap().len(), 12);
+    let lsass = list
+        .iter()
+        .find(|p| p["name"] == "windows.lsass")
+        .expect("windows.lsass registered");
+    assert_eq!(lsass["os"], "windows");
+    assert_eq!(lsass["columns"].as_array().unwrap().len(), 12);
+
+    // 2. CLI rejects --reveal-secrets on non-windows.lsass plugins before opening image.
+    let bad_cli = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "analyze",
+            "--image",
+            "missing.raw",
+            "--plugin",
+            "windows.pslist",
+            "--reveal-secrets",
+            "--output",
+            "out.json",
+        ])
+        .output()?;
+    assert!(!bad_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_cli.stderr).contains("reveal-secrets"),
+        "{}",
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+
+    // 3. MCP exposes reveal_secrets on zero_analyze and rejects it on non-lsass plugins.
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        mcp_call(
+            2,
+            "zero_analyze",
+            json!({"image":"missing.raw","plugin":"windows.pslist","reveal_secrets":true,"offline":true}),
+        ),
+    ];
+    let input = requests
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<String>();
+    let replies = mcp_exchange(dir.path(), &input)?;
+    let analyze_tool = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "zero_analyze")
+        .unwrap();
+    assert_eq!(
+        analyze_tool["inputSchema"]["properties"]["reveal_secrets"]["type"],
+        "boolean"
+    );
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert!(
+        replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("reveal-secrets")
+    );
+
+    // 4. End-to-end synthetic Linux container analysis via CLI `zero analyze --plugin linux.containers`.
+    let (mut bytes, isf) = discoverable();
+    bytes.resize(0x20000, 0);
+    // Map VA 0xa000..0xe000 -> phys 0xa000..0xe000 in page table at 0x4000 (entries 10..14).
+    for page in 10..14usize {
+        put(&mut bytes, 0x4000 + page * 8, (page * 0x1000) as u64 | 3);
+    }
+    let mut data = isf.data.clone();
+    let ptr = |o| json!({"offset": o, "type": {"kind": "pointer"}});
+    let u32f = |o| json!({"offset": o, "type": {"kind": "base", "name": "int"}});
+    let u64f = |o| json!({"offset": o, "type": {"kind": "base", "name": "u64"}});
+    data["base_types"]["u64"] = json!({"size": 8});
+    data["user_types"]["task_struct"]["size"] = json!(80);
+    data["user_types"]["task_struct"]["fields"]["nsproxy"] = ptr(48);
+    data["user_types"]["task_struct"]["fields"]["cgroups"] = ptr(56);
+    data["user_types"]["task_struct"]["fields"]["real_cred"] = ptr(64);
+    data["user_types"]["ns_common"] = json!({"size": 8, "fields": {"inum": u32f(0)}});
+    data["user_types"]["nsproxy"] = json!({
+        "size": 48,
+        "fields": {
+            "uts_ns": ptr(0),
+            "ipc_ns": ptr(8),
+            "mnt_ns": ptr(16),
+            "pid_ns_for_children": ptr(24),
+            "net_ns": ptr(32),
+            "cgroup_ns": ptr(40),
+        }
+    });
+    for name in [
+        "uts_namespace",
+        "ipc_namespace",
+        "mnt_namespace",
+        "pid_namespace",
+        "net",
+        "cgroup_namespace",
+    ] {
+        data["user_types"][name] = json!({
+            "size": 16,
+            "fields": {"ns": {"offset": 0, "type": {"kind": "struct", "name": "ns_common"}}}
+        });
+    }
+    data["user_types"]["css_set"] = json!({"size": 16, "fields": {"dfl_cgrp": ptr(0)}});
+    data["user_types"]["cgroup"] = json!({"size": 16, "fields": {"kn": ptr(0)}});
+    data["user_types"]["kernfs_node"] =
+        json!({"size": 16, "fields": {"parent": ptr(0), "name": ptr(8)}});
+    data["user_types"]["cred"] = json!({
+        "size": 16,
+        "fields": {"cap_permitted": u64f(0), "cap_effective": u64f(8)}
+    });
+    data["symbols"]["init_nsproxy"] = json!({"address": 0xa000});
+
+    // VA 0xa000..0xdfff is identity-mapped to phys 0xa000..0xdfff.
+    for (i, ns_va) in [0xa100u64, 0xa120, 0xa140, 0xa160, 0xa180, 0xa1a0]
+        .iter()
+        .enumerate()
+    {
+        put(&mut bytes, 0xa000 + i * 8, *ns_va);
+        bytes[*ns_va as usize..*ns_va as usize + 4]
+            .copy_from_slice(&(4_026_531_800u32 + i as u32).to_le_bytes());
+    }
+    // Container nsproxy at VA 0xa200: isolated mnt/uts/ipc/cgroup, shared HOST pid & net!
+    put(&mut bytes, 0xa200, 0xa300);
+    put(&mut bytes, 0xa208, 0xa320);
+    put(&mut bytes, 0xa210, 0xa340);
+    put(&mut bytes, 0xa218, 0xa160); // host pid_ns!
+    put(&mut bytes, 0xa220, 0xa180); // host net_ns!
+    put(&mut bytes, 0xa228, 0xa360);
+    for (i, ns_va) in [0xa300usize, 0xa320, 0xa340, 0xa360].iter().enumerate() {
+        bytes[*ns_va..*ns_va + 4].copy_from_slice(&(4_026_532_900u32 + i as u32).to_le_bytes());
+    }
+    // Host cgroup "/" at VA 0xa400, container cgroup "/system.slice/docker-<64hex>.scope" at VA 0xa500.
+    put(&mut bytes, 0xa400, 0xa420); // host css_set.dfl_cgrp
+    put(&mut bytes, 0xa420, 0xa440); // host cgroup.kn
+    put(&mut bytes, 0xa440, 0); // root kn parent=0
+    put(&mut bytes, 0xa448, 0xa460);
+    put(&mut bytes, 0xa500, 0xa520); // container css_set.dfl_cgrp
+    put(&mut bytes, 0xa520, 0xa540); // container cgroup.kn -> leaf
+    put(&mut bytes, 0xa540, 0xa560); // leaf.parent -> system.slice
+    put(&mut bytes, 0xa548, 0xa600);
+    let leaf = b"docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope\0";
+    bytes[0xa600..0xa600 + leaf.len()].copy_from_slice(leaf);
+    put(&mut bytes, 0xa560, 0xa440); // system.slice.parent -> root
+    put(&mut bytes, 0xa568, 0xa680);
+    bytes[0xa680..0xa680 + 13].copy_from_slice(b"system.slice\0");
+    // Host cred (VA 0xa700: 0 caps) vs container cred (VA 0xa720: CAP_SYS_ADMIN).
+    put(&mut bytes, 0xa720, 1u64 << 21);
+    put(&mut bytes, 0xa728, 1u64 << 21);
+    // Attach to PID 1 (phys 0x8300) and PID 2 (phys 0x8400).
+    put(&mut bytes, 0x8300 + 48, 0xa000);
+    put(&mut bytes, 0x8300 + 56, 0xa400);
+    put(&mut bytes, 0x8300 + 64, 0xa700);
+    put(&mut bytes, 0x8400 + 48, 0xa200);
+    put(&mut bytes, 0x8400 + 56, 0xa500);
+    put(&mut bytes, 0x8400 + 64, 0xa720);
+
+    let img_path = dir.path().join("containers.raw");
+    let isf_path = dir.path().join("containers.json");
+    let out_path = dir.path().join("containers-out.json");
+    fs::write(&img_path, &bytes)?;
+    fs::write(&isf_path, serde_json::to_vec(&data)?)?;
+
+    // CLI runs and exports partial result (since synthetic ISF intentionally omits mount tables).
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "analyze",
+            "--image",
+            img_path.to_str().unwrap(),
+            "--symbols",
+            isf_path.to_str().unwrap(),
+            "--plugin",
+            "linux.containers",
+            "--output",
+            out_path.to_str().unwrap(),
+        ])
+        .output()?;
+    // Missing mount fields mark result partial -> exported to out_path with explicit diagnostic!
+    assert!(!cli.status.success());
+    assert!(
+        out_path.exists(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let exported: serde_json::Value = serde_json::from_slice(&fs::read(&out_path)?)?;
+    assert_eq!(exported["complete"], false);
+    assert_eq!(exported["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(exported["rows"][1][3], "docker");
+    assert_eq!(
+        exported["rows"][1][4],
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    let clues = exported["rows"][1][11].as_str().unwrap();
+    assert!(clues.contains("SHARED_HOST_PID_NS"), "{clues}");
+    assert!(clues.contains("SHARED_HOST_NET_NS"), "{clues}");
+    assert!(
+        clues.contains("NON_ROOT_NS_HIGH_RISK_CAPS(sys_admin)"),
+        "{clues}"
+    );
+    assert_eq!(
+        exported["kernel_identity"]["containers"]["container_count"],
+        1
+    );
+
+    // 5. MCP `zero_analyze` runs linux.containers with `pids: [2]` end-to-end.
+    let mcp_req = format!(
+        "{}\n",
+        mcp_call(
+            3,
+            "zero_analyze",
+            json!({
+                "image": img_path,
+                "symbols": isf_path,
+                "plugin": "linux.containers",
+                "pids": [2],
+                "offline": true
+            }),
+        )
+    );
+    let mcp_out = mcp_exchange(dir.path(), &mcp_req)?;
+    assert_ne!(mcp_out[0]["result"]["isError"], true, "{}", mcp_out[0]);
+    let body: serde_json::Value =
+        serde_json::from_str(mcp_out[0]["result"]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(body["rows"][0][0], "2");
+    assert_eq!(body["rows"][0][3], "docker");
+    Ok(())
+}

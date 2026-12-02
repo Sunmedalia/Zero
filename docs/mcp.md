@@ -58,3 +58,5 @@ cargo test --locked --test native mcp_
 （`kernel` 或 `processes`）及 `module`（模块文件名），另提供 `symbol_names`
 字符串数组或 `addresses` 字符串数组。地址字符串支持十进制和 `0x`，避免 JSON
 数值丢失 64 位精度。列表最多 4096 项；两者同时提供时名称优先。
+
+`zero_analyze` 的 `linux.containers` 支持 `pid` / `pids` 筛选进程并返回容器命名空间、cgroup v1/v2、OverlayFS 与待复核逃逸线索（容器聚合摘要位于 `kernel_identity.containers.by_container`）。`windows.lsass` 默认返回脱敏摘要视图；传入 `reveal_secrets: true`（仅允许用于 `windows.lsass`）可显式输出完整解密凭据。

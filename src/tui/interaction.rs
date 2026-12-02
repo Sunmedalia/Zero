@@ -130,6 +130,7 @@ impl App {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
                 self.analysis_options.yara_rules.clone().unwrap_or_default(),
+                self.analysis_options.reveal_secrets.to_string(),
             ]),
             field: if matches!(
                 self.plugin,
@@ -138,6 +139,8 @@ impl App {
                     | Plugin::WinSkeletonKeyCheck
             ) {
                 6
+            } else if self.plugin == Plugin::WinLsass {
+                34
             } else if self.plugin == Plugin::WinTruecryptPassphrase {
                 22
             } else if self.plugin == Plugin::WinStrings {

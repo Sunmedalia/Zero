@@ -1296,6 +1296,9 @@ impl App {
             self.analysis_options.hive = None;
             self.analysis_options.key.clear();
         }
+        if plugin != Plugin::WinLsass {
+            self.analysis_options.reveal_secrets = false;
+        }
         if !plugin.accepts_pid_list() && !plugin.descriptor().columns.contains(&"PID") {
             self.analysis_options.pid = None;
         }

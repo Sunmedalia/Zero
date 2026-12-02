@@ -1284,3 +1284,40 @@ DriverIrp／DriverModule 的驱动候选与参考共享池约束恢复；DriverS
 有八个可读字节，即使是 x86 指针。值为零或严格大于内核门槛才保留。
 不可读的雕刻候选会被拒绝并计入覆盖元数据；名称和处理函数的缺页诊断
 仍独立保留。
+
+### Linux 云原生容器上下文与隔离异常线索（`linux.containers`）
+
+`linux.containers`（别名 `containers`）通过精确 ISF 读取进程 `task_struct.nsproxy` 的六个命名空间 inode（`mnt_ns`、`pid_ns_for_children`/`pid_ns`、`net_ns`、`uts_ns`、`ipc_ns`、`cgroup_ns`）、`task_struct.cgroups`（cgroup v1/v2 `kernfs_node` 与旧版 `dentry` 路径）、OverlayFS 挂载（`merged`/`upperdir`/`workdir`/`lowerdir`）及能力集合，识别 Docker、containerd、CRI-O、Podman、LXC 与 Kubernetes Pod UID / Container ID。支持 `--pid` / `--pids`（二者取并集）筛选目标进程。
+
+```sh
+zero --offline analyze --image memory.raw --symbols /path/to/exact.json.xz \
+  --plugin linux.containers --output containers.json
+```
+
+输出 12 列：`PID`、`PPID`、`Name`、`Runtime`、`ContainerID`、`PodUID`、`CgroupVersion`、`CgroupPath`、`Namespaces`（与宿主机基线不同的命名空间后标 `*`）、`OverlayFS`、`HighRiskCaps`、`AnomalyClues`。按容器维度聚合的摘要（成员 PID、进程名、主机名、K8s 环境变量线索、OverlayFS 路径与异常线索汇总）保存在 `kernel_identity.containers.by_container`。
+
+交叉检测以下待复核结构线索（均以 `待复核线索:` 标注，不构成恶意或逃逸定论）：
+
+- `SHARED_HOST_PID_NS` / `SHARED_HOST_NET_NS` / `SHARED_HOST_MNT_NS` / `SHARED_HOST_IPC_NS`：位于容器 cgroup 内但与宿主机基线共享对应命名空间；
+- `NON_ROOT_NS_HIGH_RISK_CAPS(...)` 与 `PRIVILEGED_CONTAINER_CAPS`：非初始命名空间或容器进程持有高危能力位（如 `sys_admin`、`sys_module`、`sys_rawio`、`sys_ptrace`、`dac_read_search`、`bpf`、`perfmon`、`net_admin`、`checkpoint_restore`）；
+- `HOST_ROOT_MOUNT_VISIBLE(...)` / `SENSITIVE_HOST_MOUNT(...)`：非初始挂载命名空间内可见可写宿主机根挂载或运行时套接字（如 `docker.sock`、`containerd.sock`、`crio.sock`、`/host`），并避免对正常单文件绑定（如 `/etc/hosts`）误报。
+
+缺页、缺失 `cgroup_ns`/`cgroups`/`ovl_fs` 字段或无法建立宿主机基线时均保留明确 partial 诊断，不完整视图不能证明无异常。
+
+### Windows 离线 LSASS 凭据与密钥结构取证（`windows.lsass`）
+
+`windows.lsass`（别名 `windows.lsass.Lsass`）定位活动 `lsass.exe` 进程及其核心安全模块（`lsasrv.dll`、`wdigest.dll`、`kerberos.dll`、`tspkg.dll`、`dpapisrv.dll`），检查 `_EPROCESS.Protection`（PPL 保护级别与签名者）、Credential Guard（`LsaIso.exe` 与 MSV `isIso` 隔离标记）以及模块换页驻留状态。
+
+结构偏移严格来自声明式版本/架构布局表（`src/windows/lsass_layouts.json`，覆盖 NT6+ Vista/2008 至 Windows 11/Server 2025 x86/x64），按精确 OS build、架构与模块 PE/PDB 身份校验；未知构建或未声明架构（如 Server 2003、ARM64）明确报不支持，绝不猜测偏移。模块全局符号（`LogonSessionList`、`LogonSessionListCount`、`InitializationVector`、`h3DesKey`、`hAesKey`、`l_LogSessList`、`KerbLogonSessionList`、`TSGlobalCredTable`、`g_MasterKeyCacheList`）通过精确模块 PDB/ISF 解析，复用内置 AES-CFB128 与 3DES-CBC 引擎解密 LSA 保护内存块。
+
+```sh
+# 默认脱敏/摘要取证视图（不暴露原始哈希、口令与 MasterKey）
+zero --offline analyze --image memory.raw --symbols /path/to/ntkrnlmp.json \
+  --plugin windows.lsass --output lsass-summary.json
+
+# 显式输出完整解密凭据（CLI: --reveal-secrets；MCP: reveal_secrets: true；TUI 参数框）
+zero --offline analyze --image memory.raw --symbols /path/to/ntkrnlmp.json \
+  --plugin windows.lsass --reveal-secrets --output lsass-full.json
+```
+
+输出 12 列：`PID`、`LogonID`、`Session`、`User`、`Domain`、`LogonType`、`Package`（`MSV` / `WDigest` / `Kerberos` / `TSPkg` / `DPAPI`）、`CredKind`、`Credential`、`Protection`、`KeyStatus`、`LogonTime`。模块清单、保护状态与换页统计记录在 `kernel_identity.lsass`。该插件不将结果写入磁盘分析缓存，缺页或缺少精确模块符号时保留已恢复会话与明确 partial 诊断；当前所有构建配置为合成验证（`synthetic`），真实镜像结果请结合诊断核查。

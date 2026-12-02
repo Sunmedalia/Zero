@@ -179,7 +179,7 @@ pub(crate) fn analyze_resolved(
             &image.digest,
             &isf.digest,
             &format!(
-                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:maxsize={:?}",
+                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:maxsize={:?}:reveal={}",
                 request.plugin.name(),
                 options.pid,
                 options.hive,
@@ -194,7 +194,8 @@ pub(crate) fn analyze_resolved(
                 options.pattern.as_deref().unwrap_or_default(),
                 yara_cache_id,
                 options.pids,
-                options.maxsize
+                options.maxsize,
+                options.reveal_secrets
             ),
         )
     };
@@ -208,6 +209,7 @@ pub(crate) fn analyze_resolved(
                 | Plugin::WinDebugRegisters
                 | Plugin::WinUnhookedSystemCalls
                 | Plugin::WinSkeletonKeyCheck
+                | Plugin::WinLsass
                 | Plugin::WinTruecryptPassphrase
                 | Plugin::WinStrings
                 | Plugin::WinDirectSystemCalls
@@ -262,6 +264,8 @@ pub(crate) fn analyze_resolved(
         engine.unhooked_system_calls(Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinSkeletonKeyCheck {
         engine.skeleton_key(Some((request.cache, request.network)), job)?
+    } else if request.plugin == Plugin::WinLsass {
+        engine.lsass(options, Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinPESymbols {
         engine.pe_symbols(options, Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinDriverIrp {
@@ -313,6 +317,7 @@ pub(crate) fn analyze_resolved(
                 | Plugin::WinDebugRegisters
                 | Plugin::WinUnhookedSystemCalls
                 | Plugin::WinSkeletonKeyCheck
+                | Plugin::WinLsass
                 | Plugin::WinTruecryptPassphrase
                 | Plugin::WinStrings
                 | Plugin::WinDirectSystemCalls

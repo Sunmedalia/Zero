@@ -159,6 +159,12 @@ impl App {
                         } else {
                             None
                         },
+                        reveal_secrets: self.plugin == Plugin::WinLsass
+                            && fields
+                                .at(34)?
+                                .trim()
+                                .parse::<bool>()
+                                .context("完整解密 LSASS 凭据应为 true/false")?,
                         pe: if self.plugin == Plugin::WinPESymbols {
                             let pe = crate::analysis::PEQuery {
                                 source: Some(

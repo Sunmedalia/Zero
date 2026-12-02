@@ -109,6 +109,13 @@ struct Cli {
         allow_hyphen_values = true
     )]
     min_length: Option<i64>,
+    /// Output full decrypted LSASS credentials instead of redacted summaries (windows.lsass).
+    #[arg(
+        help_heading = "Windows plugins",
+        long = "reveal-secrets",
+        global = true
+    )]
+    reveal_secrets: bool,
     /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VadRegExScan / VadWalk / PsCallStack / PebMasquerade (comma-separated or repeated).
     #[arg(
         help_heading = "Process selection",
@@ -1077,6 +1084,7 @@ impl Cli {
             yara_library: None,
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
+            reveal_secrets: self.reveal_secrets,
             pids: self.pids.clone(),
             maxsize: self.maxsize,
             unresolved: self.unresolved,
@@ -1440,5 +1448,50 @@ mod cli_tests {
             .unwrap();
             assert!(matches!(cli.command, Some(Command::Dump { mode: m, .. }) if m == expected));
         }
+    }
+    #[test]
+    fn cli_parses_containers_pids_and_lsass_reveal_secrets() {
+        let containers = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "linux.raw",
+            "--plugin",
+            "linux.containers",
+            "--pids",
+            "1,42",
+            "--output",
+            "containers.json",
+        ])
+        .unwrap();
+        assert_eq!(containers.pids, [1, 42]);
+        assert!(matches!(
+            containers.command,
+            Some(Command::Analyze {
+                plugin: Plugin::LinuxContainers,
+                ..
+            })
+        ));
+        let lsass = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "win.raw",
+            "--plugin",
+            "windows.lsass",
+            "--reveal-secrets",
+            "--output",
+            "lsass.json",
+        ])
+        .unwrap();
+        assert!(lsass.reveal_secrets);
+        assert!(lsass.analysis_options().reveal_secrets);
+        assert!(matches!(
+            lsass.command,
+            Some(Command::Analyze {
+                plugin: Plugin::WinLsass,
+                ..
+            })
+        ));
     }
 }

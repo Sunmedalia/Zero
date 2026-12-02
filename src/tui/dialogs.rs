@@ -265,6 +265,7 @@ impl App {
                         "路径关键词过滤（可选）",
                         "YARA 规则文件或目录（.yar/.yara；可选）",
                         "内联 YARA 规则源码（可选）",
+                        "完整解密 LSASS 凭据 true / false",
                     ];
                     let mut lines = vec![Line::raw(if self.windows {
                         "Ctrl+T 展开／收起 Windows 高级配置"
