@@ -231,6 +231,48 @@ pub fn configured_servers(explicit: &[String]) -> Result<Vec<String>> {
     parse_server_urls(explicit, env_value.as_deref())
 }
 
+fn has_any_cached_debuginfo(cache: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(cache.join("symbols/build/debuginfod")) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().join("debuginfo").is_file())
+}
+
+/// Validate debuginfod parameters before expensive image hashing or Build ID scanning.
+///
+/// Rejects malformed or non-HTTPS URLs immediately, normalizes an explicit Build ID
+/// when provided, and in online mode fails fast when no server is configured unless
+/// a matching local debuginfod cache artifact already exists.
+pub fn validate_request(
+    explicit_build_id: Option<&str>,
+    debuginfod_urls: &[String],
+    cache: &Path,
+    network: bool,
+) -> Result<(Option<String>, Vec<String>)> {
+    let normalized_id = explicit_build_id
+        .map(build_id::normalize_build_id)
+        .transpose()?;
+    let servers = configured_servers(debuginfod_urls)?;
+    if network && servers.is_empty() {
+        let has_cached = match &normalized_id {
+            Some(id) => cache
+                .join("symbols/build/debuginfod")
+                .join(id)
+                .join("debuginfo")
+                .is_file(),
+            None => has_any_cached_debuginfo(cache),
+        };
+        ensure!(
+            has_cached,
+            "未配置 debuginfod 服务器；请通过 --debuginfod-url 指定 HTTPS 地址，或设置 DEBUGINFOD_URLS 环境变量白名单（如 {}）",
+            OFFICIAL_SERVERS.join(" ")
+        );
+    }
+    Ok((normalized_id, servers))
+}
+
 pub fn debuginfo_endpoint(server_base: &str, build_id: &str) -> Result<String> {
     let base = validate_server_url(server_base)?;
     let id = build_id::normalize_build_id(build_id)?;
@@ -611,5 +653,63 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err:#}");
+    }
+
+    #[test]
+    fn validate_request_fails_fast_on_bad_url_bad_build_id_and_empty_online_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = validate_request(
+            None,
+            &["http://debuginfod.debian.net".into()],
+            dir.path(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("HTTPS"), "{err:#}");
+
+        let err =
+            validate_request(None, &["https://127.0.0.1".into()], dir.path(), false).unwrap_err();
+        assert!(err.to_string().contains("回环"), "{err:#}");
+
+        let err = validate_request(
+            Some("0000000000000000000000000000000000000000"),
+            &["https://debuginfod.debian.net".into()],
+            dir.path(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("全为零"), "{err:#}");
+
+        // Valid URL + explicit Build ID normalizes cleanly.
+        let (id, servers) = validate_request(
+            Some("AABBCCDD01020304"),
+            &["https://debuginfod.debian.net/".into()],
+            dir.path(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(id.as_deref(), Some("aabbccdd01020304"));
+        assert_eq!(servers, vec!["https://debuginfod.debian.net"]);
+
+        // Online mode with no servers fails early when cache is empty, unless a cached ELF exists.
+        if std::env::var_os("DEBUGINFOD_URLS").is_none() {
+            let err =
+                validate_request(Some("aabbccdd01020304"), &[], dir.path(), true).unwrap_err();
+            assert!(
+                err.to_string().contains("未配置 debuginfod 服务器"),
+                "{err:#}"
+            );
+
+            let cached = dir.path().join("symbols/build/debuginfod/aabbccdd01020304");
+            fs::create_dir_all(&cached).unwrap();
+            fs::write(cached.join("debuginfo"), b"placeholder").unwrap();
+            let (id, servers) =
+                validate_request(Some("aabbccdd01020304"), &[], dir.path(), true).unwrap();
+            assert_eq!(id.as_deref(), Some("aabbccdd01020304"));
+            assert!(servers.is_empty());
+            let (id_none, servers_none) = validate_request(None, &[], dir.path(), true).unwrap();
+            assert_eq!(id_none, None);
+            assert!(servers_none.is_empty());
+        }
     }
 }

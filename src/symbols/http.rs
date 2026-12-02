@@ -57,7 +57,7 @@ fn is_tls_failure(error: &anyhow::Error) -> bool {
 }
 fn attempt(request: &Request<'_>, roots: RootCerts, file: &File, job: &Job) -> Result<Response> {
     job.check()?;
-    let agent = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .https_only(request.https_only)
         .http_status_as_error(false)
         // shutdown interrupts established sockets, including TLS/proxy setup.
@@ -66,9 +66,13 @@ fn attempt(request: &Request<'_>, roots: RootCerts, file: &File, job: &Job) -> R
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(request.timeout))
         .user_agent(concat!("zero/", env!("CARGO_PKG_VERSION")))
-        .tls_config(TlsConfig::builder().root_certs(roots).build())
-        .build()
-        .new_agent();
+        .tls_config(TlsConfig::builder().root_certs(roots).build());
+    if !request.https_only {
+        // Plain-HTTP requests are strictly for local loopback test servers and
+        // must not be diverted through ambient HTTP(S)_PROXY settings.
+        builder = builder.proxy(None);
+    }
+    let agent = builder.build().new_agent();
     let worker_agent = agent.clone();
     let worker_job = job.clone();
     let file = file.try_clone()?;
