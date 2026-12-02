@@ -339,82 +339,92 @@ impl Linux<'_> {
             && self.isf.field("net_device", "dev_list").is_ok()
             && (self.isf.field("net_device", "nf_hooks_ingress").is_ok()
                 || self.isf.field("net_device", "nf_hooks_egress").is_ok());
-        if has_netdev_hooks && let Ok(namespaces) = self.net_namespaces(job) {
+        if has_netdev_hooks {
             supported = true;
-            let dev_list_off = self.isf.offset("net_device", "dev_list")?;
-            let has_name = self.isf.field("net_device", "name").is_ok();
-            let name_len = self.isf.size("net_device", "name").unwrap_or(16).min(128);
-            for namespace in namespaces {
-                job.check()?;
-                let head = match self.field_address(namespace, "net", "dev_base_head") {
-                    Ok(h) => h,
-                    Err(e) => {
-                        partial(r, format!("netns {namespace:#x} dev_base_head"), e);
-                        continue;
-                    }
-                };
-                let devices = match self.list_objects(head, dev_list_off, job) {
-                    Ok(devs) => devs,
-                    Err(e) => {
-                        partial(r, format!("netns {namespace:#x} dev_base_head"), e);
-                        continue;
-                    }
-                };
-                for dev in devices {
-                    job.check()?;
-                    let iface = if has_name {
-                        self.field_address(dev, "net_device", "name")
-                            .and_then(|addr| self.kernel_text(addr, name_len))
-                            .unwrap_or_else(|_| hex(dev))
-                    } else {
-                        hex(dev)
-                    };
-                    for (field, dir) in [
-                        ("nf_hooks_ingress", "INGRESS"),
-                        ("nf_hooks_egress", "EGRESS"),
-                    ] {
-                        let Ok(meta) = self.isf.field("net_device", field) else {
-                            continue;
-                        };
-                        let chain = isf_type_chain(&meta["type"]);
-                        let Ok(slot) = self.field_address(dev, "net_device", field) else {
-                            continue;
-                        };
-                        let read = match chain
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .as_slice()
-                        {
-                            ["list_head"] => self.read_nf_hook_list(slot, job),
-                            ["pointer", "nf_hook_entry"] => self
-                                .vm
-                                .uint(slot, 8)
-                                .and_then(|p| self.read_nf_hook_entry_slist(p, job)),
-                            ["pointer", "nf_hook_entries"] => self
-                                .vm
-                                .uint(slot, 8)
-                                .and_then(|p| self.read_nf_hook_entries(p, job)),
-                            _ => continue,
-                        };
-                        match read {
-                            Ok(entries) => {
-                                for (handler, priority) in entries {
-                                    push(
-                                        r,
-                                        hex(namespace),
-                                        5,
-                                        format!("{dir}({iface})"),
-                                        priority,
-                                        handler,
-                                    );
-                                }
-                            }
+            match self.net_namespaces(job) {
+                Ok(namespaces) => {
+                    let dev_list_off = self.isf.offset("net_device", "dev_list")?;
+                    let has_name = self.isf.field("net_device", "name").is_ok();
+                    let name_len = self.isf.size("net_device", "name").unwrap_or(16).min(128);
+                    for namespace in namespaces {
+                        job.check()?;
+                        let head = match self.field_address(namespace, "net", "dev_base_head") {
+                            Ok(h) => h,
                             Err(e) => {
-                                partial(r, format!("netns {namespace:#x} {iface} {field}"), e)
+                                partial(r, format!("netns {namespace:#x} dev_base_head"), e);
+                                continue;
+                            }
+                        };
+                        let devices = match self.list_objects(head, dev_list_off, job) {
+                            Ok(devs) => devs,
+                            Err(e) => {
+                                partial(r, format!("netns {namespace:#x} dev_base_head"), e);
+                                continue;
+                            }
+                        };
+                        for dev in devices {
+                            job.check()?;
+                            let iface = if has_name {
+                                self.field_address(dev, "net_device", "name")
+                                    .and_then(|addr| self.kernel_text(addr, name_len))
+                                    .unwrap_or_else(|_| hex(dev))
+                            } else {
+                                hex(dev)
+                            };
+                            for (field, dir) in [
+                                ("nf_hooks_ingress", "INGRESS"),
+                                ("nf_hooks_egress", "EGRESS"),
+                            ] {
+                                let Ok(meta) = self.isf.field("net_device", field) else {
+                                    continue;
+                                };
+                                let chain = isf_type_chain(&meta["type"]);
+                                let Ok(slot) = self.field_address(dev, "net_device", field) else {
+                                    continue;
+                                };
+                                let read = match chain
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>()
+                                    .as_slice()
+                                {
+                                    ["list_head"] => self.read_nf_hook_list(slot, job),
+                                    ["pointer", "nf_hook_entry"] => self
+                                        .vm
+                                        .uint(slot, 8)
+                                        .and_then(|p| self.read_nf_hook_entry_slist(p, job)),
+                                    ["pointer", "nf_hook_entries"] => self
+                                        .vm
+                                        .uint(slot, 8)
+                                        .and_then(|p| self.read_nf_hook_entries(p, job)),
+                                    _ => continue,
+                                };
+                                match read {
+                                    Ok(entries) => {
+                                        for (handler, priority) in entries {
+                                            push(
+                                                r,
+                                                hex(namespace),
+                                                5,
+                                                format!("{dir}({iface})"),
+                                                priority,
+                                                handler,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => partial(
+                                        r,
+                                        format!("netns {namespace:#x} {iface} {field}"),
+                                        e,
+                                    ),
+                                }
                             }
                         }
                     }
+                }
+                Err(e) => {
+                    job.check()?;
+                    partial(r, "netdev net_namespaces", e);
                 }
             }
         }
@@ -640,7 +650,9 @@ impl Linux<'_> {
             self.isf.field("perf_event", "pmu").is_ok() && self.isf.field("pmu", "name").is_ok();
         let has_prog = self.isf.field("perf_event", "prog").is_ok();
         let has_threads = self.isf.field("task_struct", "thread_group").is_ok()
-            && self.isf.field("task_struct", "group_leader").is_ok();
+            || (self.isf.field("task_struct", "signal").is_ok()
+                && self.isf.field("signal_struct", "thread_head").is_ok()
+                && self.isf.field("task_struct", "thread_node").is_ok());
         let mut seen_tasks = HashSet::new();
         let mut all_tasks: Vec<(u64, String, String)> = Vec::new();
         for task in leaders {
@@ -1161,5 +1173,107 @@ mod tests {
         assert_eq!(r.rows[0][9], "kprobe");
         assert_eq!(r.rows[0][10], "bpf_prog_1234_hide_p");
         assert_eq!(r.rows[0][11], hex(0x36200));
+    }
+
+    #[test]
+    fn perf_events_walks_linux_6_7_signal_thread_head_worker_threads() {
+        let (mut b, mut isf) = kernel();
+        // Linux 6.7+ 布局：无 task_struct.thread_group，改用 signal->thread_head + task_struct.thread_node。
+        let task = &mut isf.data["user_types"]["task_struct"];
+        task["size"] = json!(208);
+        task["fields"]["perf_event_list"] =
+            json!({"offset":160,"type":{"kind":"struct","name":"list_head"}});
+        task["fields"]["signal"] = u64_field(176);
+        task["fields"]["thread_node"] =
+            json!({"offset":184,"type":{"kind":"struct","name":"list_head"}});
+        isf.data["user_types"]["signal_struct"] = json!({"size":16,"fields":{
+            "thread_head":{"offset":0,"type":{"kind":"struct","name":"list_head"}},
+        }});
+        isf.data["user_types"]["perf_event"] = json!({"size":64,"fields":{
+            "owner_entry":{"offset":0,"type":{"kind":"struct","name":"list_head"}},
+            "attr":{"offset":16,"type":{"kind":"struct","name":"perf_event_attr"}},
+            "overflow_handler":u64_field(40),
+            "pmu":u64_field(48),
+            "prog":u64_field(56),
+        }});
+        isf.data["user_types"]["perf_event_attr"] =
+            json!({"size":16,"fields":{"type":u64_field(0),"config":u64_field(8)}});
+        isf.data["user_types"]["pmu"] = json!({"size":8,"fields":{"name":u64_field(0)}});
+
+        // init (0xa000) -> signal @ 0x35000 -> thread_head 包含 leader(0xa000) 与 worker(0xa200)
+        // kth (0xa100) -> signal @ 0x35100 -> thread_head 仅含 kth(0xa100)
+        put(&mut b, 0xa0a0, 0xa0a0);
+        put(&mut b, 0xa0a8, 0xa0a0);
+        put(&mut b, 0xa1a0, 0xa1a0);
+        put(&mut b, 0xa1a8, 0xa1a0);
+        put(&mut b, 0xa0b0, 0x35000);
+        put(&mut b, 0xa1b0, 0x35100);
+        // init signal thread_head (0x35000) <-> init.thread_node (0xa0b8) <-> worker.thread_node (0xa2b8)
+        put(&mut b, 0x35000, 0xa0b8);
+        put(&mut b, 0x35008, 0xa2b8);
+        put(&mut b, 0xa0b8, 0xa2b8);
+        put(&mut b, 0xa0c0, 0x35000);
+        put(&mut b, 0xa2b8, 0x35000);
+        put(&mut b, 0xa2c0, 0xa0b8);
+        // kth signal thread_head (0x35100) <-> kth.thread_node (0xa1b8)
+        put(&mut b, 0x35100, 0xa1b8);
+        put(&mut b, 0x35108, 0xa1b8);
+        put(&mut b, 0xa1b8, 0x35100);
+        put(&mut b, 0xa1c0, 0x35100);
+
+        // worker task @ 0xa200
+        put(&mut b, 0xa210, 77);
+        put(&mut b, 0xa218, 1);
+        b[0xa228..0xa22f].copy_from_slice(b"worker6");
+        put(&mut b, 0xa2a0, 0x36000);
+        put(&mut b, 0xa2a8, 0x36000);
+        put(&mut b, 0x36000, 0xa2a0);
+        put(&mut b, 0x36008, 0xa2a0);
+        put(&mut b, 0x36010, 2);
+        put(&mut b, 0x36018, 0x5);
+        put(&mut b, 0x36028, 0x18010);
+        put(&mut b, 0x36030, 0x36100);
+        put(&mut b, 0x36100, 0x36120);
+        b[0x36120..0x3612a].copy_from_slice(b"tracepoint");
+
+        let im = image(&b);
+        let r = engine(&im, &isf)
+            .run(Plugin::PerfEvents, &Job::default())
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], "77");
+        assert_eq!(r.rows[0][1], "worker6");
+        assert_eq!(r.rows[0][9], "tracepoint");
+    }
+
+    #[test]
+    fn netfilter_netdev_propagates_net_namespaces_error_as_partial() {
+        let (mut b, mut isf) = kernel();
+        isf.data["symbols"]["net_namespace_list"] = json!({"address": 0x32000});
+        isf.data["user_types"]["net"] = json!({"size": 48, "fields": {
+            "list": {"offset": 0, "type": {"kind": "struct", "name": "list_head"}},
+            "dev_base_head": {"offset": 16, "type": {"kind": "struct", "name": "list_head"}},
+        }});
+        isf.data["user_types"]["net_device"] = json!({"size": 48, "fields": {
+            "dev_list": {"offset": 0, "type": {"kind": "struct", "name": "list_head"}},
+            "nf_hooks_ingress": {"offset": 32, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "nf_hook_entries"}}},
+        }});
+        // 破坏 net_namespace_list 的反向指针，确保错误不会被静默吞掉。
+        put(&mut b, 0x32000, 0x32000);
+        put(&mut b, 0x32008, 0xdeadbeef);
+
+        let im = image(&b);
+        let r = engine(&im, &isf)
+            .run(Plugin::Netfilter, &Job::default())
+            .unwrap();
+        assert!(!r.complete);
+        assert!(
+            r.diagnostics
+                .iter()
+                .any(|d| d.contains("netdev net_namespaces")),
+            "diagnostics={:?}",
+            r.diagnostics
+        );
     }
 }

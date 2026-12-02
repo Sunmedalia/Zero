@@ -252,7 +252,13 @@ pub(crate) fn analyze_resolved(
         return Ok(Outcome::Ready(r));
     }
     let mut result = if let Some(dump) = dump {
-        engine.run_dump(request.plugin, dump, options, job)?
+        engine.run_dump_with_resources(
+            request.plugin,
+            dump,
+            options,
+            Some((request.cache, request.network)),
+            job,
+        )?
     } else if request.plugin == Plugin::WinDebugRegisters {
         engine.debug_registers(Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinSuspendedThreads {

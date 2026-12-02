@@ -88,13 +88,14 @@ impl Windows<'_> {
             base_root
         } else {
             let mut probe = self.result(Plugin::WinPrintkey);
-            let cell =
-                self.registry_index_partial(hhive, base_root, key, job, &mut probe, false)?;
+            let res = self.registry_index_partial(hhive, base_root, key, job, &mut probe, false);
             if !probe.complete {
                 r.complete = false;
-                r.diagnostics.extend(probe.diagnostics);
+                for diag in probe.diagnostics {
+                    r.diagnostics.push(format!("hive {hive:#x}: {diag}"));
+                }
             }
-            cell
+            res?
         };
         if !recurse {
             self.emit_printkey_node(hive, hhive, key, root_cell, r, job)?;
@@ -1898,5 +1899,40 @@ mod ownership_tests {
             .unwrap();
         assert!(missing.complete, "{:?}", missing.diagnostics);
         assert!(missing.rows.is_empty());
+
+        // 4. Unreadable sibling during no-hive lookup must preserve partial diagnostics even when target key is missing.
+        // Mark Child's nk cell (cell 0x120 @ PA 0x11120) as unallocated (+88) so registry_index_partial records a sibling error.
+        let mut corrupt = b.clone();
+        corrupt[0x11120..0x11124].copy_from_slice(&88i32.to_le_bytes());
+        let img_corrupt = image(&corrupt);
+        let engine_corrupt = Windows {
+            vm: Memory::new(&img_corrupt, 0x5000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let partial_missing = engine_corrupt
+            .run(
+                Plugin::WinPrintkey,
+                &Options {
+                    hive: None,
+                    key: "DoesNotExist".into(),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(partial_missing.rows.is_empty());
+        assert!(
+            !partial_missing.complete,
+            "incomplete hive view must not claim complete absence"
+        );
+        assert!(
+            partial_missing
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(&hex(K + 0x3000)) && d.contains("registry sibling")),
+            "diagnostics={:?}",
+            partial_missing.diagnostics
+        );
     }
 }

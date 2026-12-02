@@ -17,40 +17,39 @@ const MAX_CONSOLE_ROWS: usize = 4096;
 const MAX_CONSOLE_ROW_LEN: usize = 2048;
 const MAX_CONSOLE_SCREEN_CHARS: usize = 65536;
 
-/// Volatility 3 `ROW._valid_dbcs` 字符单元属性校验。
-fn valid_dbcs(dbcs_attr: u8, text_attr_msb: u8) -> bool {
-    text_attr_msb == 0
-        && matches!(
-            dbcs_attr,
-            0x00 | 0x01
-                | 0x02
-                | 0x08
-                | 0x10
-                | 0x18
-                | 0x20
-                | 0x28
-                | 0x30
-                | 0x48
-                | 0x50
-                | 0x58
-                | 0x60
-                | 0x68
-                | 0x70
-                | 0x78
-                | 0x80
-                | 0x88
-                | 0x98
-                | 0xa0
-                | 0xa8
-                | 0xb8
-                | 0xc0
-                | 0xc8
-                | 0xd8
-                | 0xe0
-                | 0xe8
-                | 0xf0
-                | 0xf8
-        )
+/// 校验 `_CHAR_ROW_CELL.DbcsAttribute`（保留中文等非 Latin-1 UTF-16 字符，不再要求高字节为 0）。
+fn valid_dbcs(dbcs_attr: u8) -> bool {
+    matches!(
+        dbcs_attr,
+        0x00 | 0x01
+            | 0x02
+            | 0x08
+            | 0x10
+            | 0x18
+            | 0x20
+            | 0x28
+            | 0x30
+            | 0x48
+            | 0x50
+            | 0x58
+            | 0x60
+            | 0x68
+            | 0x70
+            | 0x78
+            | 0x80
+            | 0x88
+            | 0x98
+            | 0xa0
+            | 0xa8
+            | 0xb8
+            | 0xc0
+            | 0xc8
+            | 0xd8
+            | 0xe0
+            | 0xe8
+            | 0xf0
+            | 0xf8
+    )
 }
 
 fn read_signed_i16(vm: &Memory<'_>, address: u64) -> Result<i16> {
@@ -132,8 +131,9 @@ fn read_screen_buffer(
         let mut units = Vec::with_capacity(row_len);
         for cell in raw.chunks_exact(3) {
             let (lo, hi, dbcs) = (*cell.at(0)?, *cell.at(1)?, *cell.at(2)?);
-            if valid_dbcs(dbcs, hi) {
-                units.push(u16::from_le_bytes([lo, hi]));
+            let unit = u16::from_le_bytes([lo, hi]);
+            if unit != 0 && valid_dbcs(dbcs) {
+                units.push(unit);
             }
         }
         let mut line = String::from_utf16_lossy(&units);
@@ -839,7 +839,7 @@ mod tests {
         for (row_va, cells_va, len) in [
             (row0_va, cells0_va, 3i16),
             (row1_va, cells1_va, 7i16),
-            (row2_va, cells2_va, 6i16),
+            (row2_va, cells2_va, 8i16),
         ] {
             put(&mut b, pa(row_va + layout_19041.char_row), cells_va);
             let len_pa = pa(user_layout::signed_add(row_va, layout_19041.row_length).unwrap());
@@ -847,12 +847,12 @@ mod tests {
         }
         write_cells(&mut b, pa(cells0_va), "   ", false);
         write_cells(&mut b, pa(cells1_va), "C:\\>id", true); // 6 valid chars + 1 bad DBCS
-        write_cells(&mut b, pa(cells2_va), "admin ", false);
+        write_cells(&mut b, pa(cells2_va), "你好admin ", false);
 
         let img = image(&b);
         let vm = Memory::new(&img, 0x1000, &isf, None);
         let text = read_screen_text(&vm, console_va, &layout_19041, &Job::default()).unwrap();
-        assert_eq!(text, "C:\\>id\nadmin");
+        assert_eq!(text, "C:\\>id\n你好admin");
 
         // 2) Win11 22000: RowInline = true (stride 480, negative RowLength = -18, CharRow = 0)
         let (mut b2, isf2) = fixture();

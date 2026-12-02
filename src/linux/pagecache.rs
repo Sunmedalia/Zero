@@ -950,9 +950,9 @@ impl Linux<'_> {
                             {
                                 archive_issues.push((
                                     format!("RecoverFs archive inode {}", hex(*inode)),
-                                    "归档导出累计超过 256 MiB 上限，后续文件已跳过".into(),
+                                    "归档导出将超过 256 MiB 上限，已跳过该文件".into(),
                                 ));
-                                break;
+                                continue;
                             }
                             let mut entry_path = rel.clone();
                             let key = entry_path.to_string_lossy().into_owned();
@@ -1556,5 +1556,50 @@ mod tests {
         }
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1, b"TMPFS_TOKEN");
+
+        // 单个 > 256 MiB 稀疏文件跳过并记诊断，不能中断后续小文件的归档导出。
+        let mut b_oversize = b.clone();
+        // 把 ext4 inode (0x12000，排在前面) 的 i_size 设为 300 MiB，仍保留 1 个驻留页；不限 tmpfs_only。
+        put(&mut b_oversize, 0x12010, 300 * 1024 * 1024);
+        let img_over = image(&b_oversize);
+        let dir_over = tempfile::tempdir().unwrap();
+        let rec_over = engine(&img_over, &isf)
+            .linux_pagecache_recover_fs(
+                &Options {
+                    archive: true,
+                    ..Default::default()
+                },
+                Some(&DumpOptions {
+                    pid: 0,
+                    directory: dir_over.path().to_path_buf(),
+                    start: None,
+                    end: None,
+                }),
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(!rec_over.complete);
+        assert!(
+            rec_over
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("256 MiB") && d.contains(&hex(0x12000))),
+            "diagnostics={:?}",
+            rec_over.diagnostics
+        );
+        let over_meta = &rec_over.kernel_identity["recovered_archive"];
+        assert_eq!(over_meta["file"], "recovered_fs.tar.gz");
+        assert_eq!(over_meta["files"], 1);
+        let raw_over = std::fs::read(dir_over.path().join("recovered_fs.tar.gz")).unwrap();
+        let gz_over = flate2::read::GzDecoder::new(std::io::Cursor::new(raw_over));
+        let mut tar_over = tar::Archive::new(gz_over);
+        let mut over_entries = Vec::new();
+        for item in tar_over.entries().unwrap() {
+            let mut entry = item.unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            over_entries.push(data);
+        }
+        assert_eq!(over_entries, vec![b"TMPFS_TOKEN".to_vec()]);
     }
 }

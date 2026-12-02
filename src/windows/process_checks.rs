@@ -37,8 +37,8 @@ impl Windows<'_> {
                 if data == 0 && image == 0 {
                     reasons.push("NoSectionObjects");
                 }
-                seen_files.insert(file);
                 if !reasons.is_empty() {
+                    seen_files.insert(file);
                     let path = self
                         .field(file, "_FILE_OBJECT", "FileName")
                         .and_then(|name| self.vm.unicode(name))
@@ -344,5 +344,89 @@ mod tests {
         assert_eq!(r.rows[0][3], "true");
         assert_eq!(r.rows[0][6], r"\Temp\ghost.exe");
         assert_eq!(r.rows[0][7], "VadDeleteOnClose,VadDeletePending");
+    }
+
+    #[test]
+    fn normal_image_file_pointer_does_not_mask_vad_delete_on_close() {
+        let (mut b, mut isf) = prepare();
+        let ptr = |offset| json!({"offset":offset,"type":{"kind":"pointer"}});
+        let u64f = |offset| json!({"offset":offset,"type":{"kind":"base","name":"u64"}});
+        let bit = |pos, len| json!({"offset":0,"type":{"kind":"bitfield","bit_position":pos,"bit_length":len,"type":{"kind":"base","name":"u32"}}});
+        isf.data["user_types"]["_EPROCESS"]["fields"]["VadRoot"] = ptr(120);
+        isf.data["user_types"]["_RTL_BALANCED_NODE"] = json!({
+            "size": 24,
+            "fields": {"LeftChild": ptr(0), "RightChild": ptr(8), "ParentValue": ptr(16)}
+        });
+        isf.data["user_types"]["_MMVAD_SHORT"] = json!({
+            "size": 56,
+            "fields": {
+                "VadNode": {"offset": 0, "type": {"kind": "struct", "name": "_RTL_BALANCED_NODE"}},
+                "StartingVpn": u64f(24),
+                "EndingVpn": u64f(32),
+                "u": {"offset": 40, "type": {"kind": "struct", "name": "_MMVAD_FLAGS"}}
+            }
+        });
+        isf.data["user_types"]["_MMVAD"] = json!({"size": 64, "fields": {"Subsection": ptr(56)}});
+        isf.data["user_types"]["_MMVAD_FLAGS"] = json!({
+            "size": 16,
+            "fields": {"Protection": u64f(0), "PrivateMemory": u64f(8)}
+        });
+        isf.data["user_types"]["_SUBSECTION"] =
+            json!({"size": 16, "fields": {"ControlArea": ptr(0)}});
+        isf.data["user_types"]["_MMSECTION_FLAGS"] =
+            json!({"size": 4, "fields": {"DeleteOnClose": bit(12, 1)}});
+        isf.data["user_types"]["_CONTROL_AREA_U"] = json!({
+            "size": 4,
+            "fields": {"Flags": {"offset": 0, "type": {"kind": "struct", "name": "_MMSECTION_FLAGS"}}}
+        });
+        isf.data["user_types"]["_CONTROL_AREA"] = json!({
+            "size": 24,
+            "fields": {
+                "FilePointer": ptr(8),
+                "u": {"offset": 16, "type": {"kind": "union", "name": "_CONTROL_AREA_U"}}
+            }
+        });
+        isf.invalidate_layouts();
+
+        // Win10+ 场景：_EPROCESS.ImageFilePointer 指向正常 _FILE_OBJECT（DeletePending=0 且 ImageSectionObject!=0），
+        // 同一个 _FILE_OBJECT 在主映像 VAD 的 _CONTROL_AREA 上置位 DeleteOnClose=1，必须仍能检出 VadDeleteOnClose。
+        let file_va = K + 0x1e300;
+        put(&mut b, 0xa000 + 144, file_va); // _EPROCESS.ImageFilePointer
+        put(&mut b, 0xa000 + 120, K + 0x1e000); // _EPROCESS.VadRoot
+        put(&mut b, 0x26000 + 16, K + 0x1e000);
+        put(&mut b, 0x26000 + 24, 0x10);
+        put(&mut b, 0x26000 + 32, 0x10);
+        put(&mut b, 0x26000 + 40, 7);
+        put(&mut b, 0x26000 + 48, 0);
+        put(&mut b, 0x26000 + 56, K + 0x1e100); // Subsection
+        put(&mut b, 0x26100, K + 0x1e200); // ControlArea
+        put(&mut b, 0x26208, file_va); // ControlArea.FilePointer == ImageFilePointer
+        b[0x26210..0x26214].copy_from_slice(&(1u32 << 12).to_le_bytes()); // DeleteOnClose=1
+        b[0x26308] = 0; // DeletePending=0
+        put(&mut b, 0x26310, K + 0x1e500); // SectionObjectPointer
+        put(&mut b, 0x26508, K + 0x1e200); // ImageSectionObject != 0
+        let name: Vec<u8> = r"\Temp\main.exe"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        b[0x26318..0x2631a].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        b[0x2631a..0x2631c].copy_from_slice(&((name.len() + 2) as u16).to_le_bytes());
+        put(&mut b, 0x26320, K + 0x1e400);
+        b[0x26400..0x26400 + name.len()].copy_from_slice(&name);
+
+        let img = image(&b);
+        let r = engine(&img, &isf)
+            .run(
+                Plugin::WinProcessghosting,
+                &Options::default(),
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][2], hex(file_va));
+        assert_eq!(r.rows[0][3], "false");
+        assert_eq!(r.rows[0][6], r"\Temp\main.exe");
+        assert_eq!(r.rows[0][7], "VadDeleteOnClose");
     }
 }

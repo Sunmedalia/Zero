@@ -673,31 +673,38 @@ impl Windows<'_> {
             children_by_pid.entry(proc.ppid).or_default().push(proc.pid);
         }
         let mut keep = HashSet::new();
+        let mut visited_desc = HashSet::new();
         let mut stack = Vec::new();
         for proc in processes {
-            if targets.contains(&proc.pid) && keep.insert(proc.pid) {
-                stack.push(proc.pid);
+            if targets.contains(&proc.pid) {
+                keep.insert(proc.pid);
+                if visited_desc.insert(proc.pid) {
+                    stack.push(proc.pid);
+                }
             }
         }
-        // 向上补齐全部祖先。
+        // 向上补齐全部祖先（仅写入 keep，不污染向下遍历 visited_desc）。
         let seeds: Vec<u64> = keep.iter().copied().collect();
         for seed in seeds {
             let mut cur = seed;
+            let mut seen_up = HashSet::from([seed]);
             for _ in 0..=processes.len() {
                 let Some(&parent) = ppid_by_pid.get(&cur) else {
                     break;
                 };
-                if parent == cur || !ppid_by_pid.contains_key(&parent) || !keep.insert(parent) {
+                if parent == cur || !ppid_by_pid.contains_key(&parent) || !seen_up.insert(parent) {
                     break;
                 }
+                keep.insert(parent);
                 cur = parent;
             }
         }
-        // 向下补齐全部子孙。
+        // 向下补齐全部子孙（使用独立 visited_desc，避免目标同时包含祖先与子孙时漏掉中间节点的其他子孙）。
         while let Some(pid) = stack.pop() {
             if let Some(children) = children_by_pid.get(&pid) {
                 for &child in children {
-                    if keep.insert(child) {
+                    if visited_desc.insert(child) {
+                        keep.insert(child);
                         stack.push(child);
                     }
                 }

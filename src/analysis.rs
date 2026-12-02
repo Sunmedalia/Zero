@@ -454,6 +454,10 @@ fn analyze_internal(
         "archive 仅支持 linux.pagecache.RecoverFs"
     );
     ensure!(
+        !options.archive || dump.is_some(),
+        "archive 需要配合 --dump-dir 使用"
+    );
+    ensure!(
         options.plugin_filter.is_empty()
             || matches!(
                 request.plugin,
@@ -687,6 +691,22 @@ mod pe_query_tests {
         .err()
         .unwrap();
         assert!(error.to_string().contains("其他插件"));
+        // archive without --dump-dir must fail before opening the image.
+        request.plugin = Plugin::LinuxPagecacheRecoverFs;
+        let archive_only = Options {
+            archive: true,
+            ..Default::default()
+        };
+        let error = analyze(
+            &mut session,
+            &request,
+            None,
+            &archive_only,
+            &crate::Job::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("--dump-dir"));
     }
     #[test]
     fn validates_required_parameters_and_rejects_cross_plugin_options() {

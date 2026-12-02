@@ -18,6 +18,20 @@ const VACB_SIZE_OF_FIRST_LEVEL: u64 = 1u64 << (VACB_OFFSET_SHIFT + VACB_LEVEL_SH
 const VACB_ARRAY: u64 = 0x80;
 const VACB_MAX_LEVEL: usize = 7;
 const VACB_FILEOFFSET_MASK: u64 = !0xffffu64;
+/// 多级 VACB 索引数组访问上限，防止损坏树退化为指数遍历。
+const MAX_VACB_ARRAYS: usize = 4096;
+/// 单个 SharedCacheMap 最多记录的 VACB 诊断条数。
+const MAX_VACB_ISSUES: usize = 32;
+
+fn push_vacb_issue(issues: &mut Vec<String>, scm: u64, msg: String) {
+    if issues.len() < MAX_VACB_ISSUES {
+        issues.push(format!("SharedCacheMap {scm:#x}: {msg}"));
+    } else if issues.len() == MAX_VACB_ISSUES {
+        issues.push(format!(
+            "SharedCacheMap {scm:#x}: 其余 VACB 诊断已截断（超过 {MAX_VACB_ISSUES} 条）"
+        ));
+    }
+}
 
 /// ISF 位域描述（bit_position, bit_length）。
 type Bits = (u64, u64);
@@ -210,6 +224,9 @@ impl Windows<'_> {
             let dest_off = file_offset
                 .checked_add(page_off)
                 .context("VACB 文件偏移溢出")?;
+            if dest_off >= max_file_offset {
+                break;
+            }
             let source = if let Ok(phys) = self.vm.translate(va)
                 && self.vm.image.read(phys, &mut probe).is_ok()
             {
@@ -242,18 +259,31 @@ impl Windows<'_> {
         limit_depth: usize,
         max_file_offset: u64,
         seen_arrays: &mut HashSet<u64>,
+        array_limit_hit: &mut bool,
         seen_vacbs: &mut HashSet<u64>,
         pages: &mut BTreeMap<u64, PageSource>,
+        issues: &mut Vec<String>,
         job: &Job,
     ) -> Result<()> {
         job.check()?;
-        if level > limit_depth
-            || !self.vm.kernel(array_ptr)
-            || !seen_arrays.insert(array_ptr)
-            || seen_arrays.len() > MAX_OBJECTS
-        {
+        if level > limit_depth || !self.vm.kernel(array_ptr) {
             return Ok(());
         }
+        if seen_arrays.contains(&array_ptr) {
+            return Ok(());
+        }
+        if seen_arrays.len() >= MAX_VACB_ARRAYS {
+            if !*array_limit_hit {
+                *array_limit_hit = true;
+                push_vacb_issue(
+                    issues,
+                    scm,
+                    format!("VACB 索引数组超过 {MAX_VACB_ARRAYS} 项上限"),
+                );
+            }
+            return Ok(());
+        }
+        seen_arrays.insert(array_ptr);
         let ptr_size = self.vm.pointer_size() as u64;
         for index in 0..VACB_ARRAY {
             job.check()?;
@@ -274,6 +304,7 @@ impl Windows<'_> {
                     if pages.len() >= usize::try_from(MAX_FILE_PAGES)? {
                         return Err(e);
                     }
+                    push_vacb_issue(issues, scm, format!("VACB {entry:#x}: {e:#}"));
                 }
             } else if level < limit_depth {
                 self.walk_vacb_index_array(
@@ -283,8 +314,10 @@ impl Windows<'_> {
                     limit_depth,
                     max_file_offset,
                     seen_arrays,
+                    array_limit_hit,
                     seen_vacbs,
                     pages,
+                    issues,
                     job,
                 )?;
             }
@@ -293,7 +326,12 @@ impl Windows<'_> {
     }
 
     /// 校验并收集 `_SHARED_CACHE_MAP` 的全部驻留 VACB 视图页。
-    fn shared_cache_map_pages(&self, scm: u64, job: &Job) -> Result<BTreeMap<u64, PageSource>> {
+    fn shared_cache_map_pages(
+        &self,
+        scm: u64,
+        issues: &mut Vec<String>,
+        job: &Job,
+    ) -> Result<BTreeMap<u64, PageSource>> {
         let isf = self.vm.isf;
         ensure!(
             isf.has_field("_SHARED_CACHE_MAP", "FileSize")
@@ -319,19 +357,14 @@ impl Windows<'_> {
             "SharedCacheMap 有效数据长度不一致"
         );
         let section_size_u64 = section_size as u64;
-        let max_file_offset = section_size_u64
-            .max(file_size as u64)
-            .saturating_add(VACB_BLOCK);
+        let max_file_offset = section_size_u64.max(file_size as u64);
         let ptr_size = self.vm.pointer_size() as u64;
         let initial_addr = self.field(scm, "_SHARED_CACHE_MAP", "InitialVacbs")?;
         let mut seen_vacbs = HashSet::new();
         let mut pages = BTreeMap::new();
 
         // InitialVacbs 覆盖最多 4 个 256 KiB 视图（1 MiB）。
-        let initial_blocks = section_size_u64
-            .max(file_size as u64)
-            .div_ceil(VACB_BLOCK)
-            .min(4);
+        let initial_blocks = max_file_offset.div_ceil(VACB_BLOCK).min(4);
         for index in 0..initial_blocks {
             job.check()?;
             if let Ok(vacb) = self.vm.pointer(add(initial_addr, index * ptr_size)?)
@@ -344,6 +377,7 @@ impl Windows<'_> {
                 if pages.len() >= usize::try_from(MAX_FILE_PAGES)? {
                     return Err(e);
                 }
+                push_vacb_issue(issues, scm, format!("VACB {vacb:#x}: {e:#}"));
             }
         }
 
@@ -375,6 +409,7 @@ impl Windows<'_> {
                     if pages.len() >= usize::try_from(MAX_FILE_PAGES)? {
                         return Err(e);
                     }
+                    push_vacb_issue(issues, scm, format!("VACB {entry:#x}: {e:#}"));
                 }
             }
         } else {
@@ -387,6 +422,7 @@ impl Windows<'_> {
                 .unwrap_or(VACB_MAX_LEVEL)
                 .clamp(2, VACB_MAX_LEVEL);
             let mut seen_arrays = HashSet::new();
+            let mut array_limit_hit = false;
             self.walk_vacb_index_array(
                 scm,
                 vacbs,
@@ -394,8 +430,10 @@ impl Windows<'_> {
                 limit_depth,
                 max_file_offset,
                 &mut seen_arrays,
+                &mut array_limit_hit,
                 &mut seen_vacbs,
                 &mut pages,
+                issues,
                 job,
             )?;
         }
@@ -445,7 +483,7 @@ impl Windows<'_> {
             && scm != 0
             && self.vm.kernel(scm)
         {
-            match self.shared_cache_map_pages(scm, job) {
+            match self.shared_cache_map_pages(scm, &mut issues, job) {
                 Ok(pages) => out.push(("SharedCacheMap", pages)),
                 Err(e) => {
                     job.check()?;
@@ -1220,10 +1258,84 @@ mod tests {
             base: K,
             pdb: PdbIdentity::from_isf(&isf).unwrap(),
         };
+        let mut scm_issues = Vec::new();
         let pages = engine2
-            .shared_cache_map_pages(scm_va, &Job::default())
+            .shared_cache_map_pages(scm_va, &mut scm_issues, &Job::default())
             .unwrap();
+        assert!(scm_issues.is_empty(), "{scm_issues:?}");
         assert_eq!(pages.len(), 1);
         assert!(pages.contains_key(&0));
+
+        // 4. 验证 EOF 截断、VACB 读错诊断与 MAX_VACB_ARRAYS 上限诊断。
+        let mut b3 = b.clone();
+        // 映射第二页 K+0x41000 -> PA 0x16000，但 SectionSize=4096, FileSize=4096，不得写出超 EOF 的第 2 页。
+        put(&mut b3, 0x4000 + 65 * 8, 0x16003);
+        b3[0x16000..0x17000].fill(0xAA);
+        put(&mut b3, 0x26700, 4096); // FileSize
+        put(&mut b3, 0x26708, 4096); // SectionSize
+        put(&mut b3, 0x26710, 4096); // ValidDataLength
+        let img3 = image(&b3);
+        let engine3 = Windows {
+            vm: Memory::new(&img3, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let mut issues3 = Vec::new();
+        let clamped = engine3
+            .shared_cache_map_pages(scm_va, &mut issues3, &Job::default())
+            .unwrap();
+        assert!(issues3.is_empty(), "{issues3:?}");
+        assert_eq!(clamped.len(), 1);
+        assert!(clamped.contains_key(&0));
+        assert!(!clamped.contains_key(&4096));
+
+        // InitialVacbs[1] 指向不可读内核地址，必须记录诊断而不是静默吞错。
+        put(&mut b3, 0x26708, VACB_BLOCK * 2); // SectionSize 覆盖 2 个 InitialVacbs 槽
+        put(&mut b3, 0x26728, K + 0x9000_0000); // InitialVacbs[1] 不可读
+        let img4 = image(&b3);
+        let engine4 = Windows {
+            vm: Memory::new(&img4, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let mut issues4 = Vec::new();
+        let _ = engine4
+            .shared_cache_map_pages(scm_va, &mut issues4, &Job::default())
+            .unwrap();
+        assert!(
+            issues4.iter().any(|m| m.contains("VACB")),
+            "issues4={issues4:?}"
+        );
+
+        // 达到 MAX_VACB_ARRAYS 上限时记录诊断并安全返回。
+        let mut seen_arrays: HashSet<u64> = (0..MAX_VACB_ARRAYS as u64)
+            .map(|i| K + 0x10_0000 + i * 8)
+            .collect();
+        let mut limit_hit = false;
+        let mut seen_vacbs = HashSet::new();
+        let mut pages_lim = BTreeMap::new();
+        let mut issues_lim = Vec::new();
+        engine4
+            .walk_vacb_index_array(
+                scm_va,
+                K + 0x1f000,
+                1,
+                2,
+                VACB_BLOCK * 2,
+                &mut seen_arrays,
+                &mut limit_hit,
+                &mut seen_vacbs,
+                &mut pages_lim,
+                &mut issues_lim,
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(limit_hit);
+        assert!(
+            issues_lim
+                .iter()
+                .any(|m| m.contains(&MAX_VACB_ARRAYS.to_string())),
+            "issues_lim={issues_lim:?}"
+        );
     }
 }
