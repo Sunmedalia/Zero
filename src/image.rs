@@ -37,6 +37,8 @@ pub struct Image {
     rsds: std::sync::OnceLock<Vec<u64>>,
     /// Completed physical scans keyed by needle; the image is read-only.
     scans: std::sync::Mutex<crate::resources::Lru<Vec<u8>, std::sync::Arc<[u64]>>>,
+    /// Diagnostics recorded when fault-tolerant physical scans skip corrupt pages/chunks.
+    scan_diagnostics: std::sync::Mutex<Vec<String>>,
     /// Whole 4 KiB pages behind small physical reads (fields, page-table entries).
     physical: std::sync::Mutex<PhysicalPages>,
     pub segments: Vec<Segment>,
@@ -918,12 +920,18 @@ impl Image {
         let mut image = Self::from_file_with_companion(file, companion.as_deref(), digest, job)?;
         image._cache_guard = Some(guard);
         let mut physical = Vec::new();
-        if image.hibernation.is_some()
-            || image.avml.is_some()
-            || image.kdump.is_some()
-            || image.aff4.is_some()
-        {
+        if image.is_compressed_container() {
             physical = image.scan(b"Linux version ", job)?;
+            let scan_diags = image.scan_diagnostics();
+            if !scan_diags.is_empty()
+                && let Some(meta) = image.vm_metadata.as_mut()
+            {
+                meta.notes.push(format!(
+                    "WARNING: 物理扫描跳过 {} 处损坏/不可读区段（首项：{}）",
+                    scan_diags.len(),
+                    scan_diags.first().map_or("", String::as_str)
+                ));
+            }
         } else {
             let _ = image
                 .rsds
@@ -942,17 +950,21 @@ impl Image {
                     physical.push(s.start + offset - s.file_offset);
                 }
             }
-        }
-        // File headers interrupt otherwise contiguous physical memory in LiME.
-        for pair in image.segments.windows(2) {
-            if pair.at(0)?.end == pair.at(1)?.start {
-                let start = pair.at(0)?.end.saturating_sub(12).max(pair.at(0)?.start);
-                let mut bytes =
-                    vec![0; usize::try_from(pair.at(1)?.end.min(pair.at(1)?.start + 12) - start)?];
-                image.read(start, &mut bytes)?;
-                physical.extend(
-                    memchr::memmem::find_iter(&bytes, b"Linux version ").map(|n| start + n as u64),
-                );
+            // File headers interrupt otherwise contiguous physical memory in LiME.
+            for pair in image.segments.windows(2) {
+                if pair.at(0)?.end == pair.at(1)?.start {
+                    let start = pair.at(0)?.end.saturating_sub(12).max(pair.at(0)?.start);
+                    let mut bytes =
+                        vec![
+                            0;
+                            usize::try_from(pair.at(1)?.end.min(pair.at(1)?.start + 12) - start)?
+                        ];
+                    image.read(start, &mut bytes)?;
+                    physical.extend(
+                        memchr::memmem::find_iter(&bytes, b"Linux version ")
+                            .map(|n| start + n as u64),
+                    );
+                }
             }
         }
         physical.sort_unstable();
@@ -1146,6 +1158,7 @@ impl Image {
             scans: std::sync::Mutex::new(crate::resources::Lru::new(
                 crate::resources::Limits::default().scan_cache_bytes,
             )),
+            scan_diagnostics: std::sync::Mutex::new(Vec::new()),
             physical: std::sync::Mutex::new(PhysicalPages::default()),
             segments,
             digest,
@@ -1347,8 +1360,31 @@ impl Image {
             while let Some(next) = self.segments.iter().find(|s| s.start == end) {
                 end = next.end;
             }
-            let mut bytes = vec![0; (end - address).min(65536) as usize];
-            self.read(address, &mut bytes)?;
+            let max_len = usize::try_from((end - address).min(65536))?;
+            let mut bytes = vec![0; max_len];
+            let read_res = self.read(address, &mut bytes);
+            if read_res.is_err() {
+                if !self.is_compressed_container() {
+                    read_res?;
+                }
+                bytes.clear();
+                let mut cur = address;
+                let limit = address + max_len as u64;
+                while cur < limit {
+                    let unit_end = self.scan_unit_end(cur, limit).max(cur + 1);
+                    let step = usize::try_from(unit_end - cur)?;
+                    let prev_len = bytes.len();
+                    bytes.resize(prev_len + step, 0);
+                    if self.read(cur, bytes.at_mut(prev_len..)?).is_err() {
+                        bytes.truncate(prev_len);
+                        break;
+                    }
+                    if bytes.at(prev_len..)?.contains(&0) {
+                        break;
+                    }
+                    cur = unit_end;
+                }
+            }
             if !bytes.starts_with(b"Linux version ") {
                 continue;
             }
@@ -1388,7 +1424,50 @@ impl Image {
     pub fn stamp(&self) -> Result<String> {
         Ok(file_stamp(&self.file)?.to_string())
     }
-    /// Sorted, unique physical offsets of `needle`. Results are memoized per image.
+    fn is_compressed_container(&self) -> bool {
+        self.hibernation.is_some()
+            || self.avml.is_some()
+            || self.kdump.is_some()
+            || self.aff4.is_some()
+    }
+    /// Diagnostics collected when physical scans skip corrupt compressed pages/chunks.
+    pub fn scan_diagnostics(&self) -> Vec<String> {
+        self.scan_diagnostics
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_default()
+    }
+    fn record_scan_diagnostic(&self, message: &str) {
+        if let Ok(mut diags) = self.scan_diagnostics.lock()
+            && diags.len() < 256
+            && !diags.iter().any(|existing| existing == message)
+        {
+            diags.push(message.to_owned());
+        }
+    }
+    fn zero_run_end(&self, address: u64, limit: u64) -> Option<u64> {
+        if let Some(aff4) = &self.aff4 {
+            return aff4.zero_run_end(address).map(|e| e.min(limit));
+        }
+        if let Some(kdump) = &self.kdump {
+            return kdump.zero_run_end(address, limit);
+        }
+        None
+    }
+    fn scan_unit_end(&self, address: u64, limit: u64) -> u64 {
+        if let Some(kdump) = &self.kdump {
+            let bs = kdump.block_size();
+            return (address / bs + 1).saturating_mul(bs).min(limit);
+        }
+        if let Some(aff4) = &self.aff4 {
+            return aff4
+                .chunk_end_at(address)
+                .map_or_else(|| address.saturating_add(4096).min(limit), |e| e.min(limit));
+        }
+        ((address >> 12) + 1).saturating_mul(4096).min(limit)
+    }
+    /// Sorted, unique physical offsets of `needle`. Results are memoized per image
+    /// only when the scan completed without skipping corrupt pages/chunks.
     pub fn scan(&self, needle: &[u8], job: &Job) -> Result<Vec<u64>> {
         ensure!(
             !needle.is_empty() && needle.len() <= 65536,
@@ -1397,9 +1476,11 @@ impl Image {
         if let Some(hits) = self.cached_scan(needle) {
             return Ok(hits.to_vec());
         }
-        let mut found = self.scan_pass(&[needle], job)?;
+        let (mut found, had_faults) = self.scan_pass(&[needle], job)?;
         let hits = found.pop().unwrap_or_default();
-        self.remember_scan(needle, &hits);
+        if !had_faults {
+            self.remember_scan(needle, &hits);
+        }
         Ok(hits)
     }
     /// Scan for every not-yet-scanned needle in one pass over the image, so later
@@ -1415,8 +1496,11 @@ impl Image {
         if pending.len() < 2 {
             return Ok(());
         }
-        for (needle, hits) in pending.iter().zip(self.scan_pass(&pending, job)?) {
-            self.remember_scan(needle, &hits);
+        let (results, had_faults) = self.scan_pass(&pending, job)?;
+        if !had_faults {
+            for (needle, hits) in pending.iter().zip(results) {
+                self.remember_scan(needle, &hits);
+            }
         }
         Ok(())
     }
@@ -1432,12 +1516,33 @@ impl Image {
             scans.insert(needle.to_vec(), hits.into(), weight);
         }
     }
-    fn scan_pass(&self, needles: &[&[u8]], job: &Job) -> Result<Vec<Vec<u64>>> {
+    fn scan_pass(&self, needles: &[&[u8]], job: &Job) -> Result<(Vec<Vec<u64>>, bool)> {
         let finders: Vec<_> = needles.iter().map(memchr::memmem::Finder::new).collect();
         let longest = needles.iter().map(|n| n.len()).max().unwrap_or(1);
+        let skip_zeros = needles.iter().all(|n| n.iter().any(|&b| b != 0));
+        let edge = (longest - 1) as u64;
         let mut found = vec![Vec::new(); needles.len()];
         let mut tail = Vec::new();
         let mut previous_end = None;
+        let mut had_faults = false;
+
+        let feed_zero_skip =
+            |tail: &mut Vec<u8>, cursor: u64, found: &mut [Vec<u64>]| -> Result<()> {
+                let edge_usize = usize::try_from(edge)?;
+                if !tail.is_empty() && edge_usize > 0 {
+                    let ov = tail.len();
+                    tail.resize(ov + edge_usize, 0);
+                    for (finder, hits) in finders.iter().zip(found.iter_mut()) {
+                        for index in finder.find_iter(tail) {
+                            hits.push(cursor - ov as u64 + index as u64);
+                        }
+                    }
+                }
+                tail.clear();
+                tail.resize(edge_usize, 0);
+                Ok(())
+            };
+
         for s in &self.segments {
             if previous_end != Some(s.start) {
                 tail.clear();
@@ -1445,19 +1550,77 @@ impl Image {
             let mut position = s.start;
             while position < s.end {
                 job.check()?;
-                let n = (s.end - position).min(4 * 1024 * 1024) as usize;
+                if skip_zeros
+                    && let Some(zero_end) = self.zero_run_end(position, s.end)
+                    && zero_end > position
+                    && zero_end - position > edge.saturating_mul(2)
+                {
+                    feed_zero_skip(&mut tail, position, &mut found)?;
+                    position = zero_end;
+                    continue;
+                }
+                let n = usize::try_from((s.end - position).min(4 * 1024 * 1024))?;
                 let overlap = tail.len();
                 tail.resize(overlap + n, 0);
-                self.read(position, tail.at_mut(overlap..)?)?;
-                for (finder, hits) in finders.iter().zip(&mut found) {
-                    for index in finder.find_iter(&tail) {
-                        hits.push(position - overlap as u64 + index as u64);
+                match self.read(position, tail.at_mut(overlap..)?) {
+                    Ok(()) => {
+                        for (finder, hits) in finders.iter().zip(&mut found) {
+                            for index in finder.find_iter(&tail) {
+                                hits.push(position - overlap as u64 + index as u64);
+                            }
+                        }
+                        let keep = (longest - 1).min(tail.len());
+                        tail.drain(..tail.len() - keep);
+                        position += n as u64;
+                        job.report(format!("扫描候选: {position:#x}"));
                     }
+                    Err(_) if self.is_compressed_container() => {
+                        // Isolate corrupt page/chunk at exact unit granularity without ever
+                        // zero-filling or synthesizing cross-gap matches.
+                        tail.truncate(overlap);
+                        let window_end = position + n as u64;
+                        let mut cursor = position;
+                        while cursor < window_end {
+                            job.check()?;
+                            if skip_zeros
+                                && let Some(zero_end) = self.zero_run_end(cursor, window_end)
+                                && zero_end > cursor
+                                && zero_end - cursor > edge.saturating_mul(2)
+                            {
+                                feed_zero_skip(&mut tail, cursor, &mut found)?;
+                                cursor = zero_end;
+                                continue;
+                            }
+                            let unit_end = self.scan_unit_end(cursor, window_end).max(cursor + 1);
+                            let unit_len = usize::try_from(unit_end - cursor)?;
+                            let ov = tail.len();
+                            tail.resize(ov + unit_len, 0);
+                            match self.read(cursor, tail.at_mut(ov..)?) {
+                                Ok(()) => {
+                                    for (finder, hits) in finders.iter().zip(&mut found) {
+                                        for index in finder.find_iter(&tail) {
+                                            hits.push(cursor - ov as u64 + index as u64);
+                                        }
+                                    }
+                                    let keep = (longest - 1).min(tail.len());
+                                    tail.drain(..tail.len() - keep);
+                                }
+                                Err(unit_err) => {
+                                    had_faults = true;
+                                    tail.clear();
+                                    let msg = format!(
+                                        "跳过损坏或不可读物理区段 {cursor:#x}..{unit_end:#x}: {unit_err:#}"
+                                    );
+                                    self.record_scan_diagnostic(&msg);
+                                    job.report(msg);
+                                }
+                            }
+                            cursor = unit_end;
+                        }
+                        position = window_end;
+                    }
+                    Err(err) => return Err(err),
                 }
-                let keep = (longest - 1).min(tail.len());
-                tail.drain(..tail.len() - keep);
-                position += n as u64;
-                job.report(format!("扫描候选: {position:#x}"));
             }
             previous_end = Some(s.end);
         }
@@ -1465,7 +1628,7 @@ impl Image {
             hits.sort_unstable();
             hits.dedup();
         }
-        Ok(found)
+        Ok((found, had_faults))
     }
 }
 /// A needle with a proper border (e.g. `aa`) can match at overlapping offsets,

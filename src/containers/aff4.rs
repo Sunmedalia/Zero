@@ -46,6 +46,9 @@ const MAX_CHUNKS_PER_SEGMENT: u64 = 1_048_576;
 const MAX_DEFLATED_MEMBER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 1_048_576;
 const CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const DEFLATED_CACHE_BUDGET_BYTES: usize = MAX_DEFLATED_MEMBER_BYTES;
+const MAX_MAP_LOGICAL_END: u64 = 1u64 << 48; // 256 TiB max logical address end
+const MAX_SPARSE_FILL_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB max cumulative sparse fill
 const DEFAULT_CHUNK_SIZE: u64 = 32_768;
 const DEFAULT_CHUNKS_PER_SEGMENT: u64 = 1024;
 const MAP_ENTRY_SIZE: usize = 28;
@@ -212,9 +215,36 @@ pub struct Aff4 {
     pub info: Info,
 }
 
+fn first_local_header_looks_like_aff4(file: &File, len: u64) -> bool {
+    if len < 30 {
+        return false;
+    }
+    let mut lfh = [0u8; 30];
+    if file.read_exact_at(&mut lfh, 0).is_ok()
+        && lfh.starts_with(ZIP_LOCAL_HEADER_MAGIC)
+        && let Some(name_len) = le_u16(&lfh, 26).map(usize::from)
+        && (1..=256).contains(&name_len)
+        && 30u64.checked_add(name_len as u64).is_some_and(|e| e <= len)
+    {
+        let mut name_buf = vec![0u8; name_len];
+        if file.read_exact_at(&mut name_buf, 30).is_ok() {
+            let name = String::from_utf8_lossy(&name_buf);
+            let trimmed = name.trim_start_matches('/');
+            return trimmed == "information.turtle"
+                || trimmed == "container.description"
+                || trimmed == "version.txt"
+                || trimmed.starts_with("aff4%3A%2F%2F")
+                || trimmed.starts_with("aff4%3a%2f%2f")
+                || trimmed.starts_with("aff4://");
+        }
+    }
+    false
+}
+
 /// Returns true for ZIP/ZIP64 archives that contain AFF4 metadata (`information.turtle`
-/// or `container.description`), including truncated AFF4 archives whose first local header
-/// identifies an AFF4 metadata member so `Aff4::parse` reports a clear diagnostic error.
+/// or `container.description`), including truncated or oversized AFF4 archives whose
+/// metadata/local header identifies AFF4 so `Aff4::parse` reports an explicit error
+/// rather than silently falling back to RAW.
 pub fn recognized(file: &File, magic: &[u8; 4]) -> bool {
     if magic != ZIP_LOCAL_HEADER_MAGIC && magic != ZIP_EMPTY_EOCD_MAGIC {
         return false;
@@ -226,37 +256,20 @@ pub fn recognized(file: &File, magic: &[u8; 4]) -> bool {
         return false;
     }
     if let Ok(archive) = zip::ZipArchive::new(PositionedFile::new(file, len)) {
-        if archive.len() > MAX_ZIP_ENTRIES {
-            return false;
+        if archive.index_for_name("information.turtle").is_some()
+            || archive.index_for_name("/information.turtle").is_some()
+            || archive.index_for_name("container.description").is_some()
+            || archive.index_for_name("/container.description").is_some()
+        {
+            return true;
         }
-        return archive.file_names().any(|name| {
-            name.ok().is_some_and(|n| {
-                let trimmed = n.trim_start_matches('/');
-                trimmed == "information.turtle" || trimmed == "container.description"
-            })
-        });
+        if archive.len() > MAX_ZIP_ENTRIES {
+            return first_local_header_looks_like_aff4(file, len);
+        }
+        return false;
     }
     // Truncated ZIP fallback: inspect the first Local File Header at offset 0.
-    if magic == ZIP_LOCAL_HEADER_MAGIC && len >= 30 {
-        let mut lfh = [0u8; 30];
-        if file.read_exact_at(&mut lfh, 0).is_ok()
-            && let Some(name_len) = le_u16(&lfh, 26).map(usize::from)
-            && (1..=256).contains(&name_len)
-            && 30u64.checked_add(name_len as u64).is_some_and(|e| e <= len)
-        {
-            let mut name_buf = vec![0u8; name_len];
-            if file.read_exact_at(&mut name_buf, 30).is_ok() {
-                let name = String::from_utf8_lossy(&name_buf);
-                let trimmed = name.trim_start_matches('/');
-                return trimmed == "information.turtle"
-                    || trimmed == "container.description"
-                    || trimmed == "version.txt"
-                    || trimmed.starts_with("aff4%3A%2F%2F")
-                    || trimmed.starts_with("aff4://");
-            }
-        }
-    }
-    false
+    magic == ZIP_LOCAL_HEADER_MAGIC && first_local_header_looks_like_aff4(file, len)
 }
 
 impl Aff4 {
@@ -294,6 +307,12 @@ impl Aff4 {
             let uncompressed_size = entry.size();
             let crc32 = entry.crc32();
             let compression = entry.compression();
+            if compression == zip::CompressionMethod::Stored {
+                ensure!(
+                    compressed_size == uncompressed_size,
+                    "AFF4 ZIP Stored 成员 {raw_name} 压缩大小 ({compressed_size:#x}) 与未压缩大小 ({uncompressed_size:#x}) 不一致"
+                );
+            }
             ensure!(
                 data_start
                     .checked_add(compressed_size)
@@ -488,7 +507,7 @@ impl Aff4 {
                 runs,
                 segments,
                 chunk_cache: Mutex::new(Lru::new(CACHE_BUDGET_BYTES)),
-                deflated_cache: Mutex::new(Lru::new(CACHE_BUDGET_BYTES)),
+                deflated_cache: Mutex::new(Lru::new(DEFLATED_CACHE_BUDGET_BYTES)),
                 info,
             },
             metadata,
@@ -497,6 +516,45 @@ impl Aff4 {
 
     pub fn segments(&self) -> Vec<Segment> {
         self.segments.clone()
+    }
+
+    /// If `address` lies inside a pure zero-fill run (`RunTarget::Fill(0)`),
+    /// return the end physical address of that run.
+    pub fn zero_run_end(&self, address: u64) -> Option<u64> {
+        let idx = self
+            .runs
+            .partition_point(|r| r.start <= address)
+            .wrapping_sub(1);
+        let run = self.runs.get(idx).filter(|r| address < r.end)?;
+        matches!(run.target, RunTarget::Fill(0)).then_some(run.end)
+    }
+
+    /// Return the end physical address of the single decoding unit (chunk or run)
+    /// containing `address`, so fault-tolerant physical scans skip only one corrupt chunk.
+    pub fn chunk_end_at(&self, address: u64) -> Option<u64> {
+        let idx = self
+            .runs
+            .partition_point(|r| r.start <= address)
+            .wrapping_sub(1);
+        let run = self.runs.get(idx).filter(|r| address < r.end)?;
+        match run.target {
+            RunTarget::Fill(_) | RunTarget::Unreadable => Some(run.end),
+            RunTarget::Stream {
+                stream_idx,
+                target_offset,
+            } => {
+                let stream = self.streams.get(stream_idx)?;
+                match &stream.kind {
+                    StreamKind::Bevies { chunk_size, .. } => {
+                        let stream_pos = target_offset.checked_add(address - run.start)?;
+                        let in_chunk = stream_pos % chunk_size;
+                        let rem = chunk_size - in_chunk;
+                        Some(address.saturating_add(rem).min(run.end))
+                    }
+                    StreamKind::DirectMember { .. } => Some(run.end),
+                }
+            }
+        }
     }
 
     /// Random-access read from the AFF4 primary physical address space.
@@ -1121,10 +1179,11 @@ fn select_primary_stream(
         let lower_urn = subj.to_ascii_lowercase();
         let looks_like_phys =
             lower_urn.contains("physicalmemory") || lower_urn.contains("physical_memory");
+        let is_phys_ds = phys_data_streams.iter().any(|s| s == subj);
 
         let candidate =
             if is_map && find_zip_member(members, volume_urn, subj, Some("map")).is_some() {
-                let score = if is_phys_category {
+                let score = if is_phys_category || is_phys_ds {
                     100
                 } else if looks_like_phys {
                     90
@@ -1144,7 +1203,6 @@ fn select_primary_stream(
                     || find_zip_member(members, volume_urn, subj, None).is_some())
             {
                 let is_map_backing = referenced_by_maps.iter().any(|b| b == subj);
-                let is_phys_ds = phys_data_streams.iter().any(|s| s == subj);
                 let score = if (is_phys_category || is_phys_ds) && !is_map_backing {
                     75
                 } else if looks_like_phys && !is_map_backing {
@@ -1274,6 +1332,7 @@ fn parse_map_stream(
 
     let entry_count = map_bytes.len() / MAP_ENTRY_SIZE;
     let mut runs: Vec<MapRun> = Vec::with_capacity(entry_count);
+    let mut total_fill_bytes = 0u64;
     for i in 0..entry_count {
         if i.is_multiple_of(4096) {
             job.check()?;
@@ -1290,6 +1349,10 @@ fn parse_map_stream(
         let end = mapped_offset
             .checked_add(length)
             .context("AFF4 Map 映射结束地址溢出")?;
+        ensure!(
+            end <= MAX_MAP_LOGICAL_END,
+            "AFF4 Map {map_urn} 记录 #{i} 逻辑地址末端 ({end:#x}) 超过上限 ({MAX_MAP_LOGICAL_END:#x})"
+        );
         let resolved = resolved_targets.get(target_id).with_context(|| {
             format!(
                 "AFF4 Map {map_urn} 记录 #{i} 的 target_id={target_id} 超出 /idx 数量 ({})",
@@ -1297,7 +1360,18 @@ fn parse_map_stream(
             )
         })?;
         let target = match *resolved {
-            ResolvedTarget::Direct(run_target) => run_target,
+            ResolvedTarget::Direct(run_target) => {
+                if matches!(run_target, RunTarget::Fill(_)) {
+                    total_fill_bytes = total_fill_bytes
+                        .checked_add(length)
+                        .context("AFF4 Map 稀疏填充累计长度溢出")?;
+                    ensure!(
+                        total_fill_bytes <= MAX_SPARSE_FILL_BYTES,
+                        "AFF4 Map {map_urn} 稀疏填充累计跨度 ({total_fill_bytes:#x}) 超过上限 ({MAX_SPARSE_FILL_BYTES:#x})"
+                    );
+                }
+                run_target
+            }
             ResolvedTarget::Stream(stream_idx) => {
                 let stream = streams.at(stream_idx)?;
                 let target_end = target_offset
@@ -1332,6 +1406,10 @@ fn parse_map_stream(
     let max_run_end = runs.last().map_or(0, |r| r.end);
     let declared_size = graph.first_u64(map_urn, "size")?.unwrap_or(max_run_end);
     ensure!(
+        declared_size <= MAX_MAP_LOGICAL_END,
+        "AFF4 Map {map_urn} 声明逻辑大小 ({declared_size:#x}) 超过上限 ({MAX_MAP_LOGICAL_END:#x})"
+    );
+    ensure!(
         declared_size >= max_run_end,
         "AFF4 Map {map_urn} 声明大小 ({declared_size:#x}) 小于映射末端 ({max_run_end:#x})"
     );
@@ -1349,6 +1427,14 @@ fn parse_map_stream(
         let mut cursor = 0u64;
         for run in runs {
             if run.start > cursor {
+                let gap = run.start - cursor;
+                total_fill_bytes = total_fill_bytes
+                    .checked_add(gap)
+                    .context("AFF4 Map 稀疏间隙累计长度溢出")?;
+                ensure!(
+                    total_fill_bytes <= MAX_SPARSE_FILL_BYTES,
+                    "AFF4 Map {map_urn} 稀疏填充累计跨度 ({total_fill_bytes:#x}) 超过上限 ({MAX_SPARSE_FILL_BYTES:#x})"
+                );
                 filled.push(MapRun {
                     start: cursor,
                     end: run.start,
@@ -1359,6 +1445,14 @@ fn parse_map_stream(
             filled.push(run);
         }
         if declared_size > cursor {
+            let gap = declared_size - cursor;
+            total_fill_bytes = total_fill_bytes
+                .checked_add(gap)
+                .context("AFF4 Map 稀疏尾隙累计长度溢出")?;
+            ensure!(
+                total_fill_bytes <= MAX_SPARSE_FILL_BYTES,
+                "AFF4 Map {map_urn} 稀疏填充累计跨度 ({total_fill_bytes:#x}) 超过上限 ({MAX_SPARSE_FILL_BYTES:#x})"
+            );
             filled.push(MapRun {
                 start: cursor,
                 end: declared_size,
@@ -1377,6 +1471,52 @@ enum ResolvedTarget {
     Stream(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BevyRadix {
+    /// Standard AFF4 / pyaff4 / Evimetry 8-digit decimal (`00000000`..`00000010`..).
+    Decimal,
+    /// `c-aff4` lowercase 8-digit hex (`00000000`..`0000000a`..`00000010`..).
+    HexLower,
+    /// Uppercase 8-digit hex (`00000000`..`0000000A`..`00000010`..).
+    HexUpper,
+}
+
+impl BevyRadix {
+    fn format_id(self, bevy_id: usize) -> String {
+        match self {
+            Self::Decimal => format!("{bevy_id:08}"),
+            Self::HexLower => format!("{bevy_id:08x}"),
+            Self::HexUpper => format!("{bevy_id:08X}"),
+        }
+    }
+}
+
+/// Determine the bevy numbering radix ONCE for an entire `ImageStream`.
+///
+/// Bevy IDs 0..=9 are identical in decimal and hex (`00000000`..`00000009`).
+/// At ID 10, hex streams use `0000000a` or `0000000A` whereas decimal streams use `00000010`.
+fn detect_bevy_radix(
+    members: &HashMap<String, ZipMember>,
+    volume_urn: Option<&str>,
+    stream_urn: &str,
+) -> Result<BevyRadix> {
+    let has_hex_lower =
+        find_zip_member(members, volume_urn, stream_urn, Some("0000000a")).is_some();
+    let has_hex_upper =
+        find_zip_member(members, volume_urn, stream_urn, Some("0000000A")).is_some();
+    ensure!(
+        !(has_hex_lower && has_hex_upper),
+        "AFF4 流 {stream_urn} 同时存在大小写十六进制 bevy 命名冲突 (0000000a 与 0000000A)"
+    );
+    if has_hex_lower {
+        Ok(BevyRadix::HexLower)
+    } else if has_hex_upper {
+        Ok(BevyRadix::HexUpper)
+    } else {
+        Ok(BevyRadix::Decimal)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_image_stream(
     file: &File,
@@ -1392,7 +1532,7 @@ fn load_image_stream(
         return Ok(existing);
     }
 
-    let first_bevy = find_bevy_member(members, volume_urn, stream_urn, 0);
+    let first_bevy = find_zip_member(members, volume_urn, stream_urn, Some("00000000"));
     if first_bevy.is_none() {
         // Fallback: linear ZIP member directly storing the stream data.
         let direct = find_zip_member(members, volume_urn, stream_urn, None).with_context(|| {
@@ -1422,6 +1562,8 @@ fn load_image_stream(
         return Ok(idx);
     }
 
+    let radix = detect_bevy_radix(members, volume_urn, stream_urn)?;
+
     let chunk_size = graph
         .first_u64(stream_urn, "chunkSize")?
         .or(graph.first_u64(stream_urn, "chunk_size")?)
@@ -1431,14 +1573,33 @@ fn load_image_stream(
         "AFF4 流 {stream_urn} chunkSize 无效 ({chunk_size}，允许 {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE})"
     );
 
-    let chunks_per_segment = graph
-        .first_u64(stream_urn, "chunksPerSegment")?
-        .or(graph.first_u64(stream_urn, "chunks_per_segment")?)
-        .unwrap_or(DEFAULT_CHUNKS_PER_SEGMENT);
-    ensure!(
-        (1..=MAX_CHUNKS_PER_SEGMENT).contains(&chunks_per_segment),
-        "AFF4 流 {stream_urn} chunksPerSegment 无效 ({chunks_per_segment})"
-    );
+    let mut cps_decls = Vec::new();
+    for pred in [
+        "chunksInSegment",
+        "chunksPerSegment",
+        "chunks_in_segment",
+        "chunks_per_segment",
+    ] {
+        if let Some(v) = graph.first_u64(stream_urn, pred)? {
+            cps_decls.push((pred, v));
+        }
+    }
+    let declared_chunks_per_segment = match cps_decls.as_slice() {
+        [] => None,
+        [(_, v), rest @ ..] => {
+            ensure!(
+                rest.iter().all(|(_, other)| other == v),
+                "AFF4 流 {stream_urn} 的 chunksInSegment/chunksPerSegment 声明冲突: {cps_decls:?}"
+            );
+            Some(*v)
+        }
+    };
+    if let Some(cps) = declared_chunks_per_segment {
+        ensure!(
+            (1..=MAX_CHUNKS_PER_SEGMENT).contains(&cps),
+            "AFF4 流 {stream_urn} chunksInSegment/chunksPerSegment 无效 ({cps})"
+        );
+    }
 
     let codec = parse_compression_codec(graph, stream_urn)?;
     let declared_size = graph.first_u64(stream_urn, "size")?;
@@ -1447,6 +1608,7 @@ fn load_image_stream(
     let mut total_chunks_discovered = 0u64;
 
     if let Some(size) = declared_size {
+        let chunks_per_segment = declared_chunks_per_segment.unwrap_or(DEFAULT_CHUNKS_PER_SEGMENT);
         ensure!(size > 0, "AFF4 流 {stream_urn} 声明大小为 0");
         let total_chunks = size.div_ceil(chunk_size);
         let bevy_count = usize::try_from(total_chunks.div_ceil(chunks_per_segment))
@@ -1464,6 +1626,7 @@ fn load_image_stream(
                 members,
                 volume_urn,
                 stream_urn,
+                radix,
                 bevy_id,
                 codec,
                 chunk_size,
@@ -1487,22 +1650,70 @@ fn load_image_stream(
         stream_indices.insert(stream_urn.to_owned(), idx);
         Ok(idx)
     } else {
-        // No `aff4:size` declared: discover sequential bevies starting from 0.
+        // No `aff4:size` declared: discover sequential bevies starting from 0 using the
+        // stream's single detected radix, then strictly validate chunk-count uniformity.
         for bevy_id in 0..MAX_BEVIES_PER_STREAM {
             job.check()?;
-            if find_bevy_member(members, volume_urn, stream_urn, bevy_id).is_none() {
+            if find_bevy_member(members, volume_urn, stream_urn, radix, bevy_id).is_none() {
                 break;
             }
             let bevy = parse_bevy(
-                file, members, volume_urn, stream_urn, bevy_id, codec, chunk_size, None, job,
+                file, members, volume_urn, stream_urn, radix, bevy_id, codec, chunk_size, None, job,
             )?;
             total_chunks_discovered += bevy.chunk_count as u64;
             bevies.push(bevy);
         }
         ensure!(!bevies.is_empty(), "AFF4 流 {stream_urn} 不包含任何 bevy");
-        let inferred_size = total_chunks_discovered
-            .checked_mul(chunk_size)
-            .context("AFF4 推导流大小溢出")?;
+        let first_count = bevies.at(0)?.chunk_count as u64;
+        let chunks_per_segment = match declared_chunks_per_segment {
+            Some(cps) => cps,
+            None if bevies.len() >= 2 => {
+                ensure!(
+                    (1..=MAX_CHUNKS_PER_SEGMENT).contains(&first_count),
+                    "AFF4 流 {stream_urn} bevy #0 推导的 chunksInSegment 无效 ({first_count})"
+                );
+                first_count
+            }
+            None => DEFAULT_CHUNKS_PER_SEGMENT.max(first_count),
+        };
+        ensure!(
+            (1..=MAX_CHUNKS_PER_SEGMENT).contains(&chunks_per_segment),
+            "AFF4 流 {stream_urn} chunksInSegment 无效 ({chunks_per_segment})"
+        );
+        let last_idx = bevies.len() - 1;
+        for (i, bevy) in bevies.iter().enumerate() {
+            let count = bevy.chunk_count as u64;
+            if i < last_idx {
+                ensure!(
+                    count == chunks_per_segment,
+                    "AFF4 流 {stream_urn} 非末尾 bevy #{i} 块数 ({count}) 与 chunksInSegment ({chunks_per_segment}) 不一致"
+                );
+            } else {
+                ensure!(
+                    count >= 1 && count <= chunks_per_segment,
+                    "AFF4 流 {stream_urn} 末尾 bevy #{i} 块数 ({count}) 超出有效范围 1..={chunks_per_segment}"
+                );
+            }
+        }
+        let inferred_size = if let Some(last) = bevies.last()
+            && last.chunks.is_none()
+        {
+            let last_len = match &last.backing {
+                BevyBacking::DirectFile { len, .. } => *len,
+                BevyBacking::ZipDeflated { member } => member.uncompressed_size,
+            };
+            let prior_chunks = total_chunks_discovered
+                .checked_sub(last.chunk_count as u64)
+                .context("AFF4 推导块数下溢")?;
+            prior_chunks
+                .checked_mul(chunk_size)
+                .and_then(|b| b.checked_add(last_len))
+                .context("AFF4 推导流大小溢出")?
+        } else {
+            total_chunks_discovered
+                .checked_mul(chunk_size)
+                .context("AFF4 推导流大小溢出")?
+        };
         let idx = streams.len();
         streams.push(ImageStream {
             uri: stream_urn.to_owned(),
@@ -1523,31 +1734,23 @@ fn find_bevy_member<'a>(
     members: &'a HashMap<String, ZipMember>,
     volume_urn: Option<&str>,
     stream_urn: &str,
+    radix: BevyRadix,
     bevy_id: usize,
 ) -> Option<&'a ZipMember> {
-    let hex_name = format!("{bevy_id:08x}");
-    if let Some(m) = find_zip_member(members, volume_urn, stream_urn, Some(&hex_name)) {
-        return Some(m);
-    }
-    let dec_name = format!("{bevy_id:08}");
-    if dec_name != hex_name {
-        return find_zip_member(members, volume_urn, stream_urn, Some(&dec_name));
-    }
-    None
+    let name = radix.format_id(bevy_id);
+    find_zip_member(members, volume_urn, stream_urn, Some(&name))
 }
 
 fn find_bevy_index_member<'a>(
     members: &'a HashMap<String, ZipMember>,
     volume_urn: Option<&str>,
     stream_urn: &str,
+    radix: BevyRadix,
     bevy_id: usize,
 ) -> Option<&'a ZipMember> {
-    for suffix in [
-        format!("{bevy_id:08x}.index"),
-        format!("{bevy_id:08x}.idx"),
-        format!("{bevy_id:08}.index"),
-        format!("{bevy_id:08}.idx"),
-    ] {
+    let id = radix.format_id(bevy_id);
+    for ext in ["index", "idx"] {
+        let suffix = format!("{id}.{ext}");
         if let Some(m) = find_zip_member(members, volume_urn, stream_urn, Some(&suffix)) {
             return Some(m);
         }
@@ -1561,14 +1764,16 @@ fn parse_bevy(
     members: &HashMap<String, ZipMember>,
     volume_urn: Option<&str>,
     stream_urn: &str,
+    radix: BevyRadix,
     bevy_id: usize,
     codec: CompressionCodec,
     chunk_size: u64,
     expected_chunks: Option<usize>,
     job: &Job,
 ) -> Result<Bevy> {
-    let data_member = find_bevy_member(members, volume_urn, stream_urn, bevy_id)
-        .with_context(|| format!("AFF4 流 {stream_urn} 缺少 bevy #{bevy_id:08x}"))?;
+    let id_label = radix.format_id(bevy_id);
+    let data_member = find_bevy_member(members, volume_urn, stream_urn, radix, bevy_id)
+        .with_context(|| format!("AFF4 流 {stream_urn} 缺少 bevy #{id_label}"))?;
     let bevy_len = data_member.uncompressed_size;
     let backing = match data_member.compression {
         zip::CompressionMethod::Stored => BevyBacking::DirectFile {
@@ -1591,15 +1796,16 @@ fn parse_bevy(
         ),
     };
 
-    let Some(index_member) = find_bevy_index_member(members, volume_urn, stream_urn, bevy_id)
+    let Some(index_member) =
+        find_bevy_index_member(members, volume_urn, stream_urn, radix, bevy_id)
     else {
         ensure!(
             codec == CompressionCodec::Stored,
-            "AFF4 压缩流 {stream_urn} bevy #{bevy_id:08x} 缺少 .index 块索引"
+            "AFF4 压缩流 {stream_urn} bevy #{id_label} 缺少 .index 块索引"
         );
         let chunk_count =
             expected_chunks.unwrap_or(usize::try_from(bevy_len.div_ceil(chunk_size))?);
-        ensure!(chunk_count > 0, "AFF4 Stored bevy #{bevy_id:08x} 为空");
+        ensure!(chunk_count > 0, "AFF4 Stored bevy #{id_label} 为空");
         return Ok(Bevy {
             backing,
             chunks: None,
@@ -1619,6 +1825,23 @@ fn parse_bevy(
     })
 }
 
+fn is_strictly_contiguous_full_coverage(spans: &[ChunkSpan], bevy_len: u64) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let mut cursor = 0u64;
+    for span in spans {
+        if span.offset != cursor || span.length == 0 {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(u64::from(span.length)) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == bevy_len
+}
+
 /// Supports the three standard AFF4 bevy `.index` encodings:
 /// - AFF4 Standard v1.0a: packed `(u64 offset, u32 length)` (12 bytes/chunk)
 /// - Explicit u32 pair: packed `(u32 offset, u32 length)` (8 bytes/chunk)
@@ -1630,6 +1853,7 @@ fn parse_bevy_index(
     job: &Job,
 ) -> Result<Vec<ChunkSpan>> {
     ensure!(!bytes.is_empty(), "AFF4 bevy 索引为空");
+    ensure!(bevy_len > 0, "AFF4 bevy 数据为空");
 
     if let Some(n) = expected_chunks {
         ensure!(n > 0, "AFF4 bevy 预期块数为 0");
@@ -1651,20 +1875,31 @@ fn parse_bevy_index(
         );
     }
 
-    // No explicit chunk count: try 12-byte (if valid) vs 4-byte offset array.
-    if bytes.len().is_multiple_of(4) {
-        let count = bytes.len() / 4;
-        if let Ok(spans) = parse_bevy_index_u32_offsets(bytes, count, bevy_len, false, job) {
+    // No explicit chunk count: prefer strictly contiguous full-coverage 12-byte / 8-byte
+    // explicit (offset, length) tables before falling back to 4-byte u32 offset arrays.
+    if bytes.len().is_multiple_of(12) {
+        let count = bytes.len() / 12;
+        if let Ok(spans) = parse_bevy_index_u64_u32(bytes, count, bevy_len, job)
+            && is_strictly_contiguous_full_coverage(&spans, bevy_len)
+        {
             return Ok(spans);
         }
     }
-    if bytes.len().is_multiple_of(12) {
-        let count = bytes.len() / 12;
-        return parse_bevy_index_u64_u32(bytes, count, bevy_len, job);
-    }
     if bytes.len().is_multiple_of(8) {
         let count = bytes.len() / 8;
-        return parse_bevy_index_u32_u32(bytes, count, bevy_len, job);
+        if let Ok(spans) = parse_bevy_index_u32_u32(bytes, count, bevy_len, job)
+            && is_strictly_contiguous_full_coverage(&spans, bevy_len)
+        {
+            return Ok(spans);
+        }
+    }
+    if bytes.len().is_multiple_of(4) {
+        let entries = bytes.len() / 4;
+        let last_off = u64::from(le_u32(bytes, bytes.len() - 4).context("bevy 末项偏移截断")?);
+        if entries >= 2 && last_off == bevy_len {
+            return parse_bevy_index_u32_offsets(bytes, entries - 1, bevy_len, true, job);
+        }
+        return parse_bevy_index_u32_offsets(bytes, entries, bevy_len, false, job);
     }
     bail!("无法识别 AFF4 bevy 索引格式（长度 {} 字节）", bytes.len())
 }
@@ -1726,6 +1961,7 @@ fn parse_bevy_index_u32_offsets(
     has_sentinel: bool,
     job: &Job,
 ) -> Result<Vec<ChunkSpan>> {
+    ensure!(count > 0, "bevy offset 块数为 0");
     let entry_count = if has_sentinel { count + 1 } else { count };
     let mut offsets = Vec::with_capacity(entry_count);
     for i in 0..entry_count {
@@ -1733,17 +1969,34 @@ fn parse_bevy_index_u32_offsets(
             job.check()?;
         }
         let off = u64::from(le_u32(bytes, i * 4).context("bevy offset 截断")?);
+        if i == 0 {
+            ensure!(off == 0, "bevy offset 首项必须为 0（实际 {off:#x}）");
+        }
         ensure!(
             off <= bevy_len,
             "bevy offset #{i} ({off:#x}) 超过 bevy 长度 ({bevy_len:#x})"
         );
         if let Some(&prev) = offsets.last() {
             ensure!(
-                off >= prev,
-                "bevy offset 表非单调递增 ({off:#x} < {prev:#x})"
+                off > prev,
+                "bevy offset 表必须严格递增（第 #{i} 项 {off:#x} <= 前项 {prev:#x}）"
             );
         }
         offsets.push(off);
+    }
+
+    if has_sentinel {
+        let sentinel = *offsets.at(count)?;
+        ensure!(
+            sentinel == bevy_len,
+            "bevy 哨兵偏移 ({sentinel:#x}) 与 bevy 长度 ({bevy_len:#x}) 不一致"
+        );
+    } else {
+        let last = *offsets.at(count - 1)?;
+        ensure!(
+            last < bevy_len,
+            "bevy 末块起始偏移 ({last:#x}) 不能等于 bevy 长度 ({bevy_len:#x})"
+        );
     }
 
     let mut spans = Vec::with_capacity(count);
@@ -1756,6 +2009,7 @@ fn parse_bevy_index_u32_offsets(
         };
         let len_u64 = end.checked_sub(start).context("bevy 块长度下溢")?;
         let length = u32::try_from(len_u64).context("bevy 块长度超出 u32")?;
+        ensure!(length > 0, "bevy 块 #{i} 长度为 0");
         spans.push(ChunkSpan {
             offset: start,
             length,
@@ -2034,13 +2288,31 @@ fn tokenize_turtle(input: &str, job: &Job) -> Result<Vec<Token>> {
             }
             _ => {
                 let start = pos;
-                while pos < len && is_turtle_bare_char(*bytes.at(pos)?) {
+                let mut trailing_dot_escaped = false;
+                while pos < len {
+                    let cur = *bytes.at(pos)?;
+                    if cur == b'\\'
+                        && let Some(&esc) = bytes.get(pos + 1)
+                        && is_pn_local_esc(esc)
+                    {
+                        trailing_dot_escaped = esc == b'.';
+                        pos += 2;
+                        continue;
+                    }
+                    if !is_turtle_bare_char(cur) {
+                        break;
+                    }
+                    trailing_dot_escaped = false;
                     pos += 1;
                 }
-                // Trailing '.' is a statement terminator unless preceded by digits in a decimal
-                // followed by digits (which wouldn't be trailing).
-                while pos > start && bytes.get(pos - 1) == Some(&b'.') {
-                    pos -= 1;
+                // Trailing unescaped '.' is a statement terminator.
+                if !trailing_dot_escaped {
+                    while pos > start && bytes.get(pos - 1) == Some(&b'.') {
+                        if pos >= start + 2 && bytes.get(pos - 2) == Some(&b'\\') {
+                            break;
+                        }
+                        pos -= 1;
+                    }
                 }
                 ensure!(
                     pos > start,
@@ -2057,7 +2329,7 @@ fn tokenize_turtle(input: &str, job: &Job) -> Result<Vec<Token>> {
                 } else if let Some(blank) = word.strip_prefix("_:") {
                     tokens.push(Token::BlankLabel(blank.to_owned()));
                 } else if let Some((pfx, local)) = word.split_once(':') {
-                    tokens.push(Token::Prefixed(pfx.to_owned(), local.to_owned()));
+                    tokens.push(Token::Prefixed(pfx.to_owned(), unescape_pn_local(local)));
                 } else if is_turtle_number_or_bool(word) {
                     tokens.push(Token::Number(word.to_owned()));
                 } else {
@@ -2071,6 +2343,90 @@ fn tokenize_turtle(input: &str, job: &Job) -> Result<Vec<Token>> {
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn is_pn_local_esc(b: u8) -> bool {
+    matches!(
+        b,
+        b'_' | b'~'
+            | b'.'
+            | b'-'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b'/'
+            | b'?'
+            | b'#'
+            | b'@'
+            | b'%'
+    )
+}
+
+fn unescape_pn_local(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn resolve_relative_iri(base: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        return base.to_owned();
+    }
+    let base_no_frag = base.split('#').next().unwrap_or(base);
+    if rel.starts_with('#') {
+        return format!("{base_no_frag}{rel}");
+    }
+    let base_no_query = base_no_frag.split('?').next().unwrap_or(base_no_frag);
+    if rel.starts_with('?') {
+        return format!("{base_no_query}{rel}");
+    }
+    if let Some(scheme_pos) = base_no_query.find("://") {
+        let after_scheme = scheme_pos + 3;
+        let rest = base_no_query.get(after_scheme..).unwrap_or("");
+        if rel.starts_with('/') {
+            let auth_end = rest
+                .find('/')
+                .map_or(base_no_query.len(), |i| after_scheme + i);
+            let origin = base_no_query.get(..auth_end).unwrap_or(base_no_query);
+            return format!("{origin}{rel}");
+        }
+        if !rest.contains('/') {
+            // Authority-only base like `aff4://vol-uuid` without trailing slash.
+            return format!("{base_no_query}/{rel}");
+        }
+        if base_no_query.ends_with('/') {
+            return format!("{base_no_query}{rel}");
+        }
+        if let Some(last_slash) = base_no_query.rfind('/') {
+            let prefix = base_no_query.get(..=last_slash).unwrap_or(base_no_query);
+            return format!("{prefix}{rel}");
+        }
+    }
+    if base.ends_with(['/', '#']) {
+        format!("{base}{rel}")
+    } else {
+        format!("{base}/{rel}")
+    }
 }
 
 fn is_turtle_bare_char(b: u8) -> bool {
@@ -2200,7 +2556,7 @@ impl TurtleParser<'_> {
             return raw.to_owned();
         }
         match &self.base {
-            Some(base) => format!("{base}{raw}"),
+            Some(base) => resolve_relative_iri(base, raw),
             None => raw.to_owned(),
         }
     }
@@ -2268,8 +2624,11 @@ impl TurtleParser<'_> {
                     }
                 }
                 _ => {
+                    let started_with_blank = self.peek() == Some(&Token::LBracket);
                     let subj = self.parse_subject(0)?;
-                    self.parse_predicate_object_list(&subj, 0)?;
+                    if !(started_with_blank && self.peek() == Some(&Token::Dot)) {
+                        self.parse_predicate_object_list(&subj, 0)?;
+                    }
                     ensure!(
                         self.next()? == Token::Dot,
                         "Turtle 三元组语句缺少终止符 '.'"
@@ -2379,6 +2738,7 @@ impl TurtleParser<'_> {
 }
 
 fn parse_turtle(text: &str, job: &Job) -> Result<RdfGraph> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let tokens = tokenize_turtle(text, job)?;
     let mut parser = TurtleParser {
         tokens,
@@ -2457,5 +2817,95 @@ memory capture""" .
 "#;
         let g = parse_turtle(bad_codec, &Job::default()).unwrap();
         assert!(parse_compression_codec(&g, "aff4://s").is_err());
+    }
+
+    #[test]
+    fn turtle_handles_bom_base_without_slash_pn_local_esc_and_top_level_blank() {
+        let ttl = "\u{feff}@prefix aff4: <http://aff4.org/Schema#> .\n\
+@base <aff4://vol-nobase-slash> .\n\
+[ a aff4:Annotation ; aff4:note \"standalone\" ] .\n\
+<PhysicalMemory>\n\
+    a aff4:Map ;\n\
+    aff4:category aff4:memory\\/physical ;\n\
+    aff4:size 4096 .\n\
+<Other>\n\
+    a aff4:Image ;\n\
+    aff4:category aff4:memory\\/physical ;\n\
+    aff4:dataStream <urn:uuid:opaque-map> .\n";
+        let g = parse_turtle(ttl, &Job::default()).unwrap();
+        assert!(g.has_type("aff4://vol-nobase-slash/PhysicalMemory", "Map"));
+        assert!(
+            g.values("aff4://vol-nobase-slash/PhysicalMemory", "category")
+                .any(|v| v == &RdfValue::Iri("http://aff4.org/Schema#memory/physical".into()))
+        );
+        assert_eq!(
+            resolve_relative_iri("http://example.org/a/b", "c"),
+            "http://example.org/a/c"
+        );
+        assert_eq!(
+            resolve_relative_iri("aff4://vol-1", "PhysicalMemory"),
+            "aff4://vol-1/PhysicalMemory"
+        );
+        assert_eq!(
+            resolve_relative_iri("aff4://vol-1/", "PhysicalMemory"),
+            "aff4://vol-1/PhysicalMemory"
+        );
+    }
+
+    #[test]
+    fn bevy_index_auto_detects_12b_8b_and_sentinel_4b_and_rejects_bad_offsets() {
+        let job = Job::default();
+        let bevy_len = 500u64;
+
+        // 12-byte (u64, u32) strictly contiguous (2 chunks, 24 bytes) without expected_chunks
+        let mut idx12 = Vec::new();
+        idx12.extend_from_slice(&0u64.to_le_bytes());
+        idx12.extend_from_slice(&200u32.to_le_bytes());
+        idx12.extend_from_slice(&200u64.to_le_bytes());
+        idx12.extend_from_slice(&300u32.to_le_bytes());
+        let s12 = parse_bevy_index(&idx12, bevy_len, None, &job).unwrap();
+        assert_eq!(s12.len(), 2);
+        assert_eq!((s12[0].offset, s12[0].length), (0, 200));
+        assert_eq!((s12[1].offset, s12[1].length), (200, 300));
+
+        // 8-byte (u32, u32) strictly contiguous (2 chunks, 16 bytes) without expected_chunks
+        let mut idx8 = Vec::new();
+        idx8.extend_from_slice(&0u32.to_le_bytes());
+        idx8.extend_from_slice(&150u32.to_le_bytes());
+        idx8.extend_from_slice(&150u32.to_le_bytes());
+        idx8.extend_from_slice(&350u32.to_le_bytes());
+        let s8 = parse_bevy_index(&idx8, bevy_len, None, &job).unwrap();
+        assert_eq!(s8.len(), 2);
+        assert_eq!((s8[0].offset, s8[0].length), (0, 150));
+        assert_eq!((s8[1].offset, s8[1].length), (150, 350));
+
+        // 4-byte sentinel-terminated [0, 200, 500] without expected_chunks -> 2 chunks, no 0-len!
+        let mut idx4s = Vec::new();
+        for v in [0u32, 200, 500] {
+            idx4s.extend_from_slice(&v.to_le_bytes());
+        }
+        let s4s = parse_bevy_index(&idx4s, bevy_len, None, &job).unwrap();
+        assert_eq!(s4s.len(), 2);
+        assert_eq!((s4s[0].offset, s4s[0].length), (0, 200));
+        assert_eq!((s4s[1].offset, s4s[1].length), (200, 300));
+
+        // Reject non-zero first offset
+        let mut bad_first = Vec::new();
+        for v in [4u32, 200] {
+            bad_first.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(parse_bevy_index(&bad_first, bevy_len, Some(2), &job).is_err());
+
+        // Reject duplicate offset (zero-length chunk)
+        let mut bad_dup = Vec::new();
+        for v in [0u32, 200, 200] {
+            bad_dup.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(parse_bevy_index(&bad_dup, bevy_len, Some(3), &job).is_err());
+
+        // Deflated cache budget covers full MAX_DEFLATED_MEMBER_BYTES
+        const {
+            assert!(DEFLATED_CACHE_BUDGET_BYTES >= MAX_DEFLATED_MEMBER_BYTES);
+        }
     }
 }

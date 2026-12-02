@@ -156,6 +156,7 @@ pub struct Info {
     pub incomplete: bool,
     pub ram_pages: u64,
     pub dumped_pages: u64,
+    pub unwritten_pages: u64,
     pub filtered_zero_pages: u64,
     pub excluded_pages: u64,
 }
@@ -263,13 +264,17 @@ impl Kdump {
             (0, max_mapnr)
         };
 
-        let bitmap_total_bytes_u64 = u64::from(dh.bitmap_blocks)
-            .checked_mul(block_size)
-            .context("kdump bitmap 大小溢出")?;
         ensure!(
-            bitmap_total_bytes_u64 >= 2 && bitmap_total_bytes_u64.is_multiple_of(2),
-            "kdump bitmap 总字节数无效 ({bitmap_total_bytes_u64})"
+            dh.bitmap_blocks >= 2 && dh.bitmap_blocks.is_multiple_of(2),
+            "kdump bitmap_blocks 必须为 >= 2 的偶数 ({})",
+            dh.bitmap_blocks
         );
+        let single_bitmap_bytes_u64 = u64::from(dh.bitmap_blocks / 2)
+            .checked_mul(block_size)
+            .context("kdump 单 bitmap 大小溢出")?;
+        let bitmap_total_bytes_u64 = single_bitmap_bytes_u64
+            .checked_mul(2)
+            .context("kdump bitmap 总大小溢出")?;
         let offset_page_desc = bitmap_offset
             .checked_add(bitmap_total_bytes_u64)
             .context("kdump page_desc 表偏移溢出")?;
@@ -278,8 +283,8 @@ impl Kdump {
             "kdump bitmap 区域超出文件长度 ({offset_page_desc:#x} > {file_len:#x})"
         );
 
-        let single_bitmap_bytes = usize::try_from(bitmap_total_bytes_u64 / 2)
-            .context("kdump 单 bitmap 长度超出地址空间")?;
+        let single_bitmap_bytes =
+            usize::try_from(single_bitmap_bytes_u64).context("kdump 单 bitmap 长度超出地址空间")?;
         ensure!(
             single_bitmap_bytes <= MAX_BITMAP_BYTES,
             "kdump bitmap 过大 ({single_bitmap_bytes} 字节，上限 {MAX_BITMAP_BYTES})"
@@ -307,9 +312,12 @@ impl Kdump {
         let mut rank_prefix = Vec::with_capacity(rank_blocks);
         let mut ram_pages = 0u64;
         let mut dumped_pages = 0u64;
+        let mut unwritten_pages = 0u64;
         let mut filtered_zero_pages = 0u64;
         let mut excluded_pages = 0u64;
         let mut segments: Vec<Segment> = Vec::new();
+        let mut desc_reader =
+            IncompleteDescReader::new(file, dh.endian, offset_page_desc, file_len, block_size);
 
         for byte_idx in 0..needed_bitmap_bytes {
             if byte_idx.is_multiple_of(RANK_STRIDE_BYTES) {
@@ -326,21 +334,55 @@ impl Kdump {
             // Clear out-of-range bits in bitmap2 so `pfn_rank` uses the exact same masked bits.
             *bitmap2.at_mut(byte_idx)? = b2;
 
-            // A page marked dumpable (bitmap2=1) must also exist in physical RAM (bitmap1=1);
-            // mask b1_effective = b1 | b2 only after rejecting inconsistent bitmaps?
-            // Note: Some older makedumpfile edge cases can leave bitmap2 subset of bitmap1.
             ensure!(
                 b2 & !b1 == 0,
                 "kdump 2nd bitmap 在 PFN {base_pfn:#x}.. 处引用了 1st bitmap 中不存在的物理空洞"
             );
 
             let filtered = b1 & !b2;
+            let base_rank = dumped_pages;
             ram_pages += u64::from(b1.count_ones());
             dumped_pages += u64::from(b2.count_ones());
             if zero_excluded_only {
                 filtered_zero_pages += u64::from(filtered.count_ones());
             } else {
                 excluded_pages += u64::from(filtered.count_ones());
+            }
+
+            if incomplete {
+                let mut rank = base_rank;
+                for bit in 0..8u64 {
+                    let mask = 1u8 << bit;
+                    let is_dumped = (b2 & mask) != 0;
+                    let is_filtered_zero = zero_excluded_only && (filtered & mask) != 0;
+                    if !is_dumped && !is_filtered_zero {
+                        continue;
+                    }
+                    let pfn = base_pfn + bit;
+                    let include = if is_dumped {
+                        let cur_rank = rank;
+                        rank += 1;
+                        if cur_rank.is_multiple_of(4096) {
+                            job.check()?;
+                        }
+                        if desc_reader.is_written(cur_rank)? {
+                            true
+                        } else {
+                            unwritten_pages += 1;
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if include {
+                        let start = pfn.checked_mul(block_size).context("kdump 物理地址溢出")?;
+                        let end = start
+                            .checked_add(block_size)
+                            .context("kdump 物理地址溢出")?;
+                        push_segment(&mut segments, start, end)?;
+                    }
+                }
+                continue;
             }
 
             let readable_mask = if zero_excluded_only { b1 } else { b2 };
@@ -372,7 +414,7 @@ impl Kdump {
 
         ensure!(
             !segments.is_empty(),
-            "kdump 镜像不包含任何可读物理内存页 (ram_pages={ram_pages}, dumped_pages={dumped_pages})"
+            "kdump 镜像不包含任何可读物理内存页 (ram_pages={ram_pages}, dumped_pages={dumped_pages}, unwritten_pages={unwritten_pages})"
         );
 
         let desc_table_bytes = dumped_pages
@@ -468,10 +510,9 @@ impl Kdump {
             notes.push("endian=big".into());
         }
         if incomplete {
-            notes.push(
-                "WARNING: DUMP_DH_COMPRESSED_INCOMPLETE (转储不完整，未写入页将返回缺页诊断)"
-                    .into(),
-            );
+            notes.push(format!(
+                "WARNING: DUMP_DH_COMPRESSED_INCOMPLETE (转储不完整，已排除 {unwritten_pages} 个未写入/越界页，直接读取将返回缺页诊断)"
+            ));
         }
         if dh.status & DUMP_DH_EXCLUDED_VMEMMAP != 0 {
             notes.push("DUMP_DH_EXCLUDED_VMEMMAP".into());
@@ -500,6 +541,7 @@ impl Kdump {
             incomplete,
             ram_pages,
             dumped_pages,
+            unwritten_pages,
             filtered_zero_pages,
             excluded_pages,
         };
@@ -529,6 +571,54 @@ impl Kdump {
 
     pub fn segments(&self) -> Vec<Segment> {
         self.segments.clone()
+    }
+
+    pub fn block_size(&self) -> u64 {
+        self.block_size
+    }
+
+    /// If `address` lies inside a provably filtered zero-page run (`dump_level == DL_EXCLUDE_ZERO`,
+    /// 1st bitmap=1, 2nd bitmap=0), return the end physical address of the contiguous zero run
+    /// clamped to `limit`.
+    pub fn zero_run_end(&self, address: u64, limit: u64) -> Option<u64> {
+        if !self.zero_excluded_only || address >= limit {
+            return None;
+        }
+        let mut pfn = address >> self.block_shift;
+        let max_pfn = limit.div_ceil(self.block_size).min(self.end_pfn);
+        if pfn < self.start_pfn || pfn >= max_pfn {
+            return None;
+        }
+        if !self.bitmap_bit(&self.bitmap1, pfn) || self.bitmap_bit(&self.bitmap2, pfn) {
+            return None;
+        }
+        pfn += 1;
+        // Advance whole 8-PFN bytes quickly when all 8 bits are filtered-zero.
+        while pfn < max_pfn && (pfn & 7) != 0 {
+            if !self.bitmap_bit(&self.bitmap1, pfn) || self.bitmap_bit(&self.bitmap2, pfn) {
+                return Some((pfn << self.block_shift).min(limit));
+            }
+            pfn += 1;
+        }
+        while pfn.saturating_add(8) <= max_pfn {
+            let Ok(byte_idx) = usize::try_from(pfn >> 3) else {
+                break;
+            };
+            if self.bitmap1.get(byte_idx) == Some(&0xff)
+                && self.bitmap2.get(byte_idx) == Some(&0x00)
+            {
+                pfn += 8;
+            } else {
+                break;
+            }
+        }
+        while pfn < max_pfn {
+            if !self.bitmap_bit(&self.bitmap1, pfn) || self.bitmap_bit(&self.bitmap2, pfn) {
+                break;
+            }
+            pfn += 1;
+        }
+        Some((pfn << self.block_shift).min(limit))
     }
 
     /// Read physical memory bytes at `address`.
@@ -744,6 +834,74 @@ impl Kdump {
     }
 }
 
+/// Buffered sequential `page_desc_t` reader used only when `DUMP_DH_COMPRESSED_INCOMPLETE`
+/// is set so unwritten or truncated page descriptors are excluded from readable `segments`.
+struct IncompleteDescReader<'a> {
+    file: &'a File,
+    endian: Endian,
+    offset_page_desc: u64,
+    file_len: u64,
+    max_stored: u64,
+    buf_start_rank: u64,
+    buf_count: u64,
+    buf: Vec<u8>,
+}
+
+impl<'a> IncompleteDescReader<'a> {
+    const BATCH_DESCS: usize = 4096;
+
+    fn new(
+        file: &'a File,
+        endian: Endian,
+        offset_page_desc: u64,
+        file_len: u64,
+        block_size: u64,
+    ) -> Self {
+        Self {
+            file,
+            endian,
+            offset_page_desc,
+            file_len,
+            max_stored: block_size.saturating_mul(2).saturating_add(4096),
+            buf_start_rank: 0,
+            buf_count: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn is_written(&mut self, rank: u64) -> Result<bool> {
+        let Some(desc_off) = rank
+            .checked_mul(PAGE_DESC_SIZE)
+            .and_then(|d| self.offset_page_desc.checked_add(d))
+        else {
+            return Ok(false);
+        };
+        if desc_off
+            .checked_add(PAGE_DESC_SIZE)
+            .is_none_or(|e| e > self.file_len)
+        {
+            return Ok(false);
+        }
+        if rank < self.buf_start_rank || rank >= self.buf_start_rank + self.buf_count {
+            let avail_descs = (self.file_len - desc_off) / PAGE_DESC_SIZE;
+            let count = avail_descs.min(Self::BATCH_DESCS as u64);
+            let bytes = usize::try_from(count * PAGE_DESC_SIZE)?;
+            self.buf.resize(bytes, 0);
+            self.file.read_exact_at(&mut self.buf, desc_off)?;
+            self.buf_start_rank = rank;
+            self.buf_count = count;
+        }
+        let idx = usize::try_from(rank - self.buf_start_rank)?;
+        let base = idx * usize::try_from(PAGE_DESC_SIZE)?;
+        let offset = self.endian.u64(&self.buf, base)?;
+        let size = u64::from(self.endian.u32(&self.buf, base + 8)?);
+        Ok(offset != 0
+            && size != 0
+            && size <= self.max_stored
+            && offset.checked_add(size).is_some_and(|e| e <= self.file_len))
+    }
+}
+
 fn push_segment(segments: &mut Vec<Segment>, start: u64, end: u64) -> Result<()> {
     if let Some(last) = segments.last_mut()
         && last.end == start
@@ -806,7 +964,10 @@ fn parse_disk_dump_header(
             (1..=MAX_SUB_HDR_BLOCKS).contains(&sub_hdr_size),
             "kdump sub_hdr_size 无效 ({sub_hdr_size})"
         );
-        ensure!(bitmap_blocks >= 1, "kdump bitmap_blocks 不能为 0");
+        ensure!(
+            bitmap_blocks >= 2 && bitmap_blocks.is_multiple_of(2),
+            "kdump bitmap_blocks 必须为 >= 2 的偶数 ({bitmap_blocks})"
+        );
         let nr_cpus = u32::try_from(nr_cpus_i).unwrap_or(0);
 
         Ok(DiskDumpHeader {
