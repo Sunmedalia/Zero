@@ -904,36 +904,65 @@ fn build_section(
     }
 }
 
-fn is_external_endpoint(endpoint: &str) -> bool {
+fn is_non_external_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_unspecified() || mapped.is_loopback();
+            }
+            false
+        }
+    }
+}
+
+fn parse_endpoint_ip(endpoint: &str) -> Option<std::net::IpAddr> {
+    use std::str::FromStr;
+
     let trimmed = endpoint.trim();
     if trimmed.is_empty()
         || trimmed == "*"
         || trimmed == "*:0"
         || trimmed == "-"
         || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('@')
     {
-        return false;
+        return None;
     }
-    // Extract host before the last ':' (handles IPv4:port and [IPv6]:port).
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
-    } else if let Some((h, _)) = trimmed.rsplit_once(':') {
-        h
-    } else {
-        trimmed
+
+    let parse_host = |raw: &str| -> Option<std::net::IpAddr> {
+        let host = raw.split('%').next().unwrap_or(raw).trim();
+        std::net::IpAddr::from_str(host).ok()
     };
-    let host = host.trim();
-    if host.is_empty()
-        || host == "*"
-        || host == "0.0.0.0"
-        || host == "::"
-        || host == "::1"
-        || host == "127.0.0.1"
-        || host.starts_with("127.")
-    {
-        return false;
+
+    // Bracketed IPv6: `[addr]` or `[addr]:port`.
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let host = rest.split(']').next()?;
+        return parse_host(host);
     }
-    true
+
+    // Bare IPv4 or bare IPv6 (e.g. `::`, `::1`, `::ffff:127.0.0.1`, `2001:db8::1`).
+    if let Some(ip) = parse_host(trimmed) {
+        return Some(ip);
+    }
+
+    // Unbracketed `ipv4:port` (single colon, numeric port or `*`).
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && (port == "*" || port.parse::<u16>().is_ok())
+    {
+        return parse_host(host);
+    }
+
+    None
+}
+
+fn is_external_endpoint(endpoint: &str) -> bool {
+    parse_endpoint_ip(endpoint).is_some_and(|ip| !is_non_external_ip(ip))
 }
 
 fn is_trackable_module(module: &str) -> bool {
@@ -1053,6 +1082,67 @@ fn finalize_entity_group(
     }
 }
 
+/// Normalize Windows NT/Win32 module paths (e.g. `C:\Windows\System32\ntdll.dll`,
+/// `\Device\HarddiskVolume2\Windows\System32\ntdll.dll`, `\??\C:\...`, `\SystemRoot\...`)
+/// into a single canonical lowercase grouping key while preserving POSIX paths.
+fn normalize_module_key(module: &str) -> String {
+    let trimmed = module.trim();
+    let bytes = trimmed.as_bytes();
+    let has_drive = bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':');
+    let is_windows = trimmed.contains('\\') || has_drive;
+    if !is_windows {
+        return trimmed.to_owned();
+    }
+
+    let mut path = trimmed.replace('/', "\\").to_ascii_lowercase();
+    loop {
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            path = rest.to_owned();
+        } else if let Some(rest) = path.strip_prefix(r"\??\") {
+            path = rest.to_owned();
+        } else {
+            break;
+        }
+    }
+    if let Some(rest) = path.strip_prefix(r"\device\harddiskvolume") {
+        let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        if after_digits.starts_with('\\') {
+            path = after_digits.to_owned();
+        }
+    }
+    let pb = path.as_bytes();
+    if pb.len() >= 2
+        && pb.first().is_some_and(u8::is_ascii_alphabetic)
+        && pb.get(1) == Some(&b':')
+        && let Some(rest) = path.get(2..)
+    {
+        path = rest.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix(r"\systemroot\") {
+        path = format!(r"\windows\{rest}");
+    } else if let Some(rest) = path.strip_prefix(r"systemroot\") {
+        path = format!(r"\windows\{rest}");
+    }
+
+    // Collapse duplicate backslashes while keeping a single leading backslash if present.
+    let mut collapsed = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '\\' {
+            if !prev_slash {
+                collapsed.push('\\');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    collapsed
+}
+
 fn build_module_entities(pid_signals: &[(u32, &[EvidenceSignal])]) -> Vec<EntitySignalGroup> {
     let mut by_module: BTreeMap<String, (String, Vec<u32>, Vec<EvidenceSignal>)> = BTreeMap::new();
     for &(pid, signals) in pid_signals {
@@ -1063,7 +1153,7 @@ fn build_module_entities(pid_signals: &[(u32, &[EvidenceSignal])]) -> Vec<Entity
             if !is_trackable_module(module) {
                 continue;
             }
-            let key = module.trim().to_ascii_lowercase();
+            let key = normalize_module_key(module);
             let entry = by_module
                 .entry(key)
                 .or_insert_with(|| (module.trim().to_owned(), Vec::new(), Vec::new()));
@@ -1076,13 +1166,7 @@ fn build_module_entities(pid_signals: &[(u32, &[EvidenceSignal])]) -> Vec<Entity
     let mut groups: Vec<EntitySignalGroup> = by_module
         .into_iter()
         .map(|(key, (display, pids, sigs))| {
-            let basename = path_basename_lower(&display);
-            let name = if basename.is_empty() {
-                display.clone()
-            } else {
-                display
-            };
-            finalize_entity_group("module", key, name, sigs, pids)
+            finalize_entity_group("module", key, display, sigs, pids)
         })
         .collect();
     groups.sort_by(|a, b| {
@@ -3302,5 +3386,85 @@ mod tests {
         assert!(entity_map[&300][0].noise_reason.is_some());
         assert_eq!(entity_map[&400][0].priority, SignalPriority::High);
         assert!(entity_map[&400][0].noise_reason.is_none());
+    }
+
+    #[test]
+    fn external_endpoint_and_module_path_normalization_handle_ipv6_unix_and_nt_paths() {
+        // Unspecified, loopback, bare IPv6, IPv4-mapped loopback, and Linux AF_UNIX paths are NOT external.
+        for non_external in [
+            "",
+            "*",
+            "*:0",
+            "-",
+            "N/A",
+            "0.0.0.0:0",
+            "127.0.0.1:8080",
+            "127.0.0.53:53",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+            "[::]:443",
+            "[::1]:8080",
+            "[::ffff:127.0.0.1]:443",
+            "[::ffff:0.0.0.0]:0",
+            "/run/systemd/journal/stdout",
+            "@/tmp/.X11-unix/X0",
+        ] {
+            assert!(
+                !is_external_endpoint(non_external),
+                "expected non-external: {non_external}"
+            );
+        }
+        // Genuine external IPv4 / IPv6 endpoints ARE external.
+        for external in [
+            "198.51.100.7:443",
+            "198.51.100.7",
+            "[2001:db8::1]:443",
+            "2001:db8::1",
+            "::ffff:198.51.100.7",
+            "[::ffff:198.51.100.7]:8443",
+        ] {
+            assert!(
+                is_external_endpoint(external),
+                "expected external: {external}"
+            );
+        }
+
+        // Equivalent Windows NT/Win32 paths must merge into one module entity, while POSIX paths stay distinct.
+        let mk_sig = |module: &str| {
+            EvidenceSignal::build(
+                SignalPriority::High,
+                "ETW_PATCH",
+                "hooking",
+                "ETW",
+                "windows.findevil",
+                Some("0x7ff01000".into()),
+                Some(module.into()),
+                None,
+                true,
+                "patch",
+                "detail",
+            )
+        };
+        let s1 = vec![
+            mk_sig(r"C:\Windows\System32\ntdll.dll"),
+            mk_sig(r"\Device\HarddiskVolume2\Windows\System32\ntdll.dll"),
+        ];
+        let s2 = vec![
+            mk_sig(r"\??\C:\Windows\System32\ntdll.dll"),
+            mk_sig(r"\SystemRoot\System32\ntdll.dll"),
+            mk_sig(r"\Windows\System32\ntdll.dll"),
+            mk_sig("/usr/lib/libevil.so"),
+        ];
+        let groups = build_module_entities(&[(100, &s1), (200, &s2)]);
+        assert_eq!(groups.len(), 2, "groups={groups:?}");
+        let ntdll = groups
+            .iter()
+            .find(|g| g.entity_id == r"\windows\system32\ntdll.dll")
+            .expect("merged ntdll entity missing");
+        assert_eq!(ntdll.signal_count, 5);
+        assert_eq!(ntdll.related_pids, vec![100, 200]);
+        assert!(groups.iter().any(|g| g.entity_id == "/usr/lib/libevil.so"));
     }
 }

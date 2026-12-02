@@ -634,7 +634,16 @@ pub(super) fn reconstruct_pe_with_layout(
     ensure!(sections <= 96 && sec_table_end <= 4096, "PE 节表越界");
 
     let magic = le_u16(&b, opt).context("PE 可选头 magic 越界")?;
+    ensure!(
+        magic == 0x10b || magic == 0x20b,
+        "PE 可选头 magic 无效: {magic:#x}"
+    );
     let wide = magic == 0x20b;
+    let min_optional = if wide { 112usize } else { 96usize };
+    ensure!(
+        optional >= min_optional,
+        "PE SizeOfOptionalHeader 过小 ({optional} < {min_optional})"
+    );
     let orig_image_base = if wide {
         le_u64(&b, opt + 24).context("PE32+ ImageBase 越界")?
     } else {
@@ -773,6 +782,17 @@ pub(super) fn reconstruct_pe_with_layout(
         });
     }
 
+    let mut seen_vas = HashSet::with_capacity(parsed.len());
+    for sec in &parsed {
+        if sec.va != 0 {
+            ensure!(
+                seen_vas.insert(sec.va),
+                "PE 节表存在重复 VirtualAddress ({:#x})",
+                sec.va
+            );
+        }
+    }
+
     let mut order: Vec<usize> = (0..parsed.len()).collect();
     order.sort_by_key(|&idx| (parsed.get(idx).map_or(0, |s| s.va), idx));
 
@@ -867,6 +887,14 @@ pub(super) fn reconstruct_pe_with_layout(
     b.at_mut(opt + 60..opt + 64)?
         .copy_from_slice(&new_headers.to_le_bytes());
     b.at_mut(opt + 64..opt + 68)?.fill(0); // Clear invalidated PE CheckSum.
+    // Clear invalidated Authenticode Security Directory (DataDirectory[4]) if present inside OptionalHeader.
+    let dd_base = opt
+        .checked_add(min_optional)
+        .context("PE 数据目录偏移溢出")?;
+    let num_rva = le_u32(&b, dd_base - 4).unwrap_or(0);
+    if num_rva > 4 && optional >= min_optional + 5 * 8 {
+        b.at_mut(dd_base + 32..dd_base + 40)?.fill(0);
+    }
     if wide {
         b.at_mut(opt + 24..opt + 32)?
             .copy_from_slice(&base.to_le_bytes());
@@ -1516,6 +1544,156 @@ mod tests {
         assert_eq!(
             hash_unmap.finalize().as_slice(),
             Sha256::digest(&out_unmap).as_slice()
+        );
+    }
+
+    #[test]
+    fn realign_and_unmap_reject_undersized_optional_header_duplicate_va_support_pe32_and_clear_security_dir()
+     {
+        // 1. Undersized SizeOfOptionalHeader (< 112 for PE32+) must fail before patching.
+        let mut bad_opt = synthetic_mapped_pe();
+        bad_opt[0x94..0x96].copy_from_slice(&64u16.to_le_bytes());
+        for layout in [PeLayout::Raw, PeLayout::Realign, PeLayout::Unmap] {
+            let mut out = Vec::new();
+            let mut hash = Sha256::new();
+            let err = reconstruct_pe_with_layout(
+                &mut |addr, dst| {
+                    let off = (addr - 0x10000) as usize;
+                    dst.copy_from_slice(&bad_opt[off..off + dst.len()]);
+                    Ok(())
+                },
+                0x10000,
+                layout,
+                &mut out,
+                &mut hash,
+                &Job::default(),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("SizeOfOptionalHeader"),
+                "unexpected error for {layout:?}: {err:#}"
+            );
+        }
+
+        // 2. Duplicate non-zero VirtualAddress across sections must be rejected in Realign/Unmap.
+        let mut dup_va = synthetic_mapped_pe();
+        let sec1 = 0x98 + 240 + 40;
+        dup_va[sec1 + 12..sec1 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        for layout in [PeLayout::Realign, PeLayout::Unmap] {
+            let mut out = Vec::new();
+            let mut hash = Sha256::new();
+            let err = reconstruct_pe_with_layout(
+                &mut |addr, dst| {
+                    let off = (addr - 0x10000) as usize;
+                    dst.copy_from_slice(&dup_va[off..off + dst.len()]);
+                    Ok(())
+                },
+                0x10000,
+                layout,
+                &mut out,
+                &mut hash,
+                &Job::default(),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("重复 VirtualAddress"),
+                "unexpected error for {layout:?}: {err:#}"
+            );
+        }
+
+        // 3. PE32+ non-zero Authenticode Security Directory (DataDirectory[4]) is cleared on Realign.
+        let mut signed_pe64 = synthetic_mapped_pe();
+        let opt64 = 0x98;
+        signed_pe64[opt64 + 108..opt64 + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec_dir64 = opt64 + 112 + 4 * 8;
+        signed_pe64[sec_dir64..sec_dir64 + 4].copy_from_slice(&0x3800u32.to_le_bytes());
+        signed_pe64[sec_dir64 + 4..sec_dir64 + 8].copy_from_slice(&0x400u32.to_le_bytes());
+        let mut out64 = Vec::new();
+        let mut hash64 = Sha256::new();
+        reconstruct_pe_with_layout(
+            &mut |addr, dst| {
+                let off = (addr - 0x10000) as usize;
+                dst.copy_from_slice(&signed_pe64[off..off + dst.len()]);
+                Ok(())
+            },
+            0x10000,
+            PeLayout::Realign,
+            &mut out64,
+            &mut hash64,
+            &Job::default(),
+        )
+        .unwrap();
+        assert_eq!(&out64[sec_dir64..sec_dir64 + 8], &[0u8; 8]);
+
+        // 4. Valid PE32 (0x10b) reconstructs cleanly, patches 32-bit ImageBase, clears Security Directory,
+        // and rejects undersized PE32 SizeOfOptionalHeader (< 96).
+        let mut pe32 = vec![0u8; 0x3000];
+        pe32[..2].copy_from_slice(b"MZ");
+        pe32[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe32[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe32[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes()); // x86
+        pe32[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe32[0x94..0x96].copy_from_slice(&224u16.to_le_bytes());
+        let opt32 = 0x98;
+        pe32[opt32..opt32 + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        pe32[opt32 + 28..opt32 + 32].copy_from_slice(&0x0010_0000u32.to_le_bytes()); // original ImageBase
+        pe32[opt32 + 32..opt32 + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe32[opt32 + 36..opt32 + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe32[opt32 + 56..opt32 + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        pe32[opt32 + 60..opt32 + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe32[opt32 + 92..opt32 + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        let sec_dir32 = opt32 + 96 + 4 * 8;
+        pe32[sec_dir32..sec_dir32 + 4].copy_from_slice(&0x1800u32.to_le_bytes());
+        pe32[sec_dir32 + 4..sec_dir32 + 8].copy_from_slice(&0x200u32.to_le_bytes());
+        let sec32 = opt32 + 224;
+        pe32[sec32..sec32 + 8].copy_from_slice(b".text\0\0\0");
+        pe32[sec32 + 8..sec32 + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        pe32[sec32 + 12..sec32 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe32[sec32 + 16..sec32 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe32[sec32 + 20..sec32 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        pe32[0x1000..0x1004].copy_from_slice(b"X86!");
+
+        let mut out32 = Vec::new();
+        let mut hash32 = Sha256::new();
+        let rep32 = reconstruct_pe_with_layout(
+            &mut |addr, dst| {
+                let off = (addr - 0x0040_0000) as usize;
+                dst.copy_from_slice(&pe32[off..off + dst.len()]);
+                Ok(())
+            },
+            0x0040_0000,
+            PeLayout::Unmap,
+            &mut out32,
+            &mut hash32,
+            &Job::default(),
+        )
+        .unwrap();
+        assert_eq!(rep32.layout, "unmap");
+        assert_eq!(
+            u32::from_le_bytes(out32[opt32 + 28..opt32 + 32].try_into().unwrap()),
+            0x0040_0000
+        );
+        assert_eq!(&out32[sec_dir32..sec_dir32 + 8], &[0u8; 8]);
+        assert_eq!(rep32.size_of_headers, 0x200);
+        assert_eq!(&out32[0x200..0x204], b"X86!");
+
+        pe32[0x94..0x96].copy_from_slice(&80u16.to_le_bytes()); // < 96 for PE32
+        let mut bad32_out = Vec::new();
+        let mut bad32_hash = Sha256::new();
+        assert!(
+            reconstruct_pe_with_layout(
+                &mut |addr, dst| {
+                    let off = (addr - 0x0040_0000) as usize;
+                    dst.copy_from_slice(&pe32[off..off + dst.len()]);
+                    Ok(())
+                },
+                0x0040_0000,
+                PeLayout::Realign,
+                &mut bad32_out,
+                &mut bad32_hash,
+                &Job::default(),
+            )
+            .is_err()
         );
     }
 }

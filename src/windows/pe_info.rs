@@ -2,6 +2,8 @@
 //! and the fixed version resource of loaded modules.
 use super::*;
 use crate::bytes::{le_u16, le_u32, le_u64, push_spaced_hex};
+use capstone::prelude::*;
+use std::collections::HashMap;
 
 const IMPORT_LIMIT: u32 = 65536;
 const RESOURCE_LIMIT: usize = 4096;
@@ -410,7 +412,10 @@ pub(super) fn inspect_header_tamper(page: &[u8]) -> Option<HeaderTamper> {
 }
 
 /// Classify bytes from the start of a private or unbacked executable region.
-pub(super) fn classify_exec_region_bytes(bytes: &[u8]) -> ExecRegionContent {
+/// When `x64` is true, direct NT syscall stubs are additionally verified on
+/// Capstone 64-bit instruction boundaries; bare 2-byte `0f 05` matches never
+/// bypass Moneta JIT noise classification.
+pub(super) fn classify_exec_region_bytes(bytes: &[u8], x64: bool) -> ExecRegionContent {
     if bytes.is_empty() || bytes.iter().all(|&b| b == 0) {
         return ExecRegionContent::AllZero;
     }
@@ -467,10 +472,152 @@ pub(super) fn classify_exec_region_bytes(bytes: &[u8]) -> ExecRegionContent {
     {
         return ExecRegionContent::Shellcode("常见位置无关代码序言 (cld/call)");
     }
-    if memchr::memmem::find(bytes, &[0x0f, 0x05]).is_some() {
-        return ExecRegionContent::Shellcode("私有/无文件区含直接 syscall (0f 05)");
+    if x64 && has_direct_x64_syscall_stub(bytes) {
+        return ExecRegionContent::Shellcode(
+            "x64 直接系统调用桩 (mov r10,rcx + mov eax,ssn + syscall)",
+        );
     }
     ExecRegionContent::OpaqueCode
+}
+
+/// Confirm an x64 direct Windows NT syscall stub on real Capstone instruction boundaries
+/// (`mov r10, rcx` + `mov eax, ssn` + `syscall`, optionally followed by `ret`), avoiding
+/// false positives from incidental `0f 05` bytes inside JIT code or constant pools.
+fn has_direct_x64_syscall_stub(bytes: &[u8]) -> bool {
+    const MAX_SYSCALL_HITS: usize = 16;
+    const LOOKBACK_BYTES: usize = 24;
+    const LOOKAHEAD_BYTES: usize = 16;
+
+    let mut cs: Option<Capstone> = None;
+    let mut search_from = 0usize;
+    let mut checked = 0usize;
+
+    while search_from + 2 <= bytes.len() && checked < MAX_SYSCALL_HITS {
+        let Some(slice) = bytes.get(search_from..) else {
+            break;
+        };
+        let Some(rel) = memchr::memmem::find(slice, &[0x0f, 0x05]) else {
+            break;
+        };
+        let pos = search_from.saturating_add(rel);
+        search_from = pos.saturating_add(2);
+        checked += 1;
+
+        let win_start = pos.saturating_sub(LOOKBACK_BYTES);
+        let Some(prefix) = bytes.get(win_start..pos) else {
+            continue;
+        };
+
+        // Locate plausible x64 NT syscall stub starts (`mov r10, rcx` or `mov eax, imm32(<0x10000)`).
+        let mut starts: Vec<usize> = Vec::new();
+        for (i, _) in prefix.iter().enumerate() {
+            let abs = win_start.saturating_add(i);
+            let sub = prefix.get(i..).unwrap_or(&[]);
+            let is_mov_r10_rcx =
+                sub.starts_with(&[0x4c, 0x8b, 0xd1]) || sub.starts_with(&[0x49, 0x89, 0xca]);
+            let is_mov_eax_ssn = sub.first() == Some(&0xb8)
+                && sub.len() >= 5
+                && sub.get(3) == Some(&0x00)
+                && sub.get(4) == Some(&0x00);
+            if is_mov_r10_rcx || is_mov_eax_ssn {
+                starts.push(abs);
+            }
+        }
+        if starts.is_empty() {
+            continue;
+        }
+
+        let decoder = match &cs {
+            Some(existing) => existing,
+            None => {
+                let Ok(built) = Capstone::new()
+                    .x86()
+                    .mode(capstone::arch::x86::ArchMode::Mode64)
+                    .detail(true)
+                    .build()
+                else {
+                    return false;
+                };
+                cs.insert(built)
+            }
+        };
+
+        let win_end = pos
+            .saturating_add(2)
+            .saturating_add(LOOKAHEAD_BYTES)
+            .min(bytes.len());
+        for start in starts {
+            let Some(window) = bytes.get(start..win_end) else {
+                continue;
+            };
+            let Ok(insns) = decoder.disasm_all(window, start as u64) else {
+                continue;
+            };
+            let mut wrote_r10 = false;
+            let mut wrote_eax = false;
+            let mut mov_r10_rcx = false;
+            let mut mov_eax_imm = false;
+            let mut saw_syscall = false;
+            let mut after_syscall_steps = 0usize;
+
+            for insn in insns.iter() {
+                let op = insn.mnemonic().unwrap_or_default();
+                let ops = insn.op_str().unwrap_or_default();
+                let Ok(detail) = decoder.insn_detail(insn) else {
+                    break;
+                };
+                let arch = detail.arch_detail();
+                let Some(x86) = arch.x86() else {
+                    break;
+                };
+                if x86.opcode().iter().all(|&b| b == 0) {
+                    break;
+                }
+
+                if saw_syscall {
+                    if op == "ret" {
+                        return true;
+                    }
+                    after_syscall_steps += 1;
+                    if after_syscall_steps >= 2 || matches!(op, "jmp" | "call" | "int3" | "int") {
+                        break;
+                    }
+                    continue;
+                }
+
+                if insn.address() == pos as u64 && op == "syscall" {
+                    if wrote_r10 && wrote_eax {
+                        if pos.saturating_add(2) == bytes.len() || (mov_r10_rcx && mov_eax_imm) {
+                            return true;
+                        }
+                        saw_syscall = true;
+                        continue;
+                    }
+                    break;
+                }
+                if insn.address() > pos as u64 {
+                    break;
+                }
+                if matches!(op, "jmp" | "call" | "ret" | "leave" | "int3" | "int") {
+                    break;
+                }
+                if op == "mov" && ops == "r10, rcx" {
+                    mov_r10_rcx = true;
+                }
+                if op == "mov" && ops.starts_with("eax, ") && !ops.contains('[') {
+                    mov_eax_imm = true;
+                }
+                for reg in detail.regs_write() {
+                    match decoder.reg_name(*reg).as_deref() {
+                        Some("r10") => wrote_r10 = true,
+                        Some("eax" | "rax") => wrote_eax = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Detect common x86/x64 inline trampoline hooks and ETW/AMSI neutralization patches.
@@ -753,44 +900,88 @@ impl Windows<'_> {
         }
         Ok(())
     }
-    /// RVA of an exported name, walking the export name table.
-    fn export_rva(
+    /// Single-pass batch resolution of exported function RVAs from a PE export table.
+    /// Polls `job.check()?`, validates checked offsets and ordinal bounds, and skips
+    /// PE Export Forwarder entries whose RVA falls inside `[directory, directory + size)`.
+    pub(super) fn lookup_export_rvas<'a>(
         &self,
         vm: &Memory<'_>,
         base: u64,
         header: &Header,
-        wanted: &str,
-    ) -> Result<Option<u32>> {
+        wanted: &[&'a str],
+        job: &Job,
+    ) -> Result<Vec<(&'a str, u32)>> {
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
         let (directory, size) = header.exports;
         if directory == 0 || size == 0 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
+        let dir_end = directory.checked_add(size).context("导出目录范围溢出")?;
         let mut table = [0u8; 40];
         self.read_image(vm, base, directory, &mut table)?;
         let word = |at: usize| le_u32(&table, at).unwrap_or_default();
-        let (names, functions, name_table, ordinals) = (word(24), word(28), word(32), word(36));
+        let (number_of_functions, names, functions, name_table, ordinals) =
+            (word(20), word(24), word(28), word(32), word(36));
         ensure!(names <= IMPORT_LIMIT, "导出名称数量超限");
-        let mut pointers = vec![0u8; names as usize * 4];
+        let ptr_bytes = usize::try_from(names)?
+            .checked_mul(4)
+            .context("导出名称表大小溢出")?;
+        let mut pointers = vec![0u8; ptr_bytes];
         self.read_image(vm, base, name_table, &mut pointers)?;
+
+        let mut remaining: HashMap<&str, usize> = HashMap::with_capacity(wanted.len());
+        for (idx, &name) in wanted.iter().enumerate() {
+            remaining.entry(name).or_insert(idx);
+        }
+        let mut resolved: Vec<Option<(&'a str, u32)>> = vec![None; wanted.len()];
+
         for (index, pointer) in pointers.chunks_exact(4).enumerate() {
+            job.check()?;
             let rva = u32::from_le_bytes(pointer.try_into()?);
-            if self
-                .ascii_at(vm, base, rva)
-                .is_ok_and(|name| name == wanted)
+            let Ok(name) = self.ascii_at(vm, base, rva) else {
+                continue;
+            };
+            let Some(&slot) = remaining.get(name.as_str()) else {
+                continue;
+            };
+            let ord_off = u32::try_from(index)?
+                .checked_mul(2)
+                .and_then(|o| ordinals.checked_add(o))
+                .context("导出序号表偏移溢出")?;
+            let mut ordinal_bytes = [0u8; 2];
+            self.read_image(vm, base, ord_off, &mut ordinal_bytes)?;
+            let ordinal = u32::from(u16::from_le_bytes(ordinal_bytes));
+            ensure!(
+                ordinal < number_of_functions,
+                "导出序号 {ordinal} 超出 NumberOfFunctions ({number_of_functions})"
+            );
+            let func_off = ordinal
+                .checked_mul(4)
+                .and_then(|o| functions.checked_add(o))
+                .context("导出函数表偏移溢出")?;
+            let mut function = [0u8; 4];
+            self.read_image(vm, base, func_off, &mut function)?;
+            let func_rva = u32::from_le_bytes(function);
+            remaining.remove(name.as_str());
+            // Skip PE Export Forwarder strings (RVA falls inside the export directory itself).
+            if func_rva >= directory && func_rva < dir_end {
+                if remaining.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if let Some(target_slot) = resolved.get_mut(slot)
+                && let Some(&canonical) = wanted.get(slot)
             {
-                let mut ordinal = [0u8; 2];
-                self.read_image(vm, base, ordinals + u32::try_from(index)? * 2, &mut ordinal)?;
-                let mut function = [0u8; 4];
-                self.read_image(
-                    vm,
-                    base,
-                    functions + u32::from(u16::from_le_bytes(ordinal)) * 4,
-                    &mut function,
-                )?;
-                return Ok(Some(u32::from_le_bytes(function)));
+                *target_slot = Some((canonical, func_rva));
+            }
+            if remaining.is_empty() {
+                break;
             }
         }
-        Ok(None)
+        Ok(resolved.into_iter().flatten().collect())
     }
     /// windows.etwpatch: first bytes of ntdll's ETW entry points per process.
     pub(super) fn etwpatch(&self, p: &Process, r: &mut Results, job: &Job) -> Result<()> {
@@ -803,15 +994,20 @@ impl Windows<'_> {
             return Ok(());
         };
         let header = self.image_header(&vm, base)?;
-        for &function in ETW_FUNCTIONS {
+        let resolved = match self.lookup_export_rvas(&vm, base, &header, ETW_FUNCTIONS, job) {
+            Ok(list) => list,
+            Err(e) => {
+                job.check()?;
+                Self::issue(r, format!("PID {} ntdll exports", p.pid), format!("{e:#}"));
+                return Ok(());
+            }
+        };
+        for (function, rva) in resolved {
             job.check()?;
-            let read = (|| -> Result<Option<Vec<String>>> {
-                let Some(rva) = self.export_rva(&vm, base, &header, function)? else {
-                    return Ok(None);
-                };
+            let read = (|| -> Result<Vec<String>> {
                 let mut bytes = [0u8; 8];
                 self.read_image(&vm, base, rva, &mut bytes)?;
-                Ok(Some(vec![
+                Ok(vec![
                     p.pid.to_string(),
                     p.name.clone(),
                     path.clone(),
@@ -823,11 +1019,10 @@ impl Windows<'_> {
                         .collect::<Vec<_>>()
                         .join(" "),
                     etw_patch(&bytes).into(),
-                ]))
+                ])
             })();
             match read {
-                Ok(Some(row)) => r.rows.push(row),
-                Ok(None) => {}
+                Ok(row) => r.rows.push(row),
                 Err(e) => Self::issue(r, format!("PID {} {function}", p.pid), format!("{e:#}")),
             }
         }
@@ -921,18 +1116,9 @@ impl Windows<'_> {
         }
         Ok(())
     }
-    /// Expose export RVA resolution to sibling Windows detection modules.
-    pub(super) fn lookup_export_rva(
-        &self,
-        vm: &Memory<'_>,
-        base: u64,
-        header: &Header,
-        wanted: &str,
-    ) -> Result<Option<u32>> {
-        self.export_rva(vm, base, header, wanted)
-    }
     /// Read a bounded snapshot of bound IAT entries for cross-module hook inspection.
-    /// Unreadable descriptors/thunks or exceeded limits mark `r.complete = false` via `Self::issue`.
+    /// Unreadable descriptors/library names/thunks or exceeded limits mark `r.complete = false`
+    /// and `*proc_complete = false`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_bound_imports(
         &self,
@@ -941,6 +1127,7 @@ impl Windows<'_> {
         header: &DetailedPeHeader,
         pid: u64,
         module_label: &str,
+        proc_complete: &mut bool,
         r: &mut Results,
         job: &Job,
     ) -> Result<Vec<BoundImport>> {
@@ -954,6 +1141,7 @@ impl Windows<'_> {
         for index in 0..MAX_DEEP_IAT_MODULES {
             job.check()?;
             let Some(desc_rva) = directory.checked_add(index.saturating_mul(20)) else {
+                *proc_complete = false;
                 Self::issue(
                     r,
                     format!("PID {pid} {module_label} IAT"),
@@ -963,6 +1151,7 @@ impl Windows<'_> {
             };
             let mut descriptor = [0u8; 20];
             if let Err(e) = self.read_image(vm, base, desc_rva, &mut descriptor) {
+                *proc_complete = false;
                 Self::issue(
                     r,
                     format!("PID {pid} {module_label} IAT[{index}]"),
@@ -978,21 +1167,44 @@ impl Windows<'_> {
             if thunks == 0 {
                 continue;
             }
-            let library = self
-                .ascii_at(vm, base, name)
-                .unwrap_or_else(|_| "[unreadable]".into());
-            let lookup = if lookup == 0 { thunks } else { lookup };
-            for slot in 0..MAX_DEEP_IAT_SLOTS {
-                job.check()?;
-                let Some(lookup_rva) = lookup.checked_add(slot.saturating_mul(width)) else {
+            if name == 0 {
+                *proc_complete = false;
+                Self::issue(
+                    r,
+                    format!("PID {pid} {module_label} IAT[{index}]"),
+                    "导入描述符缺少库名 RVA，跳过该描述符（未证明无异常）",
+                );
+                continue;
+            }
+            let library = match self.ascii_at(vm, base, name) {
+                Ok(lib) if !lib.trim().is_empty() => lib,
+                Ok(_) => {
+                    *proc_complete = false;
                     Self::issue(
                         r,
-                        format!("PID {pid} {module_label} IAT {library}"),
-                        "查找表 RVA 溢出",
+                        format!("PID {pid} {module_label} IAT[{index}]"),
+                        "导入描述符库名为空，跳过该描述符（未证明无异常）",
                     );
-                    break;
-                };
-                let Some(thunk_rva) = thunks.checked_add(slot.saturating_mul(width)) else {
+                    continue;
+                }
+                Err(e) => {
+                    *proc_complete = false;
+                    Self::issue(
+                        r,
+                        format!("PID {pid} {module_label} IAT[{index}]"),
+                        format!("导入库名不可读，跳过该描述符（未证明无异常）: {e:#}"),
+                    );
+                    continue;
+                }
+            };
+            let has_int = lookup != 0;
+            for slot in 0..MAX_DEEP_IAT_SLOTS {
+                job.check()?;
+                let Some(thunk_rva) = slot
+                    .checked_mul(width)
+                    .and_then(|off| thunks.checked_add(off))
+                else {
+                    *proc_complete = false;
                     Self::issue(
                         r,
                         format!("PID {pid} {module_label} IAT {library}"),
@@ -1000,52 +1212,104 @@ impl Windows<'_> {
                     );
                     break;
                 };
-                let mut entry = [0u8; 8];
-                if let Err(e) =
-                    self.read_image(vm, base, lookup_rva, entry.at_mut(..width as usize)?)
-                {
-                    Self::issue(
-                        r,
-                        format!("PID {pid} {module_label} IAT {library}[{slot}]"),
-                        format!("{e:#}"),
-                    );
-                    break;
-                }
-                let value = u64::from_le_bytes(entry);
-                if value == 0 {
-                    break;
-                }
-                let function = if value & ordinal_flag != 0 {
-                    format!("Ordinal#{}", value & 0xffff)
-                } else {
-                    let hint_name = crate::bytes::low_u32(value).wrapping_add(2);
-                    match self.ascii_at(vm, base, hint_name) {
-                        Ok(name) => name,
-                        Err(e) => {
-                            Self::issue(
-                                r,
-                                format!("PID {pid} {module_label} IAT {library}[{slot}] name"),
-                                format!("{e:#}"),
-                            );
-                            format!("[unreadable@{hint_name:#x}]")
-                        }
+                let (function, bound_target) = if has_int {
+                    let Some(lookup_rva) = slot
+                        .checked_mul(width)
+                        .and_then(|off| lookup.checked_add(off))
+                    else {
+                        *proc_complete = false;
+                        Self::issue(
+                            r,
+                            format!("PID {pid} {module_label} IAT {library}"),
+                            "查找表 RVA 溢出",
+                        );
+                        break;
+                    };
+                    let mut entry = [0u8; 8];
+                    if let Err(e) =
+                        self.read_image(vm, base, lookup_rva, entry.at_mut(..width as usize)?)
+                    {
+                        *proc_complete = false;
+                        Self::issue(
+                            r,
+                            format!("PID {pid} {module_label} IAT {library}[{slot}]"),
+                            format!("{e:#}"),
+                        );
+                        break;
                     }
+                    let value = u64::from_le_bytes(entry);
+                    if value == 0 {
+                        break;
+                    }
+                    let mut bound = [0u8; 8];
+                    if let Err(e) =
+                        self.read_image(vm, base, thunk_rva, bound.at_mut(..width as usize)?)
+                    {
+                        *proc_complete = false;
+                        Self::issue(
+                            r,
+                            format!("PID {pid} {module_label} IAT {library}[{slot}]"),
+                            format!("{e:#}"),
+                        );
+                        break;
+                    }
+                    let bound_target = u64::from_le_bytes(bound);
+                    // Skip zero or unbound IAT slots (still holding original INT RVA / ordinal).
+                    if bound_target == 0 || bound_target == value {
+                        continue;
+                    }
+                    let function = if value & ordinal_flag != 0 {
+                        format!("Ordinal#{}", value & 0xffff)
+                    } else if let Some(hint_name) = crate::bytes::low_u32(value).checked_add(2) {
+                        match self.ascii_at(vm, base, hint_name) {
+                            Ok(name) => name,
+                            Err(e) => {
+                                *proc_complete = false;
+                                Self::issue(
+                                    r,
+                                    format!("PID {pid} {module_label} IAT {library}[{slot}] name"),
+                                    format!("{e:#}"),
+                                );
+                                format!("[unreadable@{hint_name:#x}]")
+                            }
+                        }
+                    } else {
+                        *proc_complete = false;
+                        Self::issue(
+                            r,
+                            format!("PID {pid} {module_label} IAT {library}[{slot}] name"),
+                            "导入 Hint/Name RVA 溢出",
+                        );
+                        format!("Slot#{slot}")
+                    };
+                    (function, bound_target)
+                } else {
+                    // OriginalFirstThunk == 0: FirstThunk holds bound runtime addresses directly;
+                    // never interpret them as RVAs into this module to read symbol names.
+                    let mut bound = [0u8; 8];
+                    if let Err(e) =
+                        self.read_image(vm, base, thunk_rva, bound.at_mut(..width as usize)?)
+                    {
+                        *proc_complete = false;
+                        Self::issue(
+                            r,
+                            format!("PID {pid} {module_label} IAT {library}[{slot}]"),
+                            format!("{e:#}"),
+                        );
+                        break;
+                    }
+                    let bound_target = u64::from_le_bytes(bound);
+                    if bound_target == 0 {
+                        break;
+                    }
+                    // Skip unbound ordinal or low-RVA entries when OriginalFirstThunk is absent.
+                    if bound_target & ordinal_flag != 0
+                        || bound_target < u64::from(header.size_of_image)
+                    {
+                        continue;
+                    }
+                    (format!("Slot#{slot}"), bound_target)
                 };
-                let mut bound = [0u8; 8];
-                if let Err(e) =
-                    self.read_image(vm, base, thunk_rva, bound.at_mut(..width as usize)?)
-                {
-                    Self::issue(
-                        r,
-                        format!("PID {pid} {module_label} IAT {library}!{function}"),
-                        format!("{e:#}"),
-                    );
-                    break;
-                }
-                let bound_target = u64::from_le_bytes(bound);
-                if bound_target == 0 {
-                    continue;
-                }
                 let slot_va = add(base, u64::from(thunk_rva))?;
                 out.push(BoundImport {
                     library: library.clone(),
@@ -1054,6 +1318,7 @@ impl Windows<'_> {
                     bound_target,
                 });
                 if slot + 1 == MAX_DEEP_IAT_SLOTS {
+                    *proc_complete = false;
                     Self::issue(
                         r,
                         format!("PID {pid} {module_label} IAT {library}"),
@@ -1062,6 +1327,7 @@ impl Windows<'_> {
                 }
             }
             if index + 1 == MAX_DEEP_IAT_MODULES {
+                *proc_complete = false;
                 Self::issue(
                     r,
                     format!("PID {pid} {module_label} IAT"),
@@ -1159,7 +1425,7 @@ mod tests {
         let valid = pe(true);
         assert_eq!(inspect_header_tamper(&valid), None);
         assert_eq!(
-            classify_exec_region_bytes(&valid),
+            classify_exec_region_bytes(&valid, true),
             ExecRegionContent::ImplantedPe
         );
 
@@ -1170,7 +1436,7 @@ mod tests {
             Some(HeaderTamper::SignatureWipedWithResiduals(_))
         ));
         assert!(matches!(
-            classify_exec_region_bytes(&wiped),
+            classify_exec_region_bytes(&wiped, true),
             ExecRegionContent::HeaderlessPe(_)
         ));
 
@@ -1178,17 +1444,62 @@ mod tests {
             0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x40,
         ];
         assert!(matches!(
-            classify_exec_region_bytes(&peb_walk_x64),
+            classify_exec_region_bytes(&peb_walk_x64, true),
             ExecRegionContent::Shellcode(_)
         ));
         assert_eq!(
-            classify_exec_region_bytes(&[0u8; 64]),
+            classify_exec_region_bytes(&[0u8; 64], true),
             ExecRegionContent::AllZero
         );
         assert_eq!(
-            classify_exec_region_bytes(&[0x55, 0x48, 0x89, 0xe5, 0xc3]),
+            classify_exec_region_bytes(&[0x55, 0x48, 0x89, 0xe5, 0xc3], true),
             ExecRegionContent::OpaqueCode
         );
+    }
+
+    #[test]
+    fn syscall_shellcode_requires_x64_instruction_boundary_stub_not_bare_0f05() {
+        // Incidental `0f 05` inside JIT code or immediate operands must NOT trigger Shellcode.
+        let mut jit_page = vec![0x90u8; 4096];
+        jit_page[0..5].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x48]);
+        // `mov eax, 0x11050f22` contains raw 0f 05 inside an immediate operand.
+        jit_page[200..205].copy_from_slice(&[0xb8, 0x22, 0x0f, 0x05, 0x11]);
+        // Standalone `0f 05` without NT syscall setup registers (`r10` + `eax`).
+        jit_page[800..802].copy_from_slice(&[0x0f, 0x05]);
+        assert_eq!(
+            classify_exec_region_bytes(&jit_page, true),
+            ExecRegionContent::OpaqueCode
+        );
+        assert_eq!(
+            classify_exec_region_bytes(&jit_page, false),
+            ExecRegionContent::OpaqueCode
+        );
+
+        // Genuine x64 direct NT syscall stub: `mov r10, rcx; mov eax, 0x18; syscall; ret`.
+        let direct_stub = [
+            0x4c, 0x8b, 0xd1, // mov r10, rcx
+            0xb8, 0x18, 0x00, 0x00, 0x00, // mov eax, 0x18
+            0x0f, 0x05, // syscall
+            0xc3, // ret
+        ];
+        assert!(matches!(
+            classify_exec_region_bytes(&direct_stub, true),
+            ExecRegionContent::Shellcode(_)
+        ));
+        // On x86/WOW64 (`x64 = false`), x64 syscall stub check is disabled.
+        assert_eq!(
+            classify_exec_region_bytes(&direct_stub, false),
+            ExecRegionContent::OpaqueCode
+        );
+
+        // Reversed order + alternate encoding: `mov eax, 0x55; mov r10, rcx (49 89 ca); syscall; ret`.
+        let reversed_stub = [
+            0xb8, 0x55, 0x00, 0x00, 0x00, 0x49, 0x89, 0xca, 0x0f, 0x05, 0xc3,
+        ];
+        assert!(matches!(
+            classify_exec_region_bytes(&reversed_stub, true),
+            ExecRegionContent::Shellcode(_)
+        ));
     }
 
     #[test]
