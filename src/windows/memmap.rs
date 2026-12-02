@@ -358,6 +358,7 @@ mod tests {
             directory: dir.path().to_owned(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let maps = vec![
             Mapping {
@@ -461,6 +462,7 @@ mod tests {
             directory: dir.path().to_owned(),
             start: None,
             end: None,
+            ..Default::default()
         };
         engine
             .export_memmap(&engine.vm, 4, &maps, &dump, &Job::default())
@@ -515,6 +517,7 @@ mod tests {
             directory: dir.path().to_owned(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let exported = engine
             .run_dump(

@@ -741,6 +741,7 @@ mod tests {
                     directory: directory.path().into(),
                     start: None,
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )
@@ -772,6 +773,7 @@ mod tests {
                         directory: directory.to_path_buf(),
                         start: None,
                         end: None,
+                        ..Default::default()
                     }),
                     &Job::default(),
                 )

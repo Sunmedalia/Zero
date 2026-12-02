@@ -128,10 +128,6 @@ impl App {
                             .parse::<i64>()
                             .context("maxsize 无效")?;
                     }
-                    anyhow::ensure!(
-                        self.plugin != Plugin::WinPrintkey || hive.is_some(),
-                        "printkey 必须填写 hive 地址"
-                    );
                     let strings_file = if self.plugin == Plugin::WinStrings {
                         anyhow::ensure!(
                             !fields.at(21)?.trim().is_empty(),
@@ -161,7 +157,7 @@ impl App {
                         },
                         reveal_secrets: self.plugin == Plugin::WinLsass
                             && fields
-                                .at(34)?
+                                .at(35)?
                                 .trim()
                                 .parse::<bool>()
                                 .context("完整解密 LSASS 凭据应为 true/false")?,
@@ -256,6 +252,7 @@ impl App {
                         } else {
                             Vec::new()
                         },
+                        phys_addresses: Vec::new(),
                         hexdump_size: if self.plugin == Plugin::LinuxMalfind
                             && !fields.at(26)?.trim().is_empty()
                         {
@@ -312,6 +309,23 @@ impl App {
                         } else {
                             None
                         },
+                        tmpfs_only: self.analysis_options.tmpfs_only
+                            && matches!(
+                                self.plugin,
+                                Plugin::LinuxPagecacheFiles | Plugin::LinuxPagecacheRecoverFs
+                            ),
+                        archive: self.analysis_options.archive
+                            && self.plugin == Plugin::LinuxPagecacheRecoverFs,
+                        plugin_filter: if matches!(
+                            self.plugin,
+                            Plugin::WinTimeliner | Plugin::LinuxTimeliner
+                        ) {
+                            self.analysis_options.plugin_filter.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        include_corrupt: self.analysis_options.include_corrupt
+                            && matches!(self.plugin, Plugin::WinNetscan | Plugin::WinNetstat),
                         kallsyms: if self.plugin == Plugin::Kallsyms {
                             let flags = fields
                                 .at(11..15)?
@@ -330,6 +344,13 @@ impl App {
                             Default::default()
                         },
                         pids,
+                        tid: if self.plugin == Plugin::WinCallstack
+                            && !fields.at(34)?.trim().is_empty()
+                        {
+                            Some(fields.at(34)?.trim().parse::<u32>().context("TID 无效")?)
+                        } else {
+                            None
+                        },
                         unresolved: self.plugin == Plugin::PsCallStack
                             && fields
                                 .at(16)?
@@ -415,6 +436,18 @@ impl App {
                             yara_library.to_selection()
                         } else {
                             None
+                        },
+                        yara_vars: if self.plugin.is_yara_scan() && fields.at(7)?.trim().is_empty()
+                        {
+                            self.analysis_options.yara_vars.clone()
+                        } else {
+                            Default::default()
+                        },
+                        yara_tags: if self.plugin.is_yara_scan() && fields.at(7)?.trim().is_empty()
+                        {
+                            self.analysis_options.yara_tags.clone()
+                        } else {
+                            Vec::new()
                         },
                         pid,
                         hive,
@@ -569,16 +602,34 @@ impl App {
                 cursor,
                 selected,
                 force,
+                pe_layout,
                 error,
             } = &mut dialog
             else {
                 return;
             };
+            if key.code == KeyCode::F(5)
+                && matches!(
+                    *mode,
+                    Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                )
+            {
+                *pe_layout = pe_layout.next();
+                error.clear();
+                self.dialog = Some(dialog);
+                return;
+            }
             if key.modifiers.contains(KeyModifiers::ALT)
                 && let KeyCode::Char(n @ '1'..='7') = key.code
             {
                 if let Some(plugin) = dump_modes(self.windows).get((n as u8 - b'1') as usize) {
                     *mode = *plugin;
+                    if !matches!(
+                        plugin,
+                        Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                    ) {
+                        *pe_layout = crate::dump::PeLayout::Raw;
+                    }
                     if matches!(
                         plugin,
                         Plugin::Fbdev
@@ -610,6 +661,12 @@ impl App {
                 .get(n as usize - 2)
                 .copied()
                 .unwrap_or(*mode);
+                if !matches!(
+                    *mode,
+                    Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                ) {
+                    *pe_layout = crate::dump::PeLayout::Raw;
+                }
                 if matches!(*mode, Plugin::Elfdump | Plugin::WinPedump) {
                     fields[1].clear();
                     fields[2].clear();
@@ -634,6 +691,7 @@ impl App {
                         || matches!(
                             *mode,
                             Plugin::WinModdump
+                                | Plugin::WinDumpfiles
                                 | Plugin::ModuleExtract
                                 | Plugin::Fbdev
                                 | Plugin::Lsmod
@@ -655,6 +713,7 @@ impl App {
                         directory: store::expand_home(fields[3].trim()),
                         start: address(&fields[1])?,
                         end: address(&fields[2])?,
+                        pe_layout: *pe_layout,
                     };
                     options.validate(*mode)?;
                     Ok((options, filter_pid))
@@ -1302,34 +1361,38 @@ impl App {
                     InputKind::InspectAddress => {
                         let raw = value.trim();
                         if !raw.is_empty() {
+                            let prev_tab = match self.back_dialog.as_deref() {
+                                Some(Dialog::MemoryInspector { tab, .. }) => *tab,
+                                _ => workbench::InspectorTab::Hex,
+                            };
                             let mut q = self.inspector_query.clone().unwrap_or_default();
                             if let Some(rest) = raw.strip_prefix("physical:") {
                                 match parse_address(rest) {
                                     Ok(addr) => {
+                                        self.push_inspector_history(prev_tab);
                                         q.space = crate::inspector::SpaceKind::Physical;
                                         q.pid = None;
                                         q.address = Some(addr);
                                         q.symbol_name = None;
                                         self.back_dialog = None;
-                                        self.launch_inspector_query(
-                                            q,
-                                            workbench::InspectorTab::Hex,
-                                        );
+                                        self.launch_inspector_query(q, prev_tab);
                                     }
                                     Err(err) => self.status = err,
                                 }
                             } else if let Ok(addr) = parse_address(raw) {
+                                self.push_inspector_history(prev_tab);
                                 q.address = Some(addr);
                                 q.symbol_name = None;
                                 self.back_dialog = None;
-                                self.launch_inspector_query(q, workbench::InspectorTab::Hex);
+                                self.launch_inspector_query(q, prev_tab);
                             } else {
+                                self.push_inspector_history(prev_tab);
                                 q.space = crate::inspector::SpaceKind::Kernel;
                                 q.pid = None;
                                 q.address = None;
                                 q.symbol_name = Some(raw.to_owned());
                                 self.back_dialog = None;
-                                self.launch_inspector_query(q, workbench::InspectorTab::Hex);
+                                self.launch_inspector_query(q, prev_tab);
                             }
                         } else if let Some(back) = self.back_dialog.take() {
                             self.dialog = Some(*back);
@@ -1373,6 +1436,7 @@ impl App {
                 KeyCode::Enter => {
                     self.descending = self.sort == Some(*column) && !self.descending;
                     self.sort = Some(*column);
+                    self.selected_column = Some(*column);
                     self.row = 0;
                     return;
                 }

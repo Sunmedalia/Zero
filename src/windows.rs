@@ -22,6 +22,7 @@ mod address_space;
 mod amcache;
 mod analyze;
 mod artifacts;
+mod callstack;
 mod codec;
 mod compatibility;
 mod compressed;
@@ -45,7 +46,7 @@ mod lsass;
 mod lsass_layout;
 #[cfg(test)]
 mod lsass_tests;
-mod malware;
+pub(crate) mod malware;
 mod memmap;
 mod memory;
 mod mft;
@@ -77,6 +78,7 @@ mod thread_symbols;
 mod timeline;
 mod truecrypt;
 mod unhooked_system_calls;
+mod unwind;
 mod user_artifacts;
 mod user_layout;
 mod userassist;
@@ -363,6 +365,7 @@ impl Windows<'_> {
             WinCrashinfo => {
                 bail!("windows.crashinfo 仅适用于崩溃转储/小型转储容器，RAW 镜像没有转储头")
             }
+            WinCallstack => self.callstack(options, None, job),
             WinDebugRegisters => self.debug_registers(None, job),
             WinPoolScanner => self.pool_scanner(job),
             WinWindowStations => self.window_stations(job),
@@ -383,6 +386,7 @@ impl Windows<'_> {
             WinSvcList => self.service_list(options, job),
             WinGetCellRoutine => self.get_cell_routine(job),
             WinPebMasquerade => self.peb_masquerade(options, job),
+            WinFindEvil => self.findevil(options, job),
             WinDriverModule => self.driver_module(job),
             WinDriverIrp => self.driver_irp(job),
             WinKpcrs => self.kpcrs(job),
@@ -399,7 +403,7 @@ impl Windows<'_> {
             WinModules => self.modules(p, job),
             WinSsdt => self.ssdt(job),
             WinModscan => self.modscan(job),
-            WinTimeliner => self.timeliner(job),
+            WinTimeliner => self.timeliner_with_options(options, None, None, job),
             WinOrphanThreads => self.orphan_threads(job),
             WinVirtmap => self.virtmap(),
             WinStatistics => self.statistics(job),
@@ -416,8 +420,8 @@ impl Windows<'_> {
             | WinCertificates | WinShimcache | WinHashdump | WinLsadump | WinCachedump => {
                 self.registry_plugin(p, options, job)
             }
-            WinNetscan => self.netscan(job, None),
-            WinNetstat => self.netstat(job, None),
+            WinNetscan => self.netscan_with_options(options, job, None),
+            WinNetstat => self.netstat_with_options(options, job, None),
             WinShimcacheMem => self.shimcache_memory(job),
             WinPsscan | WinPsxview => self.scan_processes(p, options, job),
             WinPslist | WinPstree | WinCmdline | WinGetsids | WinEnvars | WinThreads
@@ -655,6 +659,152 @@ impl Windows<'_> {
         self.process_plugin_with_yara(p, options, None, job)
     }
 
+    pub(super) fn options_pid_set(options: &Options) -> Option<HashSet<u64>> {
+        if options.pid.is_none() && options.pids.is_empty() {
+            return None;
+        }
+        let mut set = HashSet::new();
+        if let Some(pid) = options.pid {
+            set.insert(u64::from(pid));
+        }
+        for &pid in &options.pids {
+            set.insert(u64::from(pid));
+        }
+        Some(set)
+    }
+
+    /// 进程血缘闭包：给定目标 PID 集合，保留所有目标及其全部祖先与子孙进程。
+    fn lineage_closure(processes: &[Process], targets: &HashSet<u64>) -> HashSet<u64> {
+        let mut ppid_by_pid = std::collections::HashMap::with_capacity(processes.len());
+        let mut children_by_pid: std::collections::HashMap<u64, Vec<u64>> =
+            std::collections::HashMap::new();
+        for proc in processes {
+            ppid_by_pid.insert(proc.pid, proc.ppid);
+            children_by_pid.entry(proc.ppid).or_default().push(proc.pid);
+        }
+        let mut keep = HashSet::new();
+        let mut visited_desc = HashSet::new();
+        let mut stack = Vec::new();
+        for proc in processes {
+            if targets.contains(&proc.pid) {
+                keep.insert(proc.pid);
+                if visited_desc.insert(proc.pid) {
+                    stack.push(proc.pid);
+                }
+            }
+        }
+        // 向上补齐全部祖先（仅写入 keep，不污染向下遍历 visited_desc）。
+        let seeds: Vec<u64> = keep.iter().copied().collect();
+        for seed in seeds {
+            let mut cur = seed;
+            let mut seen_up = HashSet::from([seed]);
+            for _ in 0..=processes.len() {
+                let Some(&parent) = ppid_by_pid.get(&cur) else {
+                    break;
+                };
+                if parent == cur || !ppid_by_pid.contains_key(&parent) || !seen_up.insert(parent) {
+                    break;
+                }
+                keep.insert(parent);
+                cur = parent;
+            }
+        }
+        // 向下补齐全部子孙（使用独立 visited_desc，避免目标同时包含祖先与子孙时漏掉中间节点的其他子孙）。
+        while let Some(pid) = stack.pop() {
+            if let Some(children) = children_by_pid.get(&pid) {
+                for &child in children {
+                    if visited_desc.insert(child) {
+                        keep.insert(child);
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        keep
+    }
+
+    /// 读取 pstree 追加列：SeAuditProcessCreationInfo.ImageFileName、PEB CommandLine 与 ImagePathName。
+    fn pstree_context(&self, p: &Process, r: &mut Results) -> [String; 3] {
+        let audit = if self
+            .vm
+            .isf
+            .has_field("_EPROCESS", "SeAuditProcessCreationInfo")
+            && self
+                .vm
+                .isf
+                .has_field("_SE_AUDIT_PROCESS_CREATION_INFO", "ImageFileName")
+            && self.vm.isf.has_field("_OBJECT_NAME_INFORMATION", "Name")
+        {
+            match (|| -> Result<String> {
+                let info = self.field(p.address, "_EPROCESS", "SeAuditProcessCreationInfo")?;
+                let name = self.number(info, "_SE_AUDIT_PROCESS_CREATION_INFO", "ImageFileName")?;
+                if name == 0 {
+                    return Ok(String::new());
+                }
+                ensure!(self.vm.kernel(name), "SeAudit ImageFileName 无效");
+                self.vm
+                    .unicode(self.field(name, "_OBJECT_NAME_INFORMATION", "Name")?)
+            })() {
+                Ok(s) => s,
+                Err(e) => {
+                    Self::issue(r, format!("PID {} pstree Audit", p.pid), format!("{e:#}"));
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        };
+        let (cmd, path) = if p.pid > 4
+            && self.vm.isf.has_field("_PEB", "ProcessParameters")
+            && self
+                .vm
+                .isf
+                .has_field("_RTL_USER_PROCESS_PARAMETERS", "CommandLine")
+            && self
+                .vm
+                .isf
+                .has_field("_RTL_USER_PROCESS_PARAMETERS", "ImagePathName")
+        {
+            match (|| -> Result<Option<(String, String)>> {
+                let Some(peb) = self.peb(p)? else {
+                    return Ok(None);
+                };
+                let vm = self.process_memory(p)?;
+                let params = vm.number(peb, "_PEB", "ProcessParameters")?;
+                if params == 0 {
+                    return Ok(None);
+                }
+                let cmd = vm
+                    .unicode(add(
+                        params,
+                        self.vm
+                            .isf
+                            .offset("_RTL_USER_PROCESS_PARAMETERS", "CommandLine")?,
+                    )?)
+                    .unwrap_or_default();
+                let path = vm
+                    .unicode(add(
+                        params,
+                        self.vm
+                            .isf
+                            .offset("_RTL_USER_PROCESS_PARAMETERS", "ImagePathName")?,
+                    )?)
+                    .unwrap_or_default();
+                Ok(Some((cmd, path)))
+            })() {
+                Ok(Some(pair)) => pair,
+                Ok(None) => (String::new(), String::new()),
+                Err(e) => {
+                    Self::issue(r, format!("PID {} pstree PEB", p.pid), format!("{e:#}"));
+                    (String::new(), String::new())
+                }
+            }
+        } else {
+            (String::new(), String::new())
+        };
+        [audit, cmd, path]
+    }
+
     fn process_plugin_with_yara(
         &self,
         p: Plugin,
@@ -679,15 +829,29 @@ impl Windows<'_> {
         }
         let handle_layout = (p == Plugin::WinHandles).then(|| self.object_header_layout());
         let mut vad_yara_scanner = precompiled_yara.map(crate::yara::YaraSpec::scanner);
+        let pid_filter = Self::options_pid_set(options);
+        let kept_pids = if p == Plugin::WinPstree {
+            pid_filter
+                .as_ref()
+                .map(|targets| Self::lineage_closure(&processes, targets))
+        } else {
+            pid_filter.clone()
+        };
         for process in processes
             .into_iter()
-            .filter(|p| options.pid.is_none_or(|pid| p.pid == u64::from(pid)))
+            .filter(|proc| kept_pids.as_ref().is_none_or(|set| set.contains(&proc.pid)))
         {
             job.check()?;
             let mut output_limit = false;
             let read = match p {
-                Plugin::WinPslist | Plugin::WinPstree => {
+                Plugin::WinPslist => {
                     result.rows.push(process.row());
+                    Ok(())
+                }
+                Plugin::WinPstree => {
+                    let mut row = process.row();
+                    row.extend(self.pstree_context(&process, &mut result));
+                    result.rows.push(row);
                     Ok(())
                 }
                 Plugin::WinCmdline => self.cmdline(&process, &mut result),
@@ -715,7 +879,7 @@ impl Windows<'_> {
                 Plugin::WinIat => self.iat(&process, &mut result, job),
                 Plugin::WinVerinfo => self.verinfo(&process, &mut result, job),
                 Plugin::WinEtwpatch => self.etwpatch(&process, &mut result, job),
-                Plugin::WinProcessghosting => self.processghosting(&process, &mut result),
+                Plugin::WinProcessghosting => self.processghosting(&process, &mut result, job),
                 Plugin::WinJoblinks => self.joblink(&process, &mut result),
                 Plugin::WinVadyarascan => vad_yara_scanner
                     .as_mut()
@@ -738,7 +902,7 @@ impl Windows<'_> {
                 break;
             }
         }
-        if p == Plugin::WinVerinfo && options.pid.is_none() {
+        if p == Plugin::WinVerinfo && pid_filter.is_none() {
             self.module_versions(&mut result, job)?;
         }
         Ok(result)
@@ -766,6 +930,55 @@ impl Windows<'_> {
     /// PsLoadedModuleList 遍历，供 modules 与 moddump 共用。
     fn modules_partial(&self, job: &Job, r: &mut Results) -> Result<Vec<KernelModule>> {
         self.module_entries(job, r, true)
+    }
+    /// Collect loaded Windows kernel module ranges and append partial/truncation diagnostics
+    /// for inspector region annotation.
+    pub(crate) fn inspect_kernel_modules(
+        &self,
+        job: &Job,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Vec<(u64, u64, String, String)>> {
+        const LIMIT: usize = 4096;
+        let mut dummy = self.result(Plugin::WinModules);
+        let modules = match self.module_entries(job, &mut dummy, true) {
+            Ok(modules) => modules,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Windows 内核模块标注失败: {err:#}"));
+                return Ok(Vec::new());
+            }
+        };
+        if !dummy.diagnostics.is_empty() {
+            diagnostics.push(format!(
+                "Windows 内核模块标注部分缺失 ({} 条): {}",
+                dummy.diagnostics.len(),
+                dummy
+                    .diagnostics
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if modules.len() > LIMIT {
+            diagnostics.push(format!(
+                "Windows 内核模块标注达到上限 {LIMIT} 条（共 {} 条，其余模块未载入）",
+                modules.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(modules.len().min(LIMIT));
+        for m in modules.into_iter().take(LIMIT) {
+            job.check()?;
+            if m.base == 0 || m.size == 0 {
+                continue;
+            }
+            let end = m.base.saturating_add(m.size);
+            if end > m.base {
+                out.push((m.base, end, m.name, m.path));
+            }
+        }
+        Ok(out)
     }
     /// Ownership lookups need BaseDllName and ranges; do not read optional
     /// FullDllName pages unless the caller actually displays the path.

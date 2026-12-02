@@ -10,12 +10,12 @@ use crate::{
     pattern::{HIT_LIMIT, Pattern},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -30,6 +30,223 @@ const MAX_TOTAL_RULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RULE_DIR_DEPTH: usize = 16;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MATCHES_PER_PATTERN: usize = 4096;
+const MAX_YARA_VARS: usize = 128;
+const MAX_YARA_VAR_VALUE_BYTES: usize = 4096;
+const MAX_YARA_TAGS: usize = 128;
+const MAX_YARA_IDENT_BYTES: usize = 128;
+const MAX_RULE_METADATA_ENTRIES: usize = 4096;
+const COMPILED_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PARALLEL_WORKERS: usize = 4;
+const COMPILED_CACHE_VERSION: &str = crate::ENGINE_VERSION;
+
+/// Typed external variable value passed to `yara_x::Compiler::define_global`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum YaraVar {
+    Bool(bool),
+    Int(i64),
+    String(String),
+}
+
+impl YaraVar {
+    /// Parses CLI `KEY=VALUE` into `(key, YaraVar)`.
+    ///
+    /// Explicit prefixes `bool:`, `int:`, and `str:` force the corresponding type;
+    /// otherwise `"true"`/`"false"` parse as booleans, base-10 integers parse as `i64`,
+    /// and everything else stays a string.
+    pub fn parse_cli(raw: &str) -> Result<(String, Self)> {
+        let (key, value) = raw
+            .split_once('=')
+            .context("YARA 外部变量格式必须为 KEY=VALUE")?;
+        let key = key.trim();
+        validate_yara_ident(key, "YARA 外部变量名")?;
+        ensure!(
+            value.len() <= MAX_YARA_VAR_VALUE_BYTES,
+            "YARA 外部变量 {key} 的值超过 {MAX_YARA_VAR_VALUE_BYTES} 字节上限"
+        );
+        let parsed = if let Some(rest) = value.strip_prefix("str:") {
+            Self::String(rest.to_owned())
+        } else if let Some(rest) = value.strip_prefix("bool:") {
+            Self::Bool(
+                rest.parse::<bool>()
+                    .with_context(|| format!("YARA 外部变量 {key} 的布尔值无效：{rest}"))?,
+            )
+        } else if let Some(rest) = value.strip_prefix("int:") {
+            Self::Int(
+                rest.parse::<i64>()
+                    .with_context(|| format!("YARA 外部变量 {key} 的整数值无效：{rest}"))?,
+            )
+        } else if value == "true" {
+            Self::Bool(true)
+        } else if value == "false" {
+            Self::Bool(false)
+        } else if let Ok(n) = value.parse::<i64>() {
+            Self::Int(n)
+        } else {
+            Self::String(value.to_owned())
+        };
+        Ok((key.to_owned(), parsed))
+    }
+
+    fn define_on(&self, compiler: &mut yara_x::Compiler<'_>, name: &str) -> Result<()> {
+        match self {
+            Self::Bool(v) => compiler.define_global(name, *v),
+            Self::Int(v) => compiler.define_global(name, *v),
+            Self::String(v) => compiler.define_global(name, v.as_str()),
+        }
+        .map_err(|e| anyhow::anyhow!("定义 YARA 外部变量 {name} 失败: {e}"))?;
+        Ok(())
+    }
+
+    fn hash_into(&self, hasher: &mut Sha256) {
+        match self {
+            Self::Bool(v) => {
+                hasher.update(b"b");
+                hasher.update([u8::from(*v)]);
+            }
+            Self::Int(v) => {
+                hasher.update(b"i");
+                hasher.update(v.to_le_bytes());
+            }
+            Self::String(v) => {
+                hasher.update(b"s");
+                hasher.update((v.len() as u64).to_le_bytes());
+                hasher.update(v.as_bytes());
+            }
+        }
+    }
+}
+
+/// Optional compilation and rule-filtering settings for YARA rule scans.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct YaraCompileOptions {
+    pub vars: BTreeMap<String, YaraVar>,
+    pub tags: Vec<String>,
+}
+
+pub(crate) fn validate_yara_ident(ident: &str, label: &str) -> Result<()> {
+    let mut bytes = ident.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("{label}不能为空");
+    };
+    ensure!(
+        ident.len() <= MAX_YARA_IDENT_BYTES,
+        "{label}超过 {MAX_YARA_IDENT_BYTES} 字节上限：{ident}"
+    );
+    ensure!(
+        (first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "{label}须以英文字母或下划线开头，且仅包含英文字母、数字和下划线：{ident}"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_yara_vars(vars: &BTreeMap<String, YaraVar>) -> Result<()> {
+    ensure!(
+        vars.len() <= MAX_YARA_VARS,
+        "YARA 外部变量数量超过 {MAX_YARA_VARS} 上限"
+    );
+    for (key, value) in vars {
+        validate_yara_ident(key, "YARA 外部变量名")?;
+        if let YaraVar::String(text) = value {
+            ensure!(
+                text.len() <= MAX_YARA_VAR_VALUE_BYTES,
+                "YARA 外部变量 {key} 的值超过 {MAX_YARA_VAR_VALUE_BYTES} 字节上限"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_yara_tags(tags: &[String]) -> Result<Vec<String>> {
+    ensure!(
+        tags.len() <= MAX_YARA_TAGS,
+        "YARA 标签过滤数量超过 {MAX_YARA_TAGS} 上限"
+    );
+    let mut out = Vec::with_capacity(tags.len());
+    for raw in tags {
+        let tag = raw.trim();
+        validate_yara_ident(tag, "YARA 规则标签")?;
+        out.push(tag.to_owned());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn yara_vars_digest(vars: &BTreeMap<String, YaraVar>) -> String {
+    if vars.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"zero-yara-vars-v1\0");
+    for (key, value) in vars {
+        hasher.update((key.len() as u64).to_le_bytes());
+        hasher.update(key.as_bytes());
+        value.hash_into(&mut hasher);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn define_yara_vars(
+    compiler: &mut yara_x::Compiler<'_>,
+    vars: &BTreeMap<String, YaraVar>,
+) -> Result<()> {
+    validate_yara_vars(vars)?;
+    for (key, value) in vars {
+        value.define_on(compiler, key)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CachedCompiled {
+    rules: Arc<yara_x::Rules>,
+    digest: String,
+    rule_count: usize,
+    warnings: Vec<String>,
+}
+
+fn compiled_cache() -> &'static Mutex<crate::resources::Lru<String, CachedCompiled>> {
+    static CACHE: OnceLock<Mutex<crate::resources::Lru<String, CachedCompiled>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(crate::resources::Lru::new(COMPILED_CACHE_BUDGET_BYTES)))
+}
+
+#[cfg(test)]
+static COMPILED_CACHE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn compiled_cache_hits() -> usize {
+    COMPILED_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn compiled_cache_get(key: &str) -> Option<CachedCompiled> {
+    let mut guard = compiled_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hit = guard.get(key).cloned();
+    #[cfg(test)]
+    if hit.is_some() {
+        COMPILED_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    hit
+}
+
+fn compiled_cache_put(key: String, entry: CachedCompiled, weight_bytes: usize) {
+    let mut guard = compiled_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(key, entry, weight_bytes.max(1));
+}
+
+fn source_has_includes(bytes: &[u8]) -> bool {
+    use yara_x_parser::ast::{AST, Item};
+    if std::str::from_utf8(bytes).is_err() {
+        return true;
+    }
+    let ast = AST::from(bytes);
+    !ast.errors().is_empty() || ast.items().any(|item| matches!(item, Item::Include(_)))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YaraHit {
@@ -65,7 +282,7 @@ pub struct RegionScan {
     pub stop_reason: Option<StopReason>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PhysicalCoverage {
     pub scope: &'static str,
     pub captured_segments: usize,
@@ -99,6 +316,8 @@ pub struct CompiledRules {
     digest: String,
     file_count: usize,
     library: Option<LibraryInput>,
+    tag_filter: Vec<String>,
+    vars_digest: String,
 }
 impl std::fmt::Debug for CompiledRules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -106,6 +325,7 @@ impl std::fmt::Debug for CompiledRules {
             .field("source", &self.source)
             .field("digest", &self.digest)
             .field("file_count", &self.file_count)
+            .field("tag_filter", &self.tag_filter)
             .finish()
     }
 }
@@ -122,30 +342,84 @@ impl YaraSpec {
     }
 
     pub fn from_rules_source(source: &str) -> Result<Self> {
+        Self::from_rules_source_with_options(source, &YaraCompileOptions::default())
+    }
+
+    pub fn from_rules_source_with_options(
+        source: &str,
+        options: &YaraCompileOptions,
+    ) -> Result<Self> {
         ensure!(!source.trim().is_empty(), "YARA 规则源码不能为空");
         ensure!(
             source.len() as u64 <= MAX_RULE_FILE_BYTES,
             "内联 YARA 规则超过 {} MiB 上限",
             MAX_RULE_FILE_BYTES >> 20
         );
+        validate_yara_vars(&options.vars)?;
+        let tag_filter = normalize_yara_tags(&options.tags)?;
+        let vars_digest = yara_vars_digest(&options.vars);
+
+        let cache_key = {
+            let mut hasher = Sha256::new();
+            hasher.update(b"zero-yara-compiled-inline-v1\0");
+            hasher.update(COMPILED_CACHE_VERSION.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(vars_digest.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(source.as_bytes());
+            format!("{:x}", hasher.finalize())
+        };
+        if let Some(cached) = compiled_cache_get(&cache_key) {
+            return Ok(Self::Rules(CompiledRules {
+                rules: cached.rules,
+                source: "inline".into(),
+                digest: cached.digest,
+                file_count: 1,
+                library: None,
+                tag_filter,
+                vars_digest,
+            }));
+        }
+
         let mut compiler = yara_x::Compiler::new();
         compiler.relaxed_re_syntax(true);
         compiler.enable_includes(false);
+        define_yara_vars(&mut compiler, &options.vars)?;
         compiler
             .add_source(yara_x::SourceCode::from(source).with_origin("<inline>"))
             .map_err(|e| anyhow::anyhow!("YARA 规则编译失败: {e}"))?;
-        let rules = compiler.build();
-        let digest = rules_digest(&rules)?;
+        let rules = Arc::new(compiler.build());
+        let (digest, weight_bytes) = rules_digest(&rules)?;
+        compiled_cache_put(
+            cache_key,
+            CachedCompiled {
+                rules: Arc::clone(&rules),
+                digest: digest.clone(),
+                rule_count: rules.iter().count(),
+                warnings: Vec::new(),
+            },
+            weight_bytes,
+        );
         Ok(Self::Rules(CompiledRules {
-            rules: Arc::new(rules),
+            rules,
             source: "inline".into(),
             digest,
             file_count: 1,
             library: None,
+            tag_filter,
+            vars_digest,
         }))
     }
 
     pub fn from_rules_path(path: &Path) -> Result<Self> {
+        Self::from_rules_path_with_options(path, &YaraCompileOptions::default())
+    }
+
+    pub fn from_rules_path_with_options(path: &Path, options: &YaraCompileOptions) -> Result<Self> {
+        validate_yara_vars(&options.vars)?;
+        let tag_filter = normalize_yara_tags(&options.tags)?;
+        let vars_digest = yara_vars_digest(&options.vars);
+
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("无法读取 YARA 规则路径 {}", path.display()))?;
         let mut files = Vec::new();
@@ -168,16 +442,15 @@ impl YaraSpec {
             path.parent().map(Path::to_path_buf)
         };
 
-        let mut compiler = yara_x::Compiler::new();
-        compiler.relaxed_re_syntax(true);
-        if let Some(dir) = include_dir {
-            compiler.enable_includes(true);
-            compiler.add_include_dir(dir);
-        } else {
-            compiler.enable_includes(false);
-        }
-
         let mut total_bytes = 0u64;
+        let mut loaded_files = Vec::with_capacity(files.len());
+        let mut has_includes = false;
+        let mut key_hasher = Sha256::new();
+        key_hasher.update(b"zero-yara-compiled-path-v1\0");
+        key_hasher.update(COMPILED_CACHE_VERSION.as_bytes());
+        key_hasher.update(b"\0");
+        key_hasher.update(vars_digest.as_bytes());
+        key_hasher.update(b"\0");
         for file in &files {
             let meta = std::fs::metadata(file)
                 .with_context(|| format!("无法读取 YARA 规则文件 {}", file.display()))?;
@@ -197,19 +470,68 @@ impl YaraSpec {
             );
             let bytes = std::fs::read(file)
                 .with_context(|| format!("读取 YARA 规则文件 {} 失败", file.display()))?;
+            if !has_includes && source_has_includes(&bytes) {
+                has_includes = true;
+            }
             let origin = file.display().to_string();
+            key_hasher.update((origin.len() as u64).to_le_bytes());
+            key_hasher.update(origin.as_bytes());
+            key_hasher.update((bytes.len() as u64).to_le_bytes());
+            key_hasher.update(Sha256::digest(&bytes));
+            loaded_files.push((file, origin, bytes));
+        }
+        let cache_key = (!has_includes).then(|| format!("{:x}", key_hasher.finalize()));
+        if let Some(key) = cache_key.as_deref()
+            && let Some(cached) = compiled_cache_get(key)
+        {
+            return Ok(Self::Rules(CompiledRules {
+                rules: cached.rules,
+                source: format!("file:{}", path.display()),
+                digest: cached.digest,
+                file_count: files.len(),
+                library: None,
+                tag_filter,
+                vars_digest,
+            }));
+        }
+
+        let mut compiler = yara_x::Compiler::new();
+        compiler.relaxed_re_syntax(true);
+        if let Some(dir) = include_dir {
+            compiler.enable_includes(true);
+            compiler.add_include_dir(dir);
+        } else {
+            compiler.enable_includes(false);
+        }
+        define_yara_vars(&mut compiler, &options.vars)?;
+
+        for (file, origin, bytes) in loaded_files {
             compiler
                 .add_source(yara_x::SourceCode::from(bytes.as_slice()).with_origin(origin))
                 .with_context(|| format!("YARA 规则文件 {} 编译失败", file.display()))?;
         }
-        let rules = compiler.build();
-        let digest = rules_digest(&rules)?;
+        let rules = Arc::new(compiler.build());
+        let (digest, weight_bytes) = rules_digest(&rules)?;
+        if let Some(key) = cache_key {
+            compiled_cache_put(
+                key,
+                CachedCompiled {
+                    rules: Arc::clone(&rules),
+                    digest: digest.clone(),
+                    rule_count: rules.iter().count(),
+                    warnings: Vec::new(),
+                },
+                weight_bytes,
+            );
+        }
         Ok(Self::Rules(CompiledRules {
-            rules: Arc::new(rules),
+            rules,
             source: format!("file:{}", path.display()),
             digest,
             file_count: files.len(),
             library: None,
+            tag_filter,
+            vars_digest,
         }))
     }
 
@@ -218,16 +540,46 @@ impl YaraSpec {
         yara_file: Option<&Path>,
         yara_rules: Option<&str>,
     ) -> Result<Self> {
+        Self::from_inputs_with_options(
+            pattern,
+            yara_file,
+            yara_rules,
+            &YaraCompileOptions::default(),
+        )
+    }
+
+    pub fn from_inputs_with_options(
+        pattern: Option<&str>,
+        yara_file: Option<&Path>,
+        yara_rules: Option<&str>,
+        options: &YaraCompileOptions,
+    ) -> Result<Self> {
         Self::validate_inputs(pattern, yara_file, yara_rules)?;
         if let Some(path) = yara_file {
-            Self::from_rules_path(path)
+            Self::from_rules_path_with_options(path, options)
         } else if let Some(source) = yara_rules {
-            Self::from_rules_source(source)
+            Self::from_rules_source_with_options(source, options)
         } else if let Some(text) = pattern {
+            ensure!(
+                options.vars.is_empty(),
+                "yara-var 仅用于 YARA 规则扫描（--yara-file / --yara-rules / 规则库）"
+            );
+            ensure!(
+                options.tags.is_empty(),
+                "yara-tag 仅用于 YARA 规则扫描（--yara-file / --yara-rules / 规则库）"
+            );
             Self::from_pattern(text)
         } else {
             bail!("缺少 YARA 规则或字节模式")
         }
+    }
+
+    pub(crate) fn with_tag_filter(mut self, tags: &[String]) -> Result<Self> {
+        let normalized = normalize_yara_tags(tags)?;
+        if let Self::Rules(compiled) = &mut self {
+            compiled.tag_filter = normalized;
+        }
+        Ok(self)
     }
 
     pub(crate) fn validate_inputs(
@@ -248,10 +600,21 @@ impl YaraSpec {
     pub fn cache_identity(&self) -> String {
         match self {
             Self::Pattern(p) => format!("pattern:{}", p.source()),
-            Self::Rules(r) => match &r.library {
-                Some(library) => format!("yara:{}:sources:{}", r.digest, library.digest),
-                None => format!("yara:{}", r.digest),
-            },
+            Self::Rules(r) => {
+                let mut id = match &r.library {
+                    Some(library) => format!("yara:{}:sources:{}", r.digest, library.digest),
+                    None => format!("yara:{}", r.digest),
+                };
+                if !r.vars_digest.is_empty() {
+                    id.push_str(":vars=");
+                    id.push_str(&r.vars_digest);
+                }
+                if !r.tag_filter.is_empty() {
+                    id.push_str(":tags=");
+                    id.push_str(&r.tag_filter.join(","));
+                }
+                id
+            }
         }
     }
 
@@ -274,34 +637,42 @@ impl YaraSpec {
                 let mut scanner = yara_x::Scanner::new(&compiled.rules);
                 scanner.set_timeout(CHUNK_TIMEOUT);
                 scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
-                YaraScanner::Rules(scanner)
+                YaraScanner::Rules {
+                    scanner,
+                    tag_filter: &compiled.tag_filter,
+                }
             }
         }
     }
 }
 
-fn rules_digest(rules: &yara_x::Rules) -> Result<String> {
+fn rules_digest(rules: &yara_x::Rules) -> Result<(String, usize)> {
     let serialized = rules
         .serialize()
         .map_err(|e| anyhow::anyhow!("序列化编译后的 YARA 规则失败: {e}"))?;
+    let weight_bytes = serialized.len().max(1);
     let mut hasher = Sha256::new();
     hasher.update(b"yara-x-rules\0");
     hasher.update(&serialized);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((format!("{:x}", hasher.finalize()), weight_bytes))
 }
 
 /// Reusable scanner state so a single `yara_x::Scanner` instance is shared
 /// across all chunks, segments, VMAs, and VADs in one analysis run.
 pub enum YaraScanner<'a> {
     Pattern(&'a Pattern),
-    Rules(yara_x::Scanner<'a>),
+    Rules {
+        scanner: yara_x::Scanner<'a>,
+        tag_filter: &'a [String],
+    },
 }
 
 type SeenKey<'r> = (u64, &'r str, &'r str, &'r str);
+type WindowScanOutput<'r> = (Vec<(SeenKey<'r>, YaraHit)>, Option<StopReason>);
 
 impl<'r> YaraScanner<'r> {
     #[allow(clippy::too_many_arguments)]
-    fn scan_buffer(
+    fn scan_buffer_emitting(
         &mut self,
         buffer: &[u8],
         base: u64,
@@ -309,13 +680,14 @@ impl<'r> YaraScanner<'r> {
         limit: usize,
         job: &Job,
         seen: &mut HashSet<SeenKey<'r>>,
-        out: &mut Vec<YaraHit>,
+        mut emitted: usize,
+        mut emit: impl FnMut(SeenKey<'r>, YaraHit),
     ) -> Result<Option<StopReason>> {
         job.check()?;
         if buffer.is_empty() {
             return Ok(None);
         }
-        if out.len() >= limit {
+        if emitted >= limit {
             return Ok(Some(StopReason::HitLimit));
         }
         match self {
@@ -327,23 +699,31 @@ impl<'r> YaraScanner<'r> {
                     let address = base
                         .checked_add(offset as u64)
                         .context("模式命中地址溢出")?;
-                    if !seen.insert((address, "default", "pattern", "$pattern")) {
+                    let key = (address, "default", "pattern", "$pattern");
+                    if !seen.insert(key) {
                         continue;
                     }
-                    if out.len() >= limit {
+                    if emitted >= limit {
                         return Ok(Some(StopReason::HitLimit));
                     }
                     let stop = buffer.len().min(offset + CONTEXT);
-                    out.push(YaraHit {
-                        address,
-                        rule: "pattern".to_owned(),
-                        component: "$pattern".to_owned(),
-                        bytes: buffer.at(offset..stop)?.to_vec(),
-                    });
+                    emit(
+                        key,
+                        YaraHit {
+                            address,
+                            rule: "pattern".to_owned(),
+                            component: "$pattern".to_owned(),
+                            bytes: buffer.at(offset..stop)?.to_vec(),
+                        },
+                    );
+                    emitted += 1;
                 }
                 Ok(None)
             }
-            Self::Rules(scanner) => {
+            Self::Rules {
+                scanner,
+                tag_filter,
+            } => {
                 let results = match scanner.scan(buffer) {
                     Ok(results) => results,
                     Err(yara_x::ScanError::Timeout) => return Ok(Some(StopReason::Timeout)),
@@ -351,6 +731,13 @@ impl<'r> YaraScanner<'r> {
                 };
                 for matched_rule in results.matching_rules() {
                     job.check()?;
+                    if !tag_filter.is_empty()
+                        && !matched_rule
+                            .tags()
+                            .any(|tag| tag_filter.iter().any(|wanted| wanted == tag.identifier()))
+                    {
+                        continue;
+                    }
                     let namespace = matched_rule.namespace();
                     let identifier = matched_rule.identifier();
                     let mut formatted_rule: Option<String> = None;
@@ -366,10 +753,11 @@ impl<'r> YaraScanner<'r> {
                             let address = base
                                 .checked_add(offset as u64)
                                 .context("YARA 命中地址溢出")?;
-                            if !seen.insert((address, namespace, identifier, component)) {
+                            let key = (address, namespace, identifier, component);
+                            if !seen.insert(key) {
                                 continue;
                             }
-                            if out.len() >= limit {
+                            if emitted >= limit {
                                 return Ok(Some(StopReason::HitLimit));
                             }
                             let rule = if namespace == "default" {
@@ -380,17 +768,21 @@ impl<'r> YaraScanner<'r> {
                                     .clone()
                             };
                             let stop = buffer.len().min(offset + CONTEXT);
-                            out.push(YaraHit {
-                                address,
-                                rule,
-                                component: component.to_owned(),
-                                bytes: buffer.at(offset..stop)?.to_vec(),
-                            });
+                            emit(
+                                key,
+                                YaraHit {
+                                    address,
+                                    rule,
+                                    component: component.to_owned(),
+                                    bytes: buffer.at(offset..stop)?.to_vec(),
+                                },
+                            );
+                            emitted += 1;
                         }
                     }
-                    if !emitted_pattern && seen.insert((base, namespace, identifier, "(condition)"))
-                    {
-                        if out.len() >= limit {
+                    let cond_key = (base, namespace, identifier, "(condition)");
+                    if !emitted_pattern && seen.insert(cond_key) {
+                        if emitted >= limit {
                             return Ok(Some(StopReason::HitLimit));
                         }
                         let rule = if namespace == "default" {
@@ -399,17 +791,68 @@ impl<'r> YaraScanner<'r> {
                             format!("{namespace}:{identifier}")
                         };
                         let stop = buffer.len().min(CONTEXT);
-                        out.push(YaraHit {
-                            address: base,
-                            rule,
-                            component: "(condition)".to_owned(),
-                            bytes: buffer.at(..stop)?.to_vec(),
-                        });
+                        emit(
+                            cond_key,
+                            YaraHit {
+                                address: base,
+                                rule,
+                                component: "(condition)".to_owned(),
+                                bytes: buffer.at(..stop)?.to_vec(),
+                            },
+                        );
+                        emitted += 1;
                     }
                 }
                 Ok(None)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_buffer(
+        &mut self,
+        buffer: &[u8],
+        base: u64,
+        accept_start_below: Option<usize>,
+        limit: usize,
+        job: &Job,
+        seen: &mut HashSet<SeenKey<'r>>,
+        out: &mut Vec<YaraHit>,
+    ) -> Result<Option<StopReason>> {
+        let initial = out.len();
+        self.scan_buffer_emitting(
+            buffer,
+            base,
+            accept_start_below,
+            limit,
+            job,
+            seen,
+            initial,
+            |_, hit| out.push(hit),
+        )
+    }
+
+    fn scan_window_local(
+        &mut self,
+        buffer: &[u8],
+        base: u64,
+        accept_start_below: Option<usize>,
+        limit: usize,
+        job: &Job,
+    ) -> Result<WindowScanOutput<'r>> {
+        let mut local_seen = HashSet::new();
+        let mut local_hits = Vec::new();
+        let stop = self.scan_buffer_emitting(
+            buffer,
+            base,
+            accept_start_below,
+            limit,
+            job,
+            &mut local_seen,
+            0,
+            |key, hit| local_hits.push((key, hit)),
+        )?;
+        Ok((local_hits, stop))
     }
 }
 
@@ -555,7 +998,7 @@ pub fn scan_region_sparse_with_scanner(
                 }),
             })
         }
-        YaraScanner::Rules(_) => scan_region_rules::<CHUNK, OVERLAP>(
+        YaraScanner::Rules { .. } => scan_region_rules::<CHUNK, OVERLAP>(
             scanner,
             start,
             end,
@@ -672,15 +1115,51 @@ fn scan_region_rules<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     Ok(out)
 }
 
-/// Scan every captured physical segment of `image` with `spec`.
-pub fn scan_physical(image: &Image, spec: &YaraSpec, job: &Job) -> Result<PhysicalScan> {
-    scan_physical_impl::<CHUNK, OVERLAP>(image, spec, HIT_LIMIT, job)
+fn default_parallel_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, MAX_PARALLEL_WORKERS)
 }
 
-fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
+/// Scan every captured physical segment of `image` with `spec`.
+pub fn scan_physical(image: &Image, spec: &YaraSpec, job: &Job) -> Result<PhysicalScan> {
+    scan_physical_with_workers::<CHUNK, OVERLAP>(
+        image,
+        spec,
+        HIT_LIMIT,
+        default_parallel_workers(),
+        job,
+    )
+}
+
+#[cfg(test)]
+fn scan_physical_impl<const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
+    image: &Image,
+    spec: &YaraSpec,
+    limit: usize,
+    job: &Job,
+) -> Result<PhysicalScan> {
+    scan_physical_with_workers::<CHUNK_LEN, OVERLAP_LEN>(
+        image,
+        spec,
+        limit,
+        default_parallel_workers(),
+        job,
+    )
+}
+
+struct WindowTask {
+    bytes: Vec<u8>,
+    base: u64,
+    accept_start_below: Option<usize>,
+    read_bytes: u64,
+}
+
+fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     image: &Image,
     spec: &'r YaraSpec,
     limit: usize,
+    workers: usize,
     job: &Job,
 ) -> Result<PhysicalScan> {
     job.check()?;
@@ -720,20 +1199,133 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     }
 
     let mut hits = Vec::new();
+    if limit == 0 {
+        coverage.stop_reason = Some(StopReason::HitLimit.diagnostic());
+        return Ok(PhysicalScan { hits, coverage });
+    }
+
     let mut seen: HashSet<SeenKey<'r>> = HashSet::new();
     let mut buffer = Vec::new();
     let mut base = 0u64;
     let mut previous_end = None;
     let mut reported = 0u64;
+    let mut unaccounted_read_bytes = 0u64;
     let mut scanner = spec.scanner();
 
-    let flush_tail = |scanner: &mut YaraScanner<'r>,
+    let batch_size = if workers > 1
+        && matches!(spec, YaraSpec::Rules(_))
+        && coverage.captured_bytes >= (CHUNK_LEN as u64).saturating_mul(2)
+    {
+        workers.min(MAX_PARALLEL_WORKERS)
+    } else {
+        1
+    };
+    let mut pending: Vec<WindowTask> = Vec::with_capacity(batch_size);
+
+    let flush_pending = |pending: &mut Vec<WindowTask>,
+                         scanner: &mut YaraScanner<'r>,
+                         seen: &mut HashSet<SeenKey<'r>>,
+                         hits: &mut Vec<YaraHit>,
+                         coverage: &mut PhysicalCoverage|
+     -> Result<bool> {
+        if pending.is_empty() {
+            return Ok(true);
+        }
+        job.check()?;
+        if pending.len() == 1 {
+            let Some(task) = pending.pop() else {
+                return Ok(true);
+            };
+            coverage.scanned_bytes += task.read_bytes;
+            if let Some(reason) = scanner.scan_buffer(
+                &task.bytes,
+                task.base,
+                task.accept_start_below,
+                limit,
+                job,
+                seen,
+                hits,
+            )? {
+                coverage.stop_reason = Some(reason.diagnostic());
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let remaining = limit.saturating_sub(hits.len());
+        if remaining == 0 {
+            if let Some(first) = pending.first() {
+                coverage.scanned_bytes += first.read_bytes;
+            }
+            pending.clear();
+            coverage.stop_reason = Some(StopReason::HitLimit.diagnostic());
+            return Ok(false);
+        }
+        let tasks = std::mem::take(pending);
+        let batch_results: Vec<Result<WindowScanOutput<'r>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = tasks
+                .iter()
+                .map(|task| {
+                    scope.spawn(move || {
+                        let mut local = spec.scanner();
+                        local.scan_window_local(
+                            &task.bytes,
+                            task.base,
+                            task.accept_start_below,
+                            remaining,
+                            job,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("并行 YARA 扫描线程异常终止"))?
+                })
+                .collect()
+        });
+        for (task, result) in tasks.into_iter().zip(batch_results) {
+            job.check()?;
+            coverage.scanned_bytes += task.read_bytes;
+            if hits.len() >= limit {
+                coverage.stop_reason = Some(StopReason::HitLimit.diagnostic());
+                return Ok(false);
+            }
+            let (window_hits, stop) = result?;
+            for (key, hit) in window_hits {
+                if !seen.insert(key) {
+                    continue;
+                }
+                if hits.len() >= limit {
+                    coverage.stop_reason = Some(StopReason::HitLimit.diagnostic());
+                    return Ok(false);
+                }
+                hits.push(hit);
+            }
+            if let Some(reason) = stop {
+                coverage.stop_reason = Some(reason.diagnostic());
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    let flush_tail = |pending: &mut Vec<WindowTask>,
+                      unaccounted_read_bytes: &mut u64,
+                      scanner: &mut YaraScanner<'r>,
                       buffer: &mut Vec<u8>,
                       base: u64,
                       seen: &mut HashSet<SeenKey<'r>>,
                       hits: &mut Vec<YaraHit>,
                       coverage: &mut PhysicalCoverage|
      -> Result<bool> {
+        if !flush_pending(pending, scanner, seen, hits, coverage)? {
+            return Ok(false);
+        }
+        coverage.scanned_bytes += *unaccounted_read_bytes;
+        *unaccounted_read_bytes = 0;
         if buffer.is_empty() {
             return Ok(true);
         }
@@ -748,6 +1340,8 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
     'scan: for segment in &image.segments {
         if previous_end != Some(segment.start) {
             if !flush_tail(
+                &mut pending,
+                &mut unaccounted_read_bytes,
                 &mut scanner,
                 &mut buffer,
                 base,
@@ -774,6 +1368,17 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
             if let Err(error) = image.read(position, buffer.at_mut(prev_len..)?) {
                 job.check()?;
                 buffer.truncate(prev_len);
+                if !flush_pending(
+                    &mut pending,
+                    &mut scanner,
+                    &mut seen,
+                    &mut hits,
+                    &mut coverage,
+                )? {
+                    break 'scan;
+                }
+                coverage.scanned_bytes += unaccounted_read_bytes;
+                unaccounted_read_bytes = 0;
                 coverage.read_failures += 1;
                 if coverage.first_read_failure.is_none() {
                     coverage.first_read_failure = Some(format!(
@@ -781,41 +1386,64 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
                         position + count as u64
                     ));
                 }
-                if !flush_tail(
-                    &mut scanner,
-                    &mut buffer,
-                    base,
-                    &mut seen,
-                    &mut hits,
-                    &mut coverage,
-                )? {
-                    break 'scan;
+                if !buffer.is_empty() {
+                    if let Some(reason) = scanner
+                        .scan_buffer(&buffer, base, None, limit, job, &mut seen, &mut hits)?
+                    {
+                        coverage.stop_reason = Some(reason.diagnostic());
+                        break 'scan;
+                    }
+                    buffer.clear();
                 }
                 position += count as u64;
                 base = position;
                 continue;
             }
-            coverage.scanned_bytes += count as u64;
+            unaccounted_read_bytes += count as u64;
             position += count as u64;
 
             while buffer.len() >= CHUNK_LEN + OVERLAP_LEN {
-                let window = buffer.at(..CHUNK_LEN + OVERLAP_LEN)?;
-                if let Some(reason) = scanner.scan_buffer(
-                    window,
-                    base,
-                    Some(CHUNK_LEN),
-                    limit,
-                    job,
-                    &mut seen,
-                    &mut hits,
-                )? {
-                    coverage.stop_reason = Some(reason.diagnostic());
-                    break 'scan;
+                let window_read_bytes = unaccounted_read_bytes;
+                unaccounted_read_bytes = 0;
+                if batch_size == 1 {
+                    coverage.scanned_bytes += window_read_bytes;
+                    let window = buffer.at(..CHUNK_LEN + OVERLAP_LEN)?;
+                    if let Some(reason) = scanner.scan_buffer(
+                        window,
+                        base,
+                        Some(CHUNK_LEN),
+                        limit,
+                        job,
+                        &mut seen,
+                        &mut hits,
+                    )? {
+                        coverage.stop_reason = Some(reason.diagnostic());
+                        break 'scan;
+                    }
+                } else {
+                    pending.push(WindowTask {
+                        bytes: buffer.at(..CHUNK_LEN + OVERLAP_LEN)?.to_vec(),
+                        base,
+                        accept_start_below: Some(CHUNK_LEN),
+                        read_bytes: window_read_bytes,
+                    });
                 }
                 buffer.drain(..CHUNK_LEN);
                 base = base
                     .checked_add(CHUNK_LEN as u64)
                     .context("物理扫描地址溢出")?;
+                if batch_size > 1
+                    && pending.len() >= batch_size
+                    && !flush_pending(
+                        &mut pending,
+                        &mut scanner,
+                        &mut seen,
+                        &mut hits,
+                        &mut coverage,
+                    )?
+                {
+                    break 'scan;
+                }
             }
 
             if coverage.scanned_bytes.saturating_sub(reported) >= 64 * 1024 * 1024 {
@@ -833,6 +1461,8 @@ fn scan_physical_impl<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
 
     if coverage.stop_reason.is_none() {
         flush_tail(
+            &mut pending,
+            &mut unaccounted_read_bytes,
             &mut scanner,
             &mut buffer,
             base,
@@ -1342,8 +1972,92 @@ pub(crate) fn compile_library_sources(
     sources: &[LibrarySources],
     job: &Job,
 ) -> Result<CompiledLibrary> {
+    compile_library_sources_with_vars(sources, &BTreeMap::new(), job)
+}
+
+/// Build one scanner input from the selected sets with external variables and in-process compilation caching.
+pub(crate) fn compile_library_sources_with_vars(
+    sources: &[LibrarySources],
+    vars: &BTreeMap<String, YaraVar>,
+    job: &Job,
+) -> Result<CompiledLibrary> {
+    validate_yara_vars(vars)?;
+    let vars_digest = yara_vars_digest(vars);
+    let names = sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect::<Vec<_>>();
+    let source_label = format!("规则库：{}", names.join("、"));
+
+    let mut manifest = Sha256::new();
+    manifest.update(b"zero-yara-library-sources\0");
+    let mut fingerprints = Vec::new();
+    for set in sources {
+        job.check()?;
+        let mut files: Vec<_> = set.files.values().map(|file| &file.fingerprint).collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        // Length-prefix the set and file fields so any valid path remains unambiguous.
+        manifest.update((set.name.len() as u64).to_le_bytes());
+        manifest.update(set.name.as_bytes());
+        manifest.update((files.len() as u64).to_le_bytes());
+        for file in files {
+            job.check()?;
+            let relative = file
+                .path
+                .strip_prefix(&set.root)?
+                .as_os_str()
+                .as_encoded_bytes();
+            manifest.update((relative.len() as u64).to_le_bytes());
+            manifest.update(relative);
+            manifest.update(file.sha256.as_bytes());
+            fingerprints.push(file.clone());
+        }
+    }
+    let library_digest = format!("{:x}", manifest.finalize());
+    let file_count = fingerprints.len();
+
+    let cache_key = {
+        let mut hasher = Sha256::new();
+        hasher.update(b"zero-yara-compiled-library-v1\0");
+        hasher.update(COMPILED_CACHE_VERSION.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(library_digest.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(vars_digest.as_bytes());
+        hasher.update(b"\0");
+        // Include absolute roots in the in-process compile key so warnings never cite stale paths
+        // after a rule set is relocated, while keeping `library_digest` portable on disk.
+        for set in sources {
+            let root = set.root.as_os_str().as_encoded_bytes();
+            hasher.update((root.len() as u64).to_le_bytes());
+            hasher.update(root);
+        }
+        format!("{:x}", hasher.finalize())
+    };
+    job.check()?;
+    if let Some(cached) = compiled_cache_get(&cache_key) {
+        return Ok(CompiledLibrary {
+            rule_count: cached.rule_count,
+            warnings: cached.warnings,
+            sha256: cached.digest.clone(),
+            spec: YaraSpec::Rules(CompiledRules {
+                rules: cached.rules,
+                source: source_label,
+                digest: cached.digest,
+                file_count,
+                library: Some(LibraryInput {
+                    digest: library_digest,
+                    sources: fingerprints,
+                }),
+                tag_filter: Vec::new(),
+                vars_digest,
+            }),
+        });
+    }
+
     let mut compiler = yara_x::Compiler::new();
     compiler.relaxed_re_syntax(true).enable_includes(false);
+    define_yara_vars(&mut compiler, vars)?;
     // Give even a set named "default" its own namespace ID and cache identity.
     compiler.new_namespace("");
     let mut line_padding = 0;
@@ -1380,7 +2094,7 @@ pub(crate) fn compile_library_sources(
         }
     }
     job.check()?;
-    let rules = compiler.build();
+    let rules = Arc::new(compiler.build());
     job.check()?;
     let mut namespaces = HashSet::new();
     let mut rule_count = 0;
@@ -1398,57 +2112,63 @@ pub(crate) fn compile_library_sources(
             source.name
         );
     }
-    let warnings = rules
+    let warnings: Vec<String> = rules
         .warnings()
         .iter()
         .map(|warning| format!("YARA 编译警告：{warning}"))
         .collect();
-    let sha256 = rules_digest(&rules)?;
-    let names = sources
-        .iter()
-        .map(|source| source.name.as_str())
-        .collect::<Vec<_>>();
-    let source = format!("规则库：{}", names.join("、"));
-    let mut manifest = Sha256::new();
-    manifest.update(b"zero-yara-library-sources\0");
-    let mut fingerprints = Vec::new();
-    for set in sources {
-        job.check()?;
-        let mut files: Vec<_> = set.files.values().map(|file| &file.fingerprint).collect();
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        // Length-prefix the set and file fields so any valid path remains unambiguous.
-        manifest.update((set.name.len() as u64).to_le_bytes());
-        manifest.update(set.name.as_bytes());
-        manifest.update((files.len() as u64).to_le_bytes());
-        for file in files {
-            job.check()?;
-            let relative = file
-                .path
-                .strip_prefix(&set.root)?
-                .as_os_str()
-                .as_encoded_bytes();
-            manifest.update((relative.len() as u64).to_le_bytes());
-            manifest.update(relative);
-            manifest.update(file.sha256.as_bytes());
-            fingerprints.push(file.clone());
-        }
-    }
-    let file_count = fingerprints.len();
+    let (sha256, weight_bytes) = rules_digest(&rules)?;
+    compiled_cache_put(
+        cache_key,
+        CachedCompiled {
+            rules: Arc::clone(&rules),
+            digest: sha256.clone(),
+            rule_count,
+            warnings: warnings.clone(),
+        },
+        weight_bytes,
+    );
     Ok(CompiledLibrary {
         rule_count,
         warnings,
         sha256: sha256.clone(),
         spec: YaraSpec::Rules(CompiledRules {
-            rules: Arc::new(rules),
-            source,
+            rules,
+            source: source_label,
             digest: sha256,
             file_count,
             library: Some(LibraryInput {
-                digest: format!("{:x}", manifest.finalize()),
+                digest: library_digest,
                 sources: fingerprints,
             }),
+            tag_filter: Vec::new(),
+            vars_digest,
         }),
     })
+}
+
+fn meta_value_to_json(value: yara_x::MetaValue<'_>) -> serde_json::Value {
+    match value {
+        yara_x::MetaValue::Integer(v) => serde_json::Value::from(v),
+        yara_x::MetaValue::Float(v) => serde_json::json!(v),
+        yara_x::MetaValue::Bool(v) => serde_json::Value::from(v),
+        yara_x::MetaValue::String(v) => serde_json::Value::from(v),
+        yara_x::MetaValue::Bytes(v) => {
+            let bytes: &[u8] = v.as_ref();
+            match std::str::from_utf8(bytes) {
+                Ok(s) => serde_json::Value::from(s),
+                Err(_) => {
+                    use std::fmt::Write as _;
+                    let mut hex = String::with_capacity(4 + bytes.len() * 2);
+                    hex.push_str("hex:");
+                    for byte in bytes {
+                        let _ = write!(&mut hex, "{byte:02x}");
+                    }
+                    serde_json::Value::from(hex)
+                }
+            }
+        }
+    }
 }
 
 impl YaraSpec {
@@ -1467,21 +2187,91 @@ impl YaraSpec {
         result: &mut crate::store::Results,
         job: &Job,
     ) -> Result<()> {
-        if self.library_sources().is_empty() {
+        let Self::Rules(compiled) = self else {
+            return Ok(());
+        };
+        job.check()?;
+        let is_library = !self.library_sources().is_empty();
+        if is_library {
+            if let Some(identity) = result.kernel_identity.as_object_mut() {
+                identity.insert("yara".into(), self.source_summary().into());
+            }
+            // The common scanner omits the default namespace prefix for legacy inputs.
+            if let Some(column) = result.columns.iter().position(|column| column == "Rule") {
+                job.report("正在整理 YARA 规则库命中");
+                for row in &mut result.rows {
+                    job.check()?;
+                    if let Some(rule) = row.get_mut(column).filter(|rule| !rule.contains(':')) {
+                        rule.insert_str(0, "default:");
+                    }
+                }
+            }
+        }
+        let Some(rule_col) = result.columns.iter().position(|column| column == "Rule") else {
+            return Ok(());
+        };
+        let matched_names: HashSet<&str> = result
+            .rows
+            .iter()
+            .filter_map(|row| row.get(rule_col).map(String::as_str))
+            .collect();
+        if matched_names.is_empty() {
             return Ok(());
         }
-        job.check()?;
-        if let Some(identity) = result.kernel_identity.as_object_mut() {
-            identity.insert("yara".into(), self.source_summary().into());
-        }
-        // The common scanner omits the default namespace prefix for legacy inputs.
-        if let Some(column) = result.columns.iter().position(|column| column == "Rule") {
-            job.report("正在整理 YARA 规则库命中");
-            for row in &mut result.rows {
-                job.check()?;
-                if let Some(rule) = row.get_mut(column).filter(|rule| !rule.contains(':')) {
-                    rule.insert_str(0, "default:");
+        let mut metadata_map = serde_json::Map::new();
+        for rule in compiled.rules.iter() {
+            job.check()?;
+            if metadata_map.len() >= MAX_RULE_METADATA_ENTRIES {
+                break;
+            }
+            let ns = rule.namespace();
+            let id = rule.identifier();
+            let displayed = if is_library || ns != "default" {
+                format!("{ns}:{id}")
+            } else {
+                id.to_owned()
+            };
+            if !matched_names.contains(displayed.as_str()) {
+                continue;
+            }
+            let tags: Vec<String> = rule.tags().map(|tag| tag.identifier().to_owned()).collect();
+            let mut meta = serde_json::Map::new();
+            for (key, value) in rule.metadata() {
+                let json_val = meta_value_to_json(value);
+                match meta.get_mut(key) {
+                    None => {
+                        meta.insert(key.to_owned(), json_val);
+                    }
+                    Some(serde_json::Value::Array(items)) => {
+                        items.push(json_val);
+                    }
+                    Some(existing) => {
+                        let first = std::mem::replace(existing, serde_json::Value::Null);
+                        *existing = serde_json::Value::Array(vec![first, json_val]);
+                    }
                 }
+            }
+            if tags.is_empty() && meta.is_empty() {
+                continue;
+            }
+            let mut entry = serde_json::Map::new();
+            if !tags.is_empty() {
+                entry.insert("tags".into(), serde_json::json!(tags));
+            }
+            if !meta.is_empty() {
+                entry.insert("meta".into(), serde_json::Value::Object(meta));
+            }
+            metadata_map.insert(displayed, serde_json::Value::Object(entry));
+        }
+        if !metadata_map.is_empty() {
+            if !result.kernel_identity.is_object() {
+                result.kernel_identity = serde_json::json!({});
+            }
+            if let Some(identity) = result.kernel_identity.as_object_mut() {
+                identity.insert(
+                    "yara_rule_metadata".into(),
+                    serde_json::Value::Object(metadata_map),
+                );
             }
         }
         Ok(())
@@ -1783,6 +2573,8 @@ mod tests {
             digest: "test-ns".into(),
             file_count: 1,
             library: None,
+            tag_filter: Vec::new(),
+            vars_digest: String::new(),
         });
 
         let payload = b"....TOKEN....";
@@ -1834,6 +2626,8 @@ mod tests {
             digest: "test-cond".into(),
             file_count: 1,
             library: None,
+            tag_filter: Vec::new(),
+            vars_digest: String::new(),
         });
 
         let payload = b"HEAD_payload";
@@ -1903,5 +2697,381 @@ mod tests {
             Some(StopReason::HitLimit.diagnostic().as_str())
         );
         assert!(zero.hits.is_empty());
+    }
+
+    #[test]
+    fn yara_vars_parse_cli_and_evaluate_globals() {
+        assert_eq!(
+            YaraVar::parse_cli("flag=true").unwrap(),
+            ("flag".into(), YaraVar::Bool(true))
+        );
+        assert_eq!(
+            YaraVar::parse_cli("flag=false").unwrap(),
+            ("flag".into(), YaraVar::Bool(false))
+        );
+        assert_eq!(
+            YaraVar::parse_cli("limit=-42").unwrap(),
+            ("limit".into(), YaraVar::Int(-42))
+        );
+        assert_eq!(
+            YaraVar::parse_cli("tag=hello=world").unwrap(),
+            ("tag".into(), YaraVar::String("hello=world".into()))
+        );
+        assert_eq!(
+            YaraVar::parse_cli("forced_str=str:123").unwrap(),
+            ("forced_str".into(), YaraVar::String("123".into()))
+        );
+        assert_eq!(
+            YaraVar::parse_cli("forced_bool=bool:true").unwrap(),
+            ("forced_bool".into(), YaraVar::Bool(true))
+        );
+        assert_eq!(
+            YaraVar::parse_cli("forced_int=int:99").unwrap(),
+            ("forced_int".into(), YaraVar::Int(99))
+        );
+        assert!(YaraVar::parse_cli("missing_equals").is_err());
+        assert!(YaraVar::parse_cli("1bad=1").is_err());
+        assert!(YaraVar::parse_cli("x=bool:yes").is_err());
+        assert!(YaraVar::parse_cli("x=int:abc").is_err());
+
+        let rule = r#"
+            rule env_gated {
+                strings:
+                    $a = "SENTINEL"
+                condition:
+                    $a and enabled and threshold >= 10 and owner == "soc"
+            }
+        "#;
+        let mut vars_pass = BTreeMap::new();
+        vars_pass.insert("enabled".into(), YaraVar::Bool(true));
+        vars_pass.insert("threshold".into(), YaraVar::Int(12));
+        vars_pass.insert("owner".into(), YaraVar::String("soc".into()));
+        let spec_pass = YaraSpec::from_rules_source_with_options(
+            rule,
+            &YaraCompileOptions {
+                vars: vars_pass.clone(),
+                tags: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let mut vars_fail = vars_pass;
+        vars_fail.insert("threshold".into(), YaraVar::Int(5));
+        let spec_fail = YaraSpec::from_rules_source_with_options(
+            rule,
+            &YaraCompileOptions {
+                vars: vars_fail,
+                tags: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        assert_ne!(spec_pass.cache_identity(), spec_fail.cache_identity());
+        assert!(spec_pass.cache_identity().contains(":vars="));
+
+        let image = make_image(b"prefix SENTINEL suffix");
+        let pass_hits = scan_physical(&image, &spec_pass, &Job::default()).unwrap();
+        let fail_hits = scan_physical(&image, &spec_fail, &Job::default()).unwrap();
+        assert_eq!(pass_hits.hits.len(), 1);
+        assert_eq!(pass_hits.hits[0].rule, "env_gated");
+        assert!(fail_hits.hits.is_empty());
+    }
+
+    #[test]
+    fn yara_rule_metadata_and_tags_extracted_for_inline_and_library() -> Result<()> {
+        let rule = r#"
+            rule malware_hit : c2 critical {
+                meta:
+                    author = "zero"
+                    severity = 9
+                    score = 7.5
+                    confirmed = true
+                    ref = "T1055"
+                    ref = "T1059"
+                    raw_tag = "\xff\xfe"
+                strings:
+                    $a = "META_SENTINEL"
+                condition:
+                    $a
+            }
+            rule untouched : noise {
+                meta:
+                    author = "ignored"
+                strings:
+                    $b = "NOT_PRESENT"
+                condition:
+                    $b
+            }
+        "#;
+        let spec = YaraSpec::from_rules_source(rule)?;
+        let image = make_image(b"xxxx META_SENTINEL yyyy");
+        let job = Job::default();
+        let mut result =
+            physical_results(&image, crate::plugin::Plugin::LinuxYarascan, &spec, &job)?;
+        spec.annotate_library_result(&mut result, &job)?;
+
+        let meta_map = result.kernel_identity["yara_rule_metadata"]
+            .as_object()
+            .expect("yara_rule_metadata must be populated");
+        assert_eq!(meta_map.len(), 1);
+        assert!(!meta_map.contains_key("untouched"));
+        let entry = &meta_map["malware_hit"];
+        assert_eq!(entry["tags"], serde_json::json!(["c2", "critical"]));
+        assert_eq!(entry["meta"]["author"], "zero");
+        assert_eq!(entry["meta"]["severity"], 9);
+        assert_eq!(entry["meta"]["score"], 7.5);
+        assert_eq!(entry["meta"]["confirmed"], true);
+        assert_eq!(entry["meta"]["ref"], serde_json::json!(["T1055", "T1059"]));
+        assert_eq!(entry["meta"]["raw_tag"], "hex:fffe");
+
+        // Verify namespace-prefixed library rule (`default:malware_hit`) aligns with Row Rule column.
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let file = dir.path().join("meta.yar");
+        std::fs::write(&file, rule)?;
+        crate::yara_library::add(&cache, "default", &file)?;
+        let (lib_spec, _) = crate::yara_library::compile(
+            &cache,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            false,
+            &job,
+        )?;
+        let mut lib_result = physical_results(
+            &image,
+            crate::plugin::Plugin::LinuxYarascan,
+            &lib_spec,
+            &job,
+        )?;
+        lib_spec.annotate_library_result(&mut lib_result, &job)?;
+        assert_eq!(lib_result.rows[0][1], "default:malware_hit");
+        let lib_entry = &lib_result.kernel_identity["yara_rule_metadata"]["default:malware_hit"];
+        assert_eq!(lib_entry["tags"], serde_json::json!(["c2", "critical"]));
+        assert_eq!(lib_entry["meta"]["author"], "zero");
+        Ok(())
+    }
+
+    #[test]
+    fn yara_tag_filter_skips_unmatched_rules_without_consuming_hit_limit() {
+        let rule = r#"
+            rule noisy : noise {
+                strings: $n = "AA"
+                condition: $n
+            }
+            rule target_rule : c2 loader {
+                strings: $t = "TARGET"
+                condition: $t
+            }
+        "#;
+        let unfiltered = YaraSpec::from_rules_source(rule).unwrap();
+        let filtered = YaraSpec::from_rules_source_with_options(
+            rule,
+            &YaraCompileOptions {
+                vars: BTreeMap::new(),
+                tags: vec!["loader".into(), "other".into()],
+            },
+        )
+        .unwrap();
+        assert_ne!(unfiltered.cache_identity(), filtered.cache_identity());
+        assert!(filtered.cache_identity().ends_with(":tags=loader,other"));
+
+        // Payload has many noisy matches before TARGET; with limit=1 only tag-filtered scan sees TARGET.
+        let mut payload = b"AAAAAAAAAAAAAAAA".to_vec();
+        payload.extend_from_slice(b"TARGET");
+        let image = make_image(&payload);
+
+        let scan_filtered =
+            scan_physical_impl::<64, 8>(&image, &filtered, 1, &Job::default()).unwrap();
+        assert_eq!(scan_filtered.hits.len(), 1);
+        assert_eq!(scan_filtered.hits[0].rule, "target_rule");
+        assert!(scan_filtered.coverage.stop_reason.is_none());
+
+        let scan_unfiltered =
+            scan_physical_impl::<64, 8>(&image, &unfiltered, 1, &Job::default()).unwrap();
+        assert_eq!(scan_unfiltered.hits[0].rule, "noisy");
+        assert!(scan_unfiltered.coverage.stop_reason.is_some());
+    }
+
+    #[test]
+    fn compiled_rules_lru_cache_reuses_identical_inputs_and_skips_includes() -> Result<()> {
+        // Inline cache hit & var miss.
+        let unique_inline =
+            r#"rule cache_probe_inline_unique_2026 { strings: $a = "C1" condition: $a }"#;
+        let before = compiled_cache_hits();
+        let _ = YaraSpec::from_rules_source(unique_inline)?;
+        let _ = YaraSpec::from_rules_source(unique_inline)?;
+        assert!(
+            compiled_cache_hits() > before,
+            "identical inline rule should hit in-process compiled cache"
+        );
+
+        // File rule without include hits cache; file rule with include bypasses cache so updated include is picked up.
+        let dir = tempfile::tempdir()?;
+        let standalone = dir.path().join("standalone.yar");
+        std::fs::write(
+            &standalone,
+            r#"rule cache_probe_file_unique_2026 { strings: $a = "FILE_CACHE" condition: $a }"#,
+        )?;
+        let before_file = compiled_cache_hits();
+        let _ = YaraSpec::from_rules_path(&standalone)?;
+        let _ = YaraSpec::from_rules_path(&standalone)?;
+        assert!(
+            compiled_cache_hits() > before_file,
+            "identical file rule without includes should hit compiled cache"
+        );
+
+        let inc_target = dir.path().join("dep.inc");
+        let main_inc = dir.path().join("with_inc.yar");
+        std::fs::write(
+            &inc_target,
+            r#"rule inc_dep { strings: $a = "INC_V1" condition: $a }"#,
+        )?;
+        std::fs::write(&main_inc, "include \"dep.inc\"\n")?;
+        let spec_v1 = YaraSpec::from_rules_path(&main_inc)?;
+        std::fs::write(
+            &inc_target,
+            r#"rule inc_dep { strings: $a = "INC_V2" condition: $a }"#,
+        )?;
+        let spec_v2 = YaraSpec::from_rules_path(&main_inc)?;
+        assert_ne!(
+            spec_v1.cache_identity(),
+            spec_v2.cache_identity(),
+            "rules with include must not serve stale cached compilation when included file changes"
+        );
+
+        // Library cache hit.
+        let cache = dir.path().join("cache");
+        let lib_file = dir.path().join("lib_cache.yar");
+        std::fs::write(
+            &lib_file,
+            r#"rule cache_probe_lib_unique_2026 { strings: $a = "LIB_CACHE" condition: $a }"#,
+        )?;
+        crate::yara_library::add(&cache, "cacheset", &lib_file)?;
+        let job = Job::default();
+        let before_lib = compiled_cache_hits();
+        let _ = crate::yara_library::compile(
+            &cache,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            false,
+            &job,
+        )?;
+        let _ = crate::yara_library::compile(
+            &cache,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            false,
+            &job,
+        )?;
+        assert!(
+            compiled_cache_hits() > before_lib,
+            "identical library compilation should hit compiled cache"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_physical_scan_matches_serial_exactly() {
+        let spec = YaraSpec::from_rules_source(
+            r#"
+            rule alpha { strings: $a = "BOUNDARY_HIT" condition: $a }
+            rule beta { strings: $b = "BETA_MARK" condition: $b }
+            "#,
+        )
+        .unwrap();
+
+        // Multi-chunk image spanning 10 chunks with hits inside chunks and across 16-byte boundaries.
+        let mut bytes = vec![0u8; 160];
+        bytes[2..14].copy_from_slice(b"BOUNDARY_HIT");
+        bytes[12..24].copy_from_slice(b"BOUNDARY_HIT"); // spans chunk 0/1 boundary at 16
+        bytes[28..37].copy_from_slice(b"BETA_MARK"); // spans chunk 1/2 boundary at 32
+        bytes[44..56].copy_from_slice(b"BOUNDARY_HIT"); // spans chunk 2/3 boundary at 48
+        bytes[75..84].copy_from_slice(b"BETA_MARK"); // spans chunk 4/5 boundary at 80
+        bytes[120..132].copy_from_slice(b"BOUNDARY_HIT");
+        bytes[148..157].copy_from_slice(b"BETA_MARK");
+        let image = make_image(&bytes);
+
+        let serial =
+            scan_physical_with_workers::<16, 12>(&image, &spec, HIT_LIMIT, 1, &Job::default())
+                .unwrap();
+        let parallel =
+            scan_physical_with_workers::<16, 12>(&image, &spec, HIT_LIMIT, 4, &Job::default())
+                .unwrap();
+        assert_eq!(parallel.hits, serial.hits);
+        assert_eq!(parallel.coverage, serial.coverage);
+        assert!(serial.hits.len() >= 6);
+
+        // HitLimit truncation must also be identical in deterministic window order,
+        // including exact-window-fill boundaries and `coverage.scanned_bytes`.
+        for limit in [0, 1, 2, 3, 4, 5, 6, 7] {
+            let s = scan_physical_with_workers::<16, 12>(&image, &spec, limit, 1, &Job::default())
+                .unwrap();
+            let p = scan_physical_with_workers::<16, 12>(&image, &spec, limit, 4, &Job::default())
+                .unwrap();
+            assert_eq!(p.hits, s.hits, "limit={limit}");
+            assert_eq!(p.coverage, s.coverage, "limit={limit}");
+        }
+
+        // Cancelled job must abort parallel scan immediately.
+        let cancelled = Job::default();
+        cancelled
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            scan_physical_with_workers::<16, 12>(&image, &spec, HIT_LIMIT, 4, &cancelled).is_err()
+        );
+    }
+
+    #[test]
+    fn compiled_cache_keys_library_by_root_for_warning_origins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root_a = dir.path().join("root_a");
+        let root_b = dir.path().join("root_b");
+        std::fs::create_dir_all(&root_a)?;
+        std::fs::create_dir_all(&root_b)?;
+        let rule = r#"
+            rule warn_origin_probe_2026 {
+                strings:
+                    $slow = /a.*b/
+                condition:
+                    $slow
+            }
+        "#;
+        let file_a = root_a.join("warn.yar");
+        let file_b = root_b.join("warn.yar");
+        std::fs::write(&file_a, rule)?;
+        std::fs::write(&file_b, rule)?;
+
+        let cache_a = dir.path().join("cache_a");
+        let cache_b = dir.path().join("cache_b");
+        crate::yara_library::add(&cache_a, "warnset", &file_a)?;
+        crate::yara_library::add(&cache_b, "warnset", &file_b)?;
+        let job = Job::default();
+
+        let compiled_a = crate::yara_library::compile_with_manifest(
+            &cache_a,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            &BTreeMap::new(),
+            &[],
+            false,
+            &job,
+        )?;
+        let compiled_b = crate::yara_library::compile_with_manifest(
+            &cache_b,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            &BTreeMap::new(),
+            &[],
+            false,
+            &job,
+        )?;
+        assert_eq!(
+            compiled_a.0.cache_identity(),
+            compiled_b.0.cache_identity(),
+            "portable disk cache identity must stay identical across roots"
+        );
+        if let Some(first_b) = compiled_b.1.first() {
+            assert!(
+                !first_b.contains("root_a"),
+                "in-process cache must not leak stale warning path from root_a: {first_b}"
+            );
+        }
+        Ok(())
     }
 }

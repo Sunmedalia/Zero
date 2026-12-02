@@ -1,7 +1,7 @@
 //! Plugin identities, display metadata and categories shared by every platform.
 use clap::ValueEnum;
 
-#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Hash)]
 pub enum Plugin {
     #[value(
         name = "linux.boottime.full",
@@ -238,6 +238,7 @@ pub enum Plugin {
     #[value(
         name = "linux.pscallstack",
         alias = "linux.pscallstack.PsCallStack",
+        alias = "linux.callstack",
         alias = "pscallstack"
     )]
     PsCallStack,
@@ -291,6 +292,8 @@ pub enum Plugin {
     WinHollowprocesses,
     #[value(name = "windows.suspicious_threads")]
     WinSuspiciousThreads,
+    #[value(name = "windows.findevil", alias = "windows.pe_sieve")]
+    WinFindEvil,
     #[value(name = "linux.check_exec", alias = "check_exec", alias = "check-exec")]
     CheckExec,
     #[value(name = "windows.callbacks")]
@@ -319,6 +322,8 @@ pub enum Plugin {
     WinSvcscan,
     #[value(name = "windows.crashinfo")]
     WinCrashinfo,
+    #[value(name = "windows.callstack", alias = "windows.callstack.CallStack")]
+    WinCallstack,
     #[value(name = "windows.autoruns")]
     WinAutoruns,
     #[value(name = "windows.envars")]
@@ -655,9 +660,35 @@ impl Plugin {
             || matches!(
                 self,
                 Self::PsCallStack
+                    | Self::WinCallstack
+                    | Self::ProcessSpoofing
+                    | Self::Vmayarascan
                     | Self::WinVadWalk
                     | Self::WinPebMasquerade
                     | Self::WinStrings
+                    | Self::WinFindEvil
+                    | Self::WinPslist
+                    | Self::WinPstree
+                    | Self::WinPsscan
+                    | Self::WinCmdline
+                    | Self::WinDlllist
+                    | Self::WinVadinfo
+                    | Self::WinHandles
+                    | Self::WinMalfind
+                    | Self::WinEnvars
+                    | Self::WinGetsids
+                    | Self::WinPrivileges
+                    | Self::WinSessions
+                    | Self::WinIat
+                    | Self::WinVerinfo
+                    | Self::WinEtwpatch
+                    | Self::WinLdrmodules
+                    | Self::WinHollowprocesses
+                    | Self::WinSuspiciousThreads
+                    | Self::WinVadyarascan
+                    | Self::WinThreads
+                    | Self::WinProcessghosting
+                    | Self::WinJoblinks
                     | Self::LinuxCapabilities
                     | Self::LinuxEnvars
                     | Self::LinuxPsaux

@@ -53,11 +53,6 @@ impl App {
             self.windows_parameters();
             return;
         }
-        if self.plugin == Plugin::WinPrintkey && self.analysis_options.hive.is_none() {
-            self.windows_parameters();
-            self.status = "printkey 必须填写 hive 地址".into();
-            return;
-        }
         if self.image.is_some() && self.job.is_none() {
             if self.assets_may_be_stale() {
                 self.refresh_assets();
@@ -375,6 +370,8 @@ impl App {
                             length: query.length,
                             struct_name: query.struct_name.as_deref(),
                             disasm: true,
+                            telescope: true,
+                            telescope_depth: crate::inspector::DEFAULT_TELESCOPE_DEPTH,
                         };
                         match crate::inspector::inspect(&mut session, &req, &worker_job)? {
                             crate::inspector::InspectOutcome::Ready(report) => {
@@ -962,9 +959,12 @@ impl App {
                     let text = report.render_text();
                     self.open_titled_detail_tab(title, text);
                     self.status = format!(
-                        "PID {} 全景档案已生成 · {} 条线索 · ↑↓ 滚动 · c 复制",
+                        "PID {} 全景档案已生成 · 风险 {} ({}) · {} 条线索 (降噪 {}) · ↑↓ 滚动 · c 复制",
                         report.pid,
-                        report.signals.len()
+                        report.risk_score,
+                        report.max_priority.as_str(),
+                        report.signals.len(),
+                        report.noise_suppressed
                     );
                 }
                 WorkerEvent::Triage(report) => {
@@ -973,8 +973,11 @@ impl App {
                     let text = report.render_text();
                     self.open_titled_detail_tab(title, text);
                     self.status = format!(
-                        "应急初筛完成 · {} 个关联实体 · {} 条内核线索",
+                        "应急初筛完成 · {} 进程实体 (高关注 {}) · {} 模块实体 · 降噪 {} · {} 内核线索",
                         report.entities.len(),
+                        report.summary.high_priority_entities,
+                        report.module_entities.len(),
+                        report.summary.noise_suppressed,
                         report.kernel_signals.len()
                     );
                 }
@@ -985,7 +988,7 @@ impl App {
                         q.symbol_name = None;
                     }
                     self.status = format!(
-                        "内存检查 {:#x} ({}) · 1 Hex / 2 结构体 / 3 反汇编 · Enter 跟随指针",
+                        "内存检查 {:#x} ({}) · 1 Hex / 2 结构体 / 3 反汇编 / 4 指针链 · ←/→ 历史 · Enter 跟随",
                         report.address, report.space
                     );
                     self.inspector_report = Some(Arc::new(*report));

@@ -121,6 +121,7 @@ pub(super) enum Dialog {
         cursor: usize,
         selected: bool,
         force: bool,
+        pe_layout: crate::dump::PeLayout,
         error: String,
     },
     Files {
@@ -141,7 +142,7 @@ pub(super) enum Dialog {
     },
     WindowsParameters {
         advanced: bool,
-        fields: Box<[String; 35]>,
+        fields: Box<[String; 36]>,
         field: usize,
         cursor: usize,
         selected: bool,
@@ -179,6 +180,7 @@ pub(super) enum Dialog {
         tab: workbench::InspectorTab,
         scroll: usize,
         selected_field: usize,
+        selected_slot: usize,
     },
     Detail {
         title: &'static str,
@@ -194,6 +196,11 @@ pub(super) enum Dialog {
     },
     Sort {
         column: usize,
+    },
+    Frequency {
+        table: crate::result_view::FrequencyTable,
+        selected: usize,
+        scroll: usize,
     },
     Symbols {
         labels: Vec<String>,
@@ -413,6 +420,7 @@ pub(super) struct AssetIndexKey {
 pub(super) struct View {
     pub(super) query: String,
     pub(super) sort: Option<usize>,
+    pub(super) selected_column: Option<usize>,
     pub(super) descending: bool,
     pub(super) row: usize,
     pub(super) collapsed: HashSet<String>,
@@ -436,7 +444,8 @@ pub struct App {
     pub(super) diagnosis_running: bool,
     pub(super) inspector_report: Option<Arc<crate::inspector::InspectReport>>,
     pub(super) inspector_query: Option<workbench::InspectorQuery>,
-    pub(super) inspector_history: Vec<(workbench::InspectorQuery, workbench::InspectorTab)>,
+    pub(super) inspector_history: Vec<workbench::InspectorBreadcrumb>,
+    pub(super) inspector_forward: Vec<workbench::InspectorBreadcrumb>,
     pub(super) inspector_running: bool,
     pub(super) cache_page: cache_page::CachePage,
     pub(super) rules_page: rules_page::RulesPage,
@@ -515,6 +524,7 @@ pub struct App {
     pub(super) history_source: Option<PathBuf>,
     pub(super) query: String,
     pub(super) sort: Option<usize>,
+    pub(super) selected_column: Option<usize>,
     pub(super) descending: bool,
     pub(super) row: usize,
     pub(super) collapsed: HashSet<String>,

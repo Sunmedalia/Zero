@@ -40,7 +40,7 @@ use std::sync::{
 };
 
 // Add linux.containers cloud-native container forensics and windows.lsass offline credential analysis with --reveal-secrets.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-140");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

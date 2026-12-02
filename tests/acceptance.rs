@@ -216,7 +216,7 @@ fn debian_extended_full_field_baseline() -> Result<()> {
 
 fn baseline_rows(result: &zero_tui::store::Results) -> Vec<Vec<String>> {
     let mut rows = result.rows.clone();
-    if result.plugin == "systeminfo" {
+    if result.plugin == Plugin::Systeminfo.name() {
         for row in &mut rows {
             if row[0] == "SymbolSource" {
                 row[1] = "[selected-isf]".into();
@@ -451,6 +451,7 @@ fn targeted_dumps_and_history_on_both_samples() -> Result<()> {
             directory: fb_output.path().into(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let export_job = Job::default();
         let Outcome::Ready(export) =
@@ -490,6 +491,7 @@ fn targeted_dumps_and_history_on_both_samples() -> Result<()> {
                 directory: output.path().canonicalize()?.join(&prepared.digest),
                 start: Some(start),
                 end: Some(start + 128),
+                ..Default::default()
             };
             let Outcome::Ready(probe) =
                 session.analyze_with_dump(&request(Plugin::Memdump), Some(&options), &job)?
@@ -552,7 +554,7 @@ fn targeted_dumps_and_history_on_both_samples() -> Result<()> {
             anyhow::bail!("ambiguous symbols")
         };
         ensure!(
-            bash.plugin == "bash"
+            bash.plugin == Plugin::Bash.name()
                 && bash.columns == ["PID", "Name", "Timestamp", "Command", "Address"],
             "Bash history schema changed"
         );

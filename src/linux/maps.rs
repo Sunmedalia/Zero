@@ -485,6 +485,7 @@ mod tests {
             directory: dir.clone(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let result = linux
             .linux_maps(

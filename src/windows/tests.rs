@@ -135,7 +135,49 @@ fn process_fields_filter_and_damaged_list() {
             &Job::default(),
         )
         .unwrap();
+    // pstree 筛选 PID 8 时保留完整祖先血缘（PID 4 + PID 8），并输出 13 列（含 Audit/Cmd/Path）。
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(r.rows[0].len(), 13);
+    assert_eq!(r.rows[0][0], "4");
+    assert_eq!(r.rows[1][0], "8");
+    let r = engine
+        .run(
+            Plugin::WinPslist,
+            &Options {
+                pids: vec![8],
+                ..Default::default()
+            },
+            &Job::default(),
+        )
+        .unwrap();
     assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][0], "8");
+    // lineage_closure: 当 --pids 同时包含祖先 A(10) 与子孙 C(30) 时（A -> B(20) -> {C(30), D(40)}），
+    // 不得丢失中间节点 B 的其他子孙 D(40)。
+    let mk = |pid: u64, ppid: u64| Process {
+        address: pid * 0x1000,
+        physical: false,
+        pid,
+        ppid,
+        name: format!("p{pid}"),
+        dtb: 0x1000,
+        threads: 1,
+        handles: None,
+        created: 0,
+        exited: 0,
+        session_id: None,
+        wow64: false,
+    };
+    let tree = vec![
+        mk(1, 0),
+        mk(10, 1),
+        mk(20, 10),
+        mk(30, 20),
+        mk(40, 20),
+        mk(99, 1),
+    ];
+    let closed = Windows::lineage_closure(&tree, &HashSet::from([10, 30]));
+    assert_eq!(closed, HashSet::from([1, 10, 20, 30, 40]));
     put(&mut b, 0xa018, K + 0x400);
     let damaged = image(&b);
     let engine = Windows {
@@ -294,6 +336,7 @@ fn range_dump_matches_source_and_never_commits_missing_pages() {
         directory: dir.path().into(),
         start: Some(K + 0x3000),
         end: Some(K + 0x4000),
+        ..Default::default()
     };
     let r = engine
         .run_dump(

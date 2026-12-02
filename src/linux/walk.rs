@@ -237,7 +237,13 @@ impl Linux<'_> {
             .image
             .arm64_va_bits
             .load(std::sync::atomic::Ordering::Relaxed);
-        let ceiling = if bits == 0 { 1u64 << 47 } else { 1u64 << bits };
+        let ceiling = if bits != 0 {
+            1u64 << bits
+        } else if self.vm.is_x86_la57() {
+            1u64 << 56
+        } else {
+            1u64 << 47
+        };
         ensure!(
             start < ceiling && end <= ceiling,
             "用户区域超出用户地址空间"

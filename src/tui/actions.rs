@@ -70,6 +70,7 @@ pub(super) enum Command {
     Dump,
     Export,
     Sort,
+    Frequency,
     Rows,
     PrevPage,
     NextPage,
@@ -201,6 +202,9 @@ pub(super) fn keywords(command: Command) -> &'static str {
         Command::Dump => "dump procdump memdump elfdump pedump",
         Command::Export => "export csv json",
         Command::Sort => "sort order",
+        Command::Frequency => {
+            "frequency freq count group aggregate histogram visidata 频次 统计 聚合 下钻"
+        }
         Command::Rows => "rows page size",
         Command::PrevPage => "previous page",
         Command::NextPage => "next page",
@@ -209,7 +213,7 @@ pub(super) fn keywords(command: Command) -> &'static str {
         Command::Dossier => "dossier pivot process correlate pid 档案 关联",
         Command::Triage => "triage playbook quick scan 应急 初筛 剧本",
         Command::MemoryInspect => {
-            "inspect memory hex struct disasm capstone 内存 检查 结构体 反汇编"
+            "inspect memory hex struct disasm capstone telescope pointer 内存 检查 结构体 反汇编 指针链"
         }
         Command::Enter => "enter open",
         Command::NarrowColumn => "column width narrow shrink resize",
@@ -665,6 +669,17 @@ pub(super) const ACTIONS: &[Action] = &[
         palette_focus: CONTENT_FOCUS | DETAIL_FOCUS,
         footer_focus: CONTENT_FOCUS,
         ..action(
+            Command::Frequency,
+            "频次统计 F",
+            KeyCode::Char('F'),
+            Scope::Analysis,
+            PALETTE | FOOTER,
+        )
+    },
+    Action {
+        palette_focus: CONTENT_FOCUS | DETAIL_FOCUS,
+        footer_focus: CONTENT_FOCUS,
+        ..action(
             Command::Rows,
             "每页行数 n",
             KeyCode::Char('n'),
@@ -875,6 +890,7 @@ pub(super) const FOOTER_ORDER: &[Command] = &[
     Command::Dossier,
     Command::MemoryInspect,
     Command::Triage,
+    Command::Frequency,
     Command::Sort,
     Command::Export,
     Command::Rows,

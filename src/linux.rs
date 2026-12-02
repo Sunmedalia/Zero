@@ -42,6 +42,7 @@ mod modules;
 mod mountinfo;
 mod net;
 mod netdev;
+mod orc;
 mod pagecache;
 mod process;
 mod psaux;
@@ -209,7 +210,7 @@ pub fn banner_result(image: &Image, job: &Job) -> Result<Results> {
     } else {
         "linux"
     };
-    Ok(Results {
+    let mut result = Results {
         plugin: Plugin::Banners.name().into(),
         columns: Plugin::Banners
             .descriptor()
@@ -226,5 +227,7 @@ pub fn banner_result(image: &Image, job: &Job) -> Result<Results> {
         historical: false,
         system: system.into(),
         kernel_identity: serde_json::Value::Null,
-    })
+    };
+    image.apply_container_diagnostics(&mut result);
+    Ok(result)
 }

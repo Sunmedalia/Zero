@@ -40,8 +40,12 @@ pub struct ThreadContext {
     pub thread_id: Option<u32>,
     pub file_offset: u64,
     pub registers: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exception: bool,
 }
-mod context;
+pub(super) mod context;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Module {
     pub base: u64,
@@ -170,14 +174,19 @@ fn crash(r: &Reader<'_>, job: &Job) -> Result<Parsed> {
         segments: vec![],
         metadata,
     };
+    let mut runs_end = 0u64;
     match kind {
         1 => {
             let runs = r.uint(descriptor, 4)?;
             let start = descriptor + if wide { 16 } else { 8 };
+            runs_end = start
+                .checked_add(
+                    runs.checked_mul((width * 2) as u64)
+                        .context("crash dump run 表溢出")?,
+                )
+                .context("crash dump run 表溢出")?;
             ensure!(
-                runs > 0
-                    && runs <= MAX_OBJECTS as u64
-                    && start + runs * (width * 2) as u64 <= header,
+                runs > 0 && runs <= MAX_OBJECTS as u64 && runs_end <= header,
                 "crash dump run 表越界"
             );
             let mut offset = header;
@@ -252,7 +261,73 @@ fn crash(r: &Reader<'_>, job: &Job) -> Result<Parsed> {
         } // Metadata only; never pretend sparse pages are present.
         _ => bail!("尚未验证的 crash dump 类型 {kind}"),
     }
+    extract_dump_header_fault(r, &mut p, wide, width, runs_end)?;
     finish(p)
+}
+/// Extract fault thread `ContextRecord` and `ExceptionRecord` embedded in `DUMP_HEADER32/64`
+/// when present, non-overlapping with the run table, and not already captured by triage.
+fn extract_dump_header_fault(
+    r: &Reader<'_>,
+    p: &mut Parsed,
+    wide: bool,
+    width: usize,
+    runs_end: u64,
+) -> Result<()> {
+    let arch = p.metadata.architecture;
+    let (ctx_offset, ctx_min, flags_rel, expected_arch, exc_offset, exc_size, exc_addr_rel) =
+        if wide {
+            let (min_len, flags_at, expected) = match arch {
+                Architecture::X64 => (256usize, 48u64, 0x100000u64),
+                Architecture::Arm64 => (272usize, 0u64, 0x400000u64),
+                _ => return Ok(()),
+            };
+            (
+                0x348u64, min_len, flags_at, expected, 0xf00u64, 152usize, 16u64,
+            )
+        } else {
+            (
+                0x320u64, 204usize, 0u64, 0x10000u64, 0x7d0u64, 80usize, 12u64,
+            )
+        };
+    if p.metadata.contexts.is_empty() && runs_end <= ctx_offset {
+        let flags = r.uint(ctx_offset + flags_rel, 4)?;
+        if flags != 0 && (flags & 0x00ff_0000) == expected_arch && (flags & 0x3) != 0 {
+            let mut ctx = context::parse(&r.bytes(ctx_offset, ctx_min)?, arch, None, ctx_offset)?;
+            ctx.exception = true;
+            p.metadata.contexts.push(ctx);
+        }
+    }
+    if runs_end <= exc_offset
+        && let Some(crash) = &mut p.metadata.crash
+        && crash.exception_code.is_none()
+        && crash.exception_address.is_none()
+    {
+        const PAGE_SENTINEL_32: u64 = 0x4547_4150;
+        const PAGE_SENTINEL_64: u64 = 0x4547_4150_4547_4150;
+        r.bytes(exc_offset, exc_size)?;
+        let code = r.uint(exc_offset, 4)?;
+        let address = r.uint(exc_offset + exc_addr_rel, width)?;
+        let addr_sentinel = if wide {
+            PAGE_SENTINEL_64
+        } else {
+            PAGE_SENTINEL_32
+        };
+        let addr_canonical = match arch {
+            Architecture::X64 => (address >> 47) == 0 || (address >> 47) == 0x1ffff,
+            Architecture::Arm64 => (address >> 48) == 0 || (address >> 48) == 0xffff,
+            Architecture::X86 => address <= u32::MAX as u64,
+            Architecture::Auto => false,
+        };
+        if code != PAGE_SENTINEL_32 {
+            let code_valid = code != 0;
+            let addr_valid = address != 0 && address != addr_sentinel && addr_canonical;
+            if code_valid || addr_valid {
+                crash.exception_code = code_valid.then(|| u32::try_from(code)).transpose()?;
+                crash.exception_address = addr_valid.then_some(address);
+            }
+        }
+    }
+    Ok(())
 }
 /// TRIAGE_DUMP32/64: file offsets are absolute; saved data blocks use virtual addresses.
 fn triage(r: &Reader<'_>, p: &mut Parsed, header: u64, width: usize, job: &Job) -> Result<()> {
@@ -269,6 +344,16 @@ fn triage(r: &Reader<'_>, p: &mut Parsed, header: u64, width: usize, job: &Job) 
     r.bytes(header, if width == 8 { 128 } else { 104 })?;
     p.metadata.kernel_virtual = true;
     let context = r.uint(header + 12, 4)?;
+    let stack = r.uint(header + 40, 4)?;
+    let stack_size = r.uint(header + 44, 4)?;
+    let top = r.uint(header + 72, width)?;
+    let stack_range = if stack_size != 0 {
+        ensure!(top != 0, "triage 栈地址为空");
+        r.segment(&mut p.segments, top, stack_size, stack)?;
+        Some((top, add(top, stack_size)?))
+    } else {
+        None
+    };
     if context != 0 {
         let minimum = match p.metadata.architecture {
             Architecture::X86 => 204,
@@ -276,19 +361,15 @@ fn triage(r: &Reader<'_>, p: &mut Parsed, header: u64, width: usize, job: &Job) 
             Architecture::Arm64 => 272,
             _ => bail!("triage CPU 未知"),
         };
-        p.metadata.contexts.push(context::parse(
+        let mut parsed_ctx = context::parse(
             &r.bytes(context, minimum)?,
             p.metadata.architecture,
             None,
             context,
-        )?);
-    }
-    let stack = r.uint(header + 40, 4)?;
-    let stack_size = r.uint(header + 44, 4)?;
-    let top = r.uint(header + 72, width)?;
-    if stack_size != 0 {
-        ensure!(top != 0, "triage 栈地址为空");
-        r.segment(&mut p.segments, top, stack_size, stack)?;
+        )?;
+        parsed_ctx.stack = stack_range;
+        parsed_ctx.exception = true;
+        p.metadata.contexts.push(parsed_ctx);
     }
     let mut tail = header + 72 + width as u64 + 8 + width as u64;
     if width == 8 {
@@ -530,21 +611,24 @@ fn minidump(r: &Reader<'_>, job: &Job) -> Result<Parsed> {
             let pos = off + 4 + i * 48;
             let tid = u32::try_from(r.uint(pos, 4)?)?;
             p.metadata.threads.push(tid);
-            let context_size = usize::try_from(r.uint(pos + 40, 4)?)?;
-            let context_offset = r.uint(pos + 44, 4)?;
-            if context_size != 0 {
-                p.metadata.contexts.push(context::parse(
-                    &r.bytes(context_offset, context_size)?,
-                    p.metadata.architecture,
-                    Some(tid),
-                    context_offset,
-                )?);
-            }
             let mut start = r.uint(pos + 24, 8)?;
             let length = r.uint(pos + 32, 4)?;
             let source = r.uint(pos + 36, 4)?;
             let original = start;
             let end = add(start, length)?;
+            let stack_range = (length > 0).then_some((original, end));
+            let context_size = usize::try_from(r.uint(pos + 40, 4)?)?;
+            let context_offset = r.uint(pos + 44, 4)?;
+            if context_size != 0 {
+                let mut parsed_ctx = context::parse(
+                    &r.bytes(context_offset, context_size)?,
+                    p.metadata.architecture,
+                    Some(tid),
+                    context_offset,
+                )?;
+                parsed_ctx.stack = stack_range;
+                p.metadata.contexts.push(parsed_ctx);
+            }
             ensure!(
                 source.checked_add(length).is_some_and(|end| end <= r.len),
                 "minidump stack 截断"
@@ -585,12 +669,21 @@ fn minidump(r: &Reader<'_>, job: &Job) -> Result<Parsed> {
         let length = usize::try_from(r.uint(off + 160, 4)?)?;
         let offset = r.uint(off + 164, 4)?;
         if length != 0 {
-            p.metadata.contexts.push(context::parse(
+            let stack_range = p
+                .metadata
+                .contexts
+                .iter()
+                .find(|c| c.thread_id == Some(tid))
+                .and_then(|c| c.stack);
+            let mut parsed_ctx = context::parse(
                 &r.bytes(offset, length)?,
                 p.metadata.architecture,
                 Some(tid),
                 offset,
-            )?);
+            )?;
+            parsed_ctx.stack = stack_range;
+            parsed_ctx.exception = true;
+            p.metadata.contexts.push(parsed_ctx);
         }
     }
     finish(p)
@@ -631,7 +724,7 @@ pub(super) fn analyze(
         page_table: meta.dtb.unwrap_or(0),
         historical: false,
         system: "windows".into(),
-        kernel_identity: serde_json::json!({"architecture":meta.architecture,"container":image.format,"scope":if meta.kernel_virtual {"kernel virtual"} else if meta.virtual_memory {"process"} else {"kernel metadata"},"metadata":meta,"address_space":if meta.kernel_virtual {"kernel_virtual"} else if meta.virtual_memory {"process_virtual"} else {"physical"},"capabilities":if meta.kernel_virtual {vec!["windows.systeminfo","windows.crashinfo","windows.modules","windows.memdump"]} else if meta.virtual_memory { vec!["windows.systeminfo","windows.crashinfo","windows.dlllist","windows.pslist","windows.memdump","windows.procdump","windows.pedump"] } else { vec!["windows.systeminfo","windows.crashinfo"] }}),
+        kernel_identity: serde_json::json!({"architecture":meta.architecture,"container":image.format,"scope":if meta.kernel_virtual {"kernel virtual"} else if meta.virtual_memory {"process"} else {"kernel metadata"},"metadata":meta,"address_space":if meta.kernel_virtual {"kernel_virtual"} else if meta.virtual_memory {"process_virtual"} else {"physical"},"capabilities":if meta.kernel_virtual {vec!["windows.systeminfo","windows.crashinfo","windows.callstack","windows.modules","windows.memdump"]} else if meta.virtual_memory { vec!["windows.systeminfo","windows.crashinfo","windows.callstack","windows.dlllist","windows.pslist","windows.memdump","windows.procdump","windows.pedump"] } else { vec!["windows.systeminfo","windows.crashinfo","windows.callstack"] }}),
     };
     if let Some(hiber) = &meta.hibernation {
         result.complete = false;
@@ -639,6 +732,11 @@ pub(super) fn analyze(
             .diagnostics
             .push("休眠文件仅包含保存页；容器目前仅有合成验证".into());
         result.diagnostics.extend(hiber.diagnostics.clone());
+    }
+    if plugin == Plugin::WinCallstack {
+        ensure!(dump_options.is_none(), "分析插件不接受转储参数");
+        super::callstack::container_callstack(image, meta, request, options, &mut result, job)?;
+        return Ok(result);
     }
     if plugin == Plugin::WinCrashinfo {
         if let Some(crash) = &meta.crash {
@@ -676,10 +774,12 @@ pub(super) fn analyze(
         result
             .rows
             .push(vec!["SavedRanges".into(), image.segments.len().to_string()]);
+        *result.kernel_identity.key_mut("callstack")? =
+            super::callstack::crashinfo_callstack_summary(image, meta, job)?;
         Windows::issue(
             &mut result,
             "dump",
-            "仅解析保存的控制/整数寄存器与内存范围；未解析 FP/SIMD/debug 寄存器或展开调用栈",
+            "仅解析保存的控制/整数寄存器与内存范围；未解析 FP/SIMD/debug 寄存器（完整调用栈请运行 windows.callstack）",
         );
         return Ok(result);
     }
@@ -845,19 +945,22 @@ pub(super) fn analyze(
                     .collect(),
             };
             let mut total = 0;
+            let mut pe_manifests = Vec::new();
             for (start, end) in regions {
                 job.check()?;
-                let written = (|| -> Result<Vec<String>> {
+                let written = (|| -> Result<super::dump::PeDumpWrite> {
                     let mut file = tempfile::NamedTempFile::new_in(&opts.directory)?;
                     let mut hash = sha2::Sha256::new();
-                    let size = if pe_dump {
-                        super::dump::reconstruct_pe(
+                    let (size, pe_report) = if pe_dump {
+                        let report = super::dump::reconstruct_pe_with_layout(
                             &mut |address, bytes| image.read(address, bytes),
                             start,
+                            opts.pe_layout,
                             &mut file,
                             &mut hash,
                             job,
-                        )?
+                        )?;
+                        (report.size, Some(report))
                     } else {
                         ensure!(
                             end - start <= crate::dump::MAX_DUMP_BYTES,
@@ -871,7 +974,7 @@ pub(super) fn analyze(
                             &mut hash,
                             job,
                         )?;
-                        end - start
+                        (end - start, None)
                     };
                     ensure!(
                         total + size <= crate::dump::MAX_DUMP_BYTES,
@@ -887,24 +990,47 @@ pub(super) fn analyze(
                     ));
                     super::dump::publish_noclobber(file, &target)?;
                     total += size;
-                    Ok(vec![
-                        pid.to_string(),
-                        name.into(),
-                        hex(start),
-                        hex(end),
-                        size.to_string(),
-                        digest,
-                        target.display().to_string(),
-                    ])
+                    let file_str = target.display().to_string();
+                    let manifest = pe_report.map(|rep| (file_str.clone(), digest.clone(), rep));
+                    Ok((
+                        vec![
+                            pid.to_string(),
+                            name.into(),
+                            hex(start),
+                            hex(end),
+                            size.to_string(),
+                            digest,
+                            file_str,
+                        ],
+                        manifest,
+                    ))
                 })();
                 match written {
-                    Ok(row) => result.rows.push(row),
+                    Ok((row, manifest)) => {
+                        if let Some((file, sha256, report)) = manifest {
+                            super::dump::record_pe_manifest(
+                                &mut result,
+                                &format!("minidump PE {start:#x}"),
+                                &file,
+                                &sha256,
+                                &report,
+                                &mut pe_manifests,
+                            );
+                        }
+                        result.rows.push(row);
+                    }
                     Err(e) => Windows::issue(
                         &mut result,
                         format!("minidump range {start:#x}..{end:#x}"),
                         e,
                     ),
                 }
+            }
+            if pe_dump {
+                *result.kernel_identity.key_mut("pe_reconstruction")? = serde_json::json!({
+                    "layout": opts.pe_layout.as_str(),
+                    "files": pe_manifests,
+                });
             }
         }
         _ => bail!("此 minidump 未提供 {} 所需的内核/PEB 数据", plugin.name()),

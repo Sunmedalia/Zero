@@ -268,6 +268,7 @@ pub fn build_segments(
         vcpus: checkpoint.vcpus,
         companion_path,
         vmcoreinfo: None,
+        gnu_build_ids: Vec::new(),
         notes: vec![format!("VMware checkpoint v{}", checkpoint.version)],
     };
 

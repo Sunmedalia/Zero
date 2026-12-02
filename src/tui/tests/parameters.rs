@@ -477,6 +477,7 @@ fn framebuffer_dump_is_optional_has_no_pid_and_validates_selector_without_runnin
             directory: "exports".into(),
             start: Some(0x1000),
             end: None,
+            pe_layout: crate::dump::PeLayout::Raw,
         },
     ));
     assert_ne!(list_key, app.request_key());
@@ -537,6 +538,26 @@ fn vadwalk_pid_list_is_available_without_regex_controls() {
     assert_eq!(app.analysis_options.pids, [468, 7688]);
     assert!(app.analysis_options.pattern.is_none());
     assert!(app.analysis_options.maxsize.is_none());
+    assert_ne!(before, app.request_key());
+}
+
+#[test]
+fn windows_callstack_exposes_pid_list_and_tid_parameters() {
+    let mut app = app();
+    app.windows = true;
+    app.select_plugin(Plugin::WinCallstack);
+    app.windows_parameters();
+    assert_eq!(plugin_label(Plugin::WinCallstack), "callstack");
+    assert_eq!(app.parameter_fields(false), vec![2, 34, 6]);
+    let before = app.request_key();
+    if let Some(Dialog::WindowsParameters { fields, .. }) = &mut app.dialog {
+        fields[2] = "4,1234".into();
+        fields[34] = "5678".into();
+    }
+    app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(app.dialog.is_none());
+    assert_eq!(app.analysis_options.pids, [4, 1234]);
+    assert_eq!(app.analysis_options.tid, Some(5678));
     assert_ne!(before, app.request_key());
 }
 
@@ -804,32 +825,32 @@ fn lsass_reveal_secrets_and_containers_pid_parameters_work() {
 
     app.windows = true;
     app.select_plugin(Plugin::WinLsass);
-    assert_eq!(app.parameter_fields(false), vec![34, 2, 6]);
+    assert_eq!(app.parameter_fields(false), vec![35, 2, 6]);
     app.windows_parameters();
     assert!(matches!(
         app.dialog,
-        Some(Dialog::WindowsParameters { field: 34, .. })
+        Some(Dialog::WindowsParameters { field: 35, .. })
     ));
     let before = app.request_key();
 
-    // 1. Typing directly into field 34 via dialog_key must edit the field and clear selection.
+    // 1. Typing directly into field 35 via dialog_key must edit the field and clear selection.
     for ch in "true".chars() {
         app.dialog_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
     match &app.dialog {
         Some(Dialog::WindowsParameters {
             fields,
-            field: 34,
+            field: 35,
             cursor,
             selected: false,
             ..
         }) => {
-            assert_eq!(fields[34], "true");
+            assert_eq!(fields[35], "true");
             assert_eq!(*cursor, 4);
         }
-        _ => panic!("unexpected dialog state after typing field 34"),
+        _ => panic!("unexpected dialog state after typing field 35"),
     }
-    // Rendering while editing field 34 (!selected) must place the terminal cursor inside the field.
+    // Rendering while editing field 35 (!selected) must place the terminal cursor inside the field.
     let backend = ratatui::backend::TestBackend::new(120, 34);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -842,33 +863,33 @@ fn lsass_reveal_secrets_and_containers_pid_parameters_work() {
     assert!(app.analysis_options.reveal_secrets);
     assert_ne!(before, app.request_key());
 
-    // 2. Re-open, navigate away and back with Tab/BackTab (cursor tracks field 34 length), then paste "false".
+    // 2. Re-open, navigate away and back with Tab/BackTab (cursor tracks field 35 length), then paste "false".
     app.windows_parameters();
     app.dialog_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     app.dialog_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     match &app.dialog {
         Some(Dialog::WindowsParameters {
-            field: 34,
+            field: 35,
             cursor,
             selected: true,
             ..
         }) => assert_eq!(*cursor, 4),
-        _ => panic!("unexpected dialog state after Tab/BackTab to field 34"),
+        _ => panic!("unexpected dialog state after Tab/BackTab to field 35"),
     }
     app.terminal_size.set(Some((120, 34)));
     app.paste("false");
     match &app.dialog {
         Some(Dialog::WindowsParameters {
             fields,
-            field: 34,
+            field: 35,
             cursor,
             selected: false,
             ..
         }) => {
-            assert_eq!(fields[34], "false");
+            assert_eq!(fields[35], "false");
             assert_eq!(*cursor, 5);
         }
-        _ => panic!("unexpected dialog state after pasting field 34"),
+        _ => panic!("unexpected dialog state after pasting field 35"),
     }
     app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     assert!(app.dialog.is_none());
@@ -878,4 +899,68 @@ fn lsass_reveal_secrets_and_containers_pid_parameters_work() {
     app.analysis_options.reveal_secrets = true;
     app.select_plugin(Plugin::WinPslist);
     assert!(!app.analysis_options.reveal_secrets);
+}
+
+#[test]
+fn windows_dump_dialog_cycles_pe_layout_and_resets_on_non_pe_modes() {
+    let mut app = app();
+    app.windows = true;
+    app.open_dump(Plugin::WinPedump, false);
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinPedump,
+            pe_layout: crate::dump::PeLayout::Raw,
+            ..
+        })
+    ));
+    // F5 cycles Raw -> Realign -> Unmap -> Raw on PE dump modes.
+    app.dialog_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinPedump,
+            pe_layout: crate::dump::PeLayout::Realign,
+            ..
+        })
+    ));
+    app.dialog_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinPedump,
+            pe_layout: crate::dump::PeLayout::Unmap,
+            ..
+        })
+    ));
+    // Switching to another PE mode (Alt+5 -> WinDlldump) preserves pe_layout;
+    // switching to a non-PE mode (Alt+1 -> WinProcdump) resets to Raw.
+    app.dialog_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinDlldump,
+            pe_layout: crate::dump::PeLayout::Unmap,
+            ..
+        })
+    ));
+    app.dialog_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinProcdump,
+            pe_layout: crate::dump::PeLayout::Raw,
+            ..
+        })
+    ));
+    // F5 is a no-op on non-PE dump modes.
+    app.dialog_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinProcdump,
+            pe_layout: crate::dump::PeLayout::Raw,
+            ..
+        })
+    ));
 }

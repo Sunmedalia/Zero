@@ -59,6 +59,7 @@ impl App {
             // Detail text is wrapped prose; it wants width more than anything.
             Dialog::KernelDiagnostics { .. }
             | Dialog::MemoryInspector { .. }
+            | Dialog::Frequency { .. }
             | Dialog::Detail { .. }
             | Dialog::GenerateSymbols { .. }
             | Dialog::KernelPackages { .. } => screen.width.saturating_sub(6).min(90) as usize,
@@ -83,6 +84,7 @@ impl App {
             Dialog::Quit { .. } => 5,
             Dialog::System { .. } => 2,
             Dialog::Sort { .. } => self.result().map_or(4, |r| r.columns.len()).cells(),
+            Dialog::Frequency { table, .. } => table.entries.len().max(3).saturating_add(5).cells(),
             Dialog::Symbols { labels, .. } => labels.len().cells(),
             Dialog::Links { matches, .. } => matches.len().cells(),
             Dialog::Commands { .. } => self.available_commands("").len().cells(),
@@ -199,7 +201,15 @@ impl App {
                     tab,
                     scroll,
                     selected_field,
-                } => self.draw_memory_inspector(frame, popup, *tab, *scroll, *selected_field),
+                    selected_slot,
+                } => self.draw_memory_inspector(
+                    frame,
+                    popup,
+                    *tab,
+                    *scroll,
+                    *selected_field,
+                    *selected_slot,
+                ),
                 Dialog::GenerateSymbols { .. } => self.draw_generation(frame, popup, dialog),
                 Dialog::KernelPackages { packages, selected } => {
                     self.draw_kernel_packages(frame, popup, packages, *selected)
@@ -265,6 +275,7 @@ impl App {
                         "路径关键词过滤（可选）",
                         "YARA 规则文件或目录（.yar/.yara；可选）",
                         "内联 YARA 规则源码（可选）",
+                        "TID（可选，筛选指定线程）",
                         "完整解密 LSASS 凭据 true / false",
                     ];
                     let mut lines = vec![Line::raw(if self.windows {
@@ -628,6 +639,7 @@ impl App {
                     field,
                     cursor,
                     selected,
+                    pe_layout,
                     error,
                     ..
                 } => {
@@ -667,7 +679,8 @@ impl App {
                             .title("DUMP · Tab 字段 · Ctrl+Enter 运行 · Esc 取消"),
                         popup,
                     );
-                    let hint = match mode {
+                    let pe_hint;
+                    let hint: &str = match mode {
                         Plugin::Lsmod => "导出列表中的模块 ELF；只填写目录，缺页补零保留诊断",
                         Plugin::Fbdev => {
                             "导出注册 framebuffer；Start 留空选全部；PNG 位域转换，FOURCC 保留 RAW"
@@ -678,7 +691,13 @@ impl App {
                         Plugin::ModuleExtract => {
                             "填写 struct module 地址；重建模块 ELF，缺页补零范围写入诊断和元数据"
                         }
-                        Plugin::WinPedump => "指定 PID；按 PE 节表重建可读 PE",
+                        Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump => {
+                            pe_hint = format!(
+                                "PE 节重建模式: {} (F5 切换 raw/realign/unmap；realign/unmap 缺页补零并记录清单)",
+                                pe_layout.as_str()
+                            );
+                            &pe_hint
+                        }
                         Plugin::Elfdump => "指定 PID；导出含 ELF 头的可读映射（不重建磁盘 ELF）",
                         mode if mode.dump_uses_analysis_pid() => {
                             "导出匹配分析筛选的区域；填写 PID 可限定到一个进程，缺页补零保留诊断"
@@ -1265,6 +1284,11 @@ impl App {
                     );
                     self.hits.borrow_mut().popup_offset = state.offset();
                 }
+                Dialog::Frequency {
+                    table,
+                    selected,
+                    scroll,
+                } => self.draw_frequency_dialog(frame, popup, table, *selected, *scroll),
                 Dialog::Symbols { labels, selected } => {
                     let mut state = ListState::default().with_selected(Some(*selected));
                     frame.render_stateful_widget(

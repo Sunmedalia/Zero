@@ -4,11 +4,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub(super) const LAYOUTS: &str = include_str!("network_layouts.json");
 use super::network_layout::{self, Layout};
 impl Windows<'_> {
-    pub(super) fn netscan(
+    pub(super) fn netscan_with_options(
         &self,
+        options: &Options,
         job: &Job,
         resources: Option<(&std::path::Path, bool)>,
     ) -> Result<Results> {
+        let include_corrupt = options.include_corrupt;
         let mut driver = None;
         let module_type = self.module_type()?;
         let (modules, diagnostics) = self.list_partial(
@@ -80,6 +82,9 @@ impl Windows<'_> {
                 serde_json::json!(self.declared_kernel_version()?);
         }
         *r.kernel_identity.key_mut("network_layout")? = serde_json::json!({"source":layout.source,"validation":layout.validation,"pointer_size":layout.pointer_size});
+        if include_corrupt {
+            *r.kernel_identity.key_mut("include_corrupt")? = serde_json::json!(true);
+        }
         if !matches!(
             layout.validation.as_str(),
             "exact-driver-symbols" | "public-raw-reference" | "public-crash-reference"
@@ -129,6 +134,7 @@ impl Windows<'_> {
                     continue;
                 }
                 let mut recognized = false;
+                let mut corrupt_notes: Vec<String> = Vec::new();
                 let parsed = (|| -> Result<Vec<Vec<String>>> {
                     let fields = layout.fields(kind);
                     let field = |name: &str, width: usize| -> Result<u64> {
@@ -139,7 +145,14 @@ impl Windows<'_> {
                     let family = self.vm.uint(add(af, layout.family)?, 2)?;
                     ensure!(matches!(family, 2 | 23), "无效地址族");
                     let owner = field("Owner", layout.pointer_size)?;
-                    let process = self.process(owner)?;
+                    let (pid_text, proc_name) = match self.process(owner) {
+                        Ok(process) => (process.pid.to_string(), process.name),
+                        Err(e) if include_corrupt => {
+                            corrupt_notes.push(format!("Owner 不可读({e:#})"));
+                            ("-".into(), "[corrupt]".into())
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let time = field("CreateTime", 8)?;
                     let time = if time == 0
                         || (110_000_000_000_000_000..190_000_000_000_000_000).contains(&time)
@@ -151,45 +164,76 @@ impl Windows<'_> {
                     let port =
                         u16::try_from(field(if kind == 0 { "LocalPort" } else { "Port" }, 2)?)?;
                     let port = port.swap_bytes();
-                    let (local, remote, state, remote_port) = if kind == 0 {
+                    let (local, remote, state, remote_port): (
+                        Option<u64>,
+                        Option<u64>,
+                        String,
+                        u16,
+                    ) = if kind == 0 {
                         let state = field("State", 4)?;
                         let label = match state {
-                            0 => "CLOSED",
-                            1 => "LISTENING",
-                            2 => "SYN_SENT",
-                            3 => "SYN_RCVD",
-                            4 => "ESTABLISHED",
-                            5 => "FIN_WAIT1",
-                            6 => "FIN_WAIT2",
-                            7 => "CLOSE_WAIT",
-                            8 => "CLOSING",
-                            9 => "LAST_ACK",
-                            12 => "TIME_WAIT",
-                            13 => "DELETE_TCB",
+                            0 => "CLOSED".into(),
+                            1 => "LISTENING".into(),
+                            2 => "SYN_SENT".into(),
+                            3 => "SYN_RCVD".into(),
+                            4 => "ESTABLISHED".into(),
+                            5 => "FIN_WAIT1".into(),
+                            6 => "FIN_WAIT2".into(),
+                            7 => "CLOSE_WAIT".into(),
+                            8 => "CLOSING".into(),
+                            9 => "LAST_ACK".into(),
+                            12 => "TIME_WAIT".into(),
+                            13 => "DELETE_TCB".into(),
+                            other if include_corrupt => {
+                                corrupt_notes.push(format!("异常 TCP 状态({other})"));
+                                format!("UNKNOWN({other})")
+                            }
                             _ => bail!("无效 TCP 状态"),
                         };
                         recognized = true;
                         let info = field("AddrInfo", layout.pointer_size)?;
-                        let local = self.vm.pointer(add(info, layout.info_local)?)?;
-                        let local = self.local_address(local, false, &layout)?;
-                        let remote = self.vm.pointer(add(info, layout.info_remote)?)?;
                         let remote_port = u16::try_from(field("RemotePort", 2)?)?.swap_bytes();
+                        let (local, remote) = match (|| -> Result<(u64, u64)> {
+                            let local = self.vm.pointer(add(info, layout.info_local)?)?;
+                            let local = self.local_address(local, false, &layout)?;
+                            let remote = self.vm.pointer(add(info, layout.info_remote)?)?;
+                            Ok((local, remote))
+                        })() {
+                            Ok((l, rm)) => (Some(l), Some(rm)),
+                            Err(e) if include_corrupt => {
+                                corrupt_notes.push(format!("AddrInfo 不可读({e:#})"));
+                                (None, None)
+                            }
+                            Err(e) => return Err(e),
+                        };
                         (local, remote, label, remote_port)
                     } else {
                         recognized = true;
-                        let local = field("LocalAddr", layout.pointer_size)?;
+                        let raw_local = field("LocalAddr", layout.pointer_size)?;
+                        let local = if raw_local == 0 {
+                            Some(0)
+                        } else {
+                            match self.local_address(raw_local, kind == 2, &layout) {
+                                Ok(addr) => Some(addr),
+                                Err(e) if include_corrupt => {
+                                    corrupt_notes.push(format!("LocalAddr 不可读({e:#})"));
+                                    None
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        };
                         (
-                            if local == 0 {
-                                0
+                            local,
+                            Some(0),
+                            if kind == 1 {
+                                "LISTENING".into()
                             } else {
-                                self.local_address(local, kind == 2, &layout)?
+                                String::new()
                             },
-                            0,
-                            if kind == 1 { "LISTENING" } else { "" },
                             0,
                         )
                     };
-                    let families = if local == 0 && kind != 0 && family == 23 {
+                    let families = if local == Some(0) && kind != 0 && family == 23 {
                         vec![2, 23]
                     } else {
                         vec![family]
@@ -201,21 +245,52 @@ impl Windows<'_> {
                             if kind == 2 { "UDP" } else { "TCP" },
                             if family == 2 { 4 } else { 6 }
                         );
+                        let local_ep = match local {
+                            Some(addr) => match endpoint(&self.vm, addr, family, port) {
+                                Ok(ep) => ep,
+                                Err(e) if include_corrupt => {
+                                    corrupt_notes.push(format!("本地地址不可读({e:#})"));
+                                    format!("[corrupt]:{port}")
+                                }
+                                Err(e) => return Err(e),
+                            },
+                            None => format!("[corrupt]:{port}"),
+                        };
+                        let remote_ep = match remote {
+                            Some(addr) => match endpoint(&self.vm, addr, family, remote_port) {
+                                Ok(ep) => ep,
+                                Err(e) if include_corrupt => {
+                                    corrupt_notes.push(format!("远端地址不可读({e:#})"));
+                                    format!("[corrupt]:{remote_port}")
+                                }
+                                Err(e) => return Err(e),
+                            },
+                            None => format!("[corrupt]:{remote_port}"),
+                        };
                         rows.push(vec![
                             format!("physical:{address:#x}"),
                             protocol,
-                            endpoint(&self.vm, local, family, port)?,
-                            endpoint(&self.vm, remote, family, remote_port)?,
-                            state.into(),
-                            process.pid.to_string(),
-                            process.name.clone(),
+                            local_ep,
+                            remote_ep,
+                            state.clone(),
+                            pid_text.clone(),
+                            proc_name.clone(),
                             time.clone(),
                         ]);
                     }
                     Ok(rows)
                 })();
                 match parsed {
-                    Ok(rows) => r.rows.extend(rows),
+                    Ok(rows) => {
+                        if !corrupt_notes.is_empty() && !rows.is_empty() {
+                            Self::issue(
+                                &mut r,
+                                format!("network pool physical {address:#x} (corrupt)"),
+                                corrupt_notes.join("; "),
+                            );
+                        }
+                        r.rows.extend(rows);
+                    }
                     Err(e) if recognized => Self::issue(
                         &mut r,
                         format!("network pool physical {address:#x}"),
@@ -249,11 +324,13 @@ impl Windows<'_> {
         }
     }
     /// Volatility windows.netstat.NetStat: partition tables and port pools, not pool tags.
-    pub(super) fn netstat(
+    pub(super) fn netstat_with_options(
         &self,
+        options: &Options,
         job: &Job,
         resources: Option<(&std::path::Path, bool)>,
     ) -> Result<Results> {
+        let include_corrupt = options.include_corrupt;
         let (base, size, identity) = self.tcpip_module(job)?;
         ensure!(
             (0x1000..=64 * 1024 * 1024).contains(&size),
@@ -278,6 +355,9 @@ impl Windows<'_> {
             "validation": layout.validation,
             "pointer_size": layout.pointer_size
         });
+        if include_corrupt {
+            *r.kernel_identity.key_mut("include_corrupt")? = serde_json::json!(true);
+        }
         let symbols = isf.data.key("symbols");
         let symbol = |name: &str| -> Result<u64> {
             symbols[name]
@@ -286,8 +366,18 @@ impl Windows<'_> {
                 .with_context(|| format!("tcpip.sys 缺少符号 {name}"))
         };
         let mut seen = HashSet::new();
+        let mut corrupt_issues: Vec<(String, String)> = Vec::new();
         if let (Ok(table), Ok(count_rva)) = (symbol("PartitionTable"), symbol("PartitionCount")) {
-            match self.netstat_partitions(&layout, &net, base, (table, count_rva), job, &mut seen) {
+            match self.netstat_partitions(
+                &layout,
+                &net,
+                base,
+                (table, count_rva),
+                include_corrupt,
+                job,
+                &mut seen,
+                &mut corrupt_issues,
+            ) {
                 Ok(rows) => r.rows.extend(rows),
                 Err(error) => Self::issue(&mut r, "PartitionTable", format!("{error:#}")),
             }
@@ -296,16 +386,37 @@ impl Windows<'_> {
         }
         match self.netstat_pool_addresses(&isf, &net, base) {
             Ok((udp_pool, tcp_pool)) => {
-                match self.netstat_pool(&layout, &net, tcp_pool, true, job, &mut seen) {
+                match self.netstat_pool(
+                    &layout,
+                    &net,
+                    tcp_pool,
+                    true,
+                    include_corrupt,
+                    job,
+                    &mut seen,
+                    &mut corrupt_issues,
+                ) {
                     Ok(rows) => r.rows.extend(rows),
                     Err(error) => Self::issue(&mut r, "TcpPortPool", format!("{error:#}")),
                 }
-                match self.netstat_pool(&layout, &net, udp_pool, false, job, &mut seen) {
+                match self.netstat_pool(
+                    &layout,
+                    &net,
+                    udp_pool,
+                    false,
+                    include_corrupt,
+                    job,
+                    &mut seen,
+                    &mut corrupt_issues,
+                ) {
                     Ok(rows) => r.rows.extend(rows),
                     Err(error) => Self::issue(&mut r, "UdpPortPool", format!("{error:#}")),
                 }
             }
             Err(error) => Self::issue(&mut r, "PortPool", format!("{error:#}")),
+        }
+        for (scope, msg) in corrupt_issues {
+            Self::issue(&mut r, scope, msg);
         }
         r.rows.sort();
         r.rows.dedup();
@@ -332,14 +443,17 @@ impl Windows<'_> {
         bail!("tcpip.sys 未加载")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn netstat_partitions(
         &self,
         layout: &Layout,
         net: &network_layout::NetstatLayout,
         base: u64,
         table: (u64, u64),
+        include_corrupt: bool,
         job: &Job,
         seen: &mut HashSet<u64>,
+        corrupt_issues: &mut Vec<(String, String)>,
     ) -> Result<Vec<Vec<String>>> {
         let (table_rva, count_rva) = table;
         let table = self.vm.pointer(add(base, table_rva)?)?;
@@ -378,20 +492,32 @@ impl Windows<'_> {
                 let object = link.wrapping_sub(entry);
                 // A live hash entry is a real LIST_ENTRY. Stale pointers still look
                 // like endpoints but do not point both ways inside kernel space.
-                let Ok(list) = add(object, entry) else {
-                    continue;
-                };
-                let Ok(flink) = self.vm.pointer(list) else {
-                    continue;
-                };
-                let Ok(blink) = self.vm.pointer(add(list, layout.pointer_size as u64)?) else {
-                    continue;
-                };
-                if !self.vm.kernel(flink) || !self.vm.kernel(blink) {
+                let link_ok = (|| -> bool {
+                    let Ok(list) = add(object, entry) else {
+                        return false;
+                    };
+                    let Ok(flink) = self.vm.pointer(list) else {
+                        return false;
+                    };
+                    let Ok(blink_addr) = add(list, layout.pointer_size as u64) else {
+                        return false;
+                    };
+                    let Ok(blink) = self.vm.pointer(blink_addr) else {
+                        return false;
+                    };
+                    self.vm.kernel(flink) && self.vm.kernel(blink)
+                })();
+                if !link_ok && (!include_corrupt || !self.vm.kernel(object)) {
                     continue;
                 }
                 if seen.insert(object) {
-                    rows.extend(self.netstat_endpoint(layout, object));
+                    rows.extend(self.netstat_endpoint(
+                        layout,
+                        object,
+                        include_corrupt,
+                        !link_ok,
+                        corrupt_issues,
+                    ));
                 }
             }
         }
@@ -437,14 +563,17 @@ impl Windows<'_> {
         Ok((pool("UdpCompartmentSet")?, pool("TcpCompartmentSet")?))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn netstat_pool(
         &self,
         layout: &Layout,
         net: &network_layout::NetstatLayout,
         pool: u64,
         tcp: bool,
+        include_corrupt: bool,
         job: &Job,
         seen: &mut HashSet<u64>,
+        corrupt_issues: &mut Vec<(String, String)>,
     ) -> Result<Vec<Vec<String>>> {
         let bitmap_off = net.bitmap.context("缺少端口位图偏移")?;
         let assignments = net.assignments.context("缺少端口分配表偏移")?;
@@ -507,7 +636,13 @@ impl Windows<'_> {
                     }
                     let object = inside.wrapping_sub(next);
                     if self.vm.kernel(object) && seen.insert(object) {
-                        rows.extend(self.netstat_bound(layout, object, kind));
+                        rows.extend(self.netstat_bound(
+                            layout,
+                            object,
+                            kind,
+                            include_corrupt,
+                            corrupt_issues,
+                        ));
                     }
                     inside = match self.vm.pointer(add(object, next)?) {
                         Ok(value) if value != 0 => value & 0xffff_ffff_ffff_fffc,
@@ -519,22 +654,37 @@ impl Windows<'_> {
         Ok(rows)
     }
 
-    fn netstat_endpoint(&self, layout: &Layout, address: u64) -> Vec<Vec<String>> {
+    fn netstat_endpoint(
+        &self,
+        layout: &Layout,
+        address: u64,
+        include_corrupt: bool,
+        link_corrupt: bool,
+        corrupt_issues: &mut Vec<(String, String)>,
+    ) -> Vec<Vec<String>> {
+        let mut notes = Vec::new();
+        if link_corrupt {
+            notes.push("PartitionTable LIST_ENTRY 链接损坏".to_owned());
+        }
         let parsed = (|| -> Result<Option<Vec<String>>> {
             let state = self.netstat_field(address, layout, 0, "State", 4)?;
             let label = match state {
-                0 => "CLOSED",
-                1 => "LISTENING",
-                2 => "SYN_SENT",
-                3 => "SYN_RCVD",
-                4 => "ESTABLISHED",
-                5 => "FIN_WAIT1",
-                6 => "FIN_WAIT2",
-                7 => "CLOSE_WAIT",
-                8 => "CLOSING",
-                9 => "LAST_ACK",
-                12 => "TIME_WAIT",
-                13 => "DELETE_TCB",
+                0 => "CLOSED".into(),
+                1 => "LISTENING".into(),
+                2 => "SYN_SENT".into(),
+                3 => "SYN_RCVD".into(),
+                4 => "ESTABLISHED".into(),
+                5 => "FIN_WAIT1".into(),
+                6 => "FIN_WAIT2".into(),
+                7 => "CLOSE_WAIT".into(),
+                8 => "CLOSING".into(),
+                9 => "LAST_ACK".into(),
+                12 => "TIME_WAIT".into(),
+                13 => "DELETE_TCB".into(),
+                other if include_corrupt => {
+                    notes.push(format!("异常 TCP 状态({other})"));
+                    format!("UNKNOWN({other})")
+                }
                 _ => return Ok(None),
             };
             let family = self.netstat_family(address, layout, 0)?;
@@ -548,25 +698,81 @@ impl Windows<'_> {
                 u16::try_from(self.netstat_field(address, layout, 0, "RemotePort", 2)?)?
                     .swap_bytes();
             let info = self.netstat_field(address, layout, 0, "AddrInfo", layout.pointer_size)?;
-            if !self.vm.kernel(info) {
-                return Ok(None);
-            }
-            let local = self.vm.pointer(add(info, layout.info_local)?)?;
-            let local = if local == 0 {
-                0
+            let (local_addr, remote_addr) = if !self.vm.kernel(info) {
+                if include_corrupt {
+                    notes.push("AddrInfo 非内核地址".into());
+                    (None, None)
+                } else {
+                    return Ok(None);
+                }
             } else {
-                self.local_address(local, false, layout).unwrap_or(0)
+                let local = match self.vm.pointer(add(info, layout.info_local)?) {
+                    Ok(0) => Some(0),
+                    Ok(ptr) => match self.local_address(ptr, false, layout) {
+                        Ok(addr) => Some(addr),
+                        Err(_) if include_corrupt => {
+                            notes.push("本地地址结构不可读".into());
+                            None
+                        }
+                        Err(_) => Some(0),
+                    },
+                    Err(_) if include_corrupt => {
+                        notes.push("AddrInfo.Local 不可读".into());
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
+                let remote = match self.vm.pointer(add(info, layout.info_remote)?) {
+                    Ok(ptr) => Some(ptr),
+                    Err(_) if include_corrupt => {
+                        notes.push("AddrInfo.Remote 不可读".into());
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
+                (local, remote)
             };
-            let remote = self.vm.pointer(add(info, layout.info_remote)?)?;
             let (pid, owner) = self.netstat_owner(address, layout, 0);
-            if local == 0
+            if local_addr == Some(0)
                 && (pid == "-"
                     || pid
                         .parse::<u64>()
                         .is_ok_and(|value| value == 0 || value > 65535))
             {
-                return Ok(None);
+                if include_corrupt {
+                    notes.push("Owner/LocalAddr 缺失或异常".into());
+                } else {
+                    return Ok(None);
+                }
             }
+            let local_text = match local_addr {
+                Some(addr) => match address_text(&self.vm, addr, family) {
+                    Ok(s) => s,
+                    Err(_) if include_corrupt => {
+                        notes.push("本地 IP 字节不可读".into());
+                        "[corrupt]".into()
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => "[corrupt]".into(),
+            };
+            let remote_text = match remote_addr {
+                Some(addr) => match address_text(&self.vm, addr, family) {
+                    Ok(s) => s,
+                    Err(_) if include_corrupt => {
+                        notes.push("远端 IP 字节不可读".into());
+                        "[corrupt]".into()
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => "[corrupt]".into(),
+            };
+            let owner = if include_corrupt && pid == "-" && owner == "-" {
+                notes.push("Owner 进程不可读".into());
+                "[corrupt]".into()
+            } else {
+                owner
+            };
             Ok(Some(vec![
                 format!("{:#x}", address & 0x0000_ffff_ffff_ffff),
                 if family == 2 {
@@ -574,23 +780,39 @@ impl Windows<'_> {
                 } else {
                     "TCPv6".into()
                 },
-                address_text(&self.vm, local, family)?,
+                local_text,
                 local_port.to_string(),
-                address_text(&self.vm, remote, family)?,
+                remote_text,
                 remote_port.to_string(),
-                label.into(),
+                label,
                 pid,
                 owner,
-                self.netstat_time(address, layout, 0)?,
+                self.netstat_time(address, layout, 0).unwrap_or_default(),
             ]))
         })();
         match parsed {
-            Ok(Some(row)) => vec![row],
+            Ok(Some(row)) => {
+                if !notes.is_empty() {
+                    corrupt_issues.push((
+                        format!("netstat endpoint {address:#x} (corrupt)"),
+                        notes.join("; "),
+                    ));
+                }
+                vec![row]
+            }
             Ok(None) | Err(_) => Vec::new(),
         }
     }
 
-    fn netstat_bound(&self, layout: &Layout, address: u64, kind: usize) -> Vec<Vec<String>> {
+    fn netstat_bound(
+        &self,
+        layout: &Layout,
+        address: u64,
+        kind: usize,
+        include_corrupt: bool,
+        corrupt_issues: &mut Vec<(String, String)>,
+    ) -> Vec<Vec<String>> {
+        let mut notes: Vec<String> = Vec::new();
         let parsed = (|| -> Result<Vec<Vec<String>>> {
             let family = self.netstat_family(address, layout, kind)?;
             if !matches!(family, 2 | 23) {
@@ -598,22 +820,51 @@ impl Windows<'_> {
             }
             let port =
                 u16::try_from(self.netstat_field(address, layout, kind, "Port", 2)?)?.swap_bytes();
-            let local =
+            let raw_local =
                 self.netstat_field(address, layout, kind, "LocalAddr", layout.pointer_size)?;
-            let local = if local == 0 || !self.vm.kernel(local) {
-                0
+            let local = if raw_local == 0 {
+                Some(0)
+            } else if !self.vm.kernel(raw_local) {
+                if include_corrupt {
+                    notes.push("LocalAddr 非内核地址".into());
+                    None
+                } else {
+                    Some(0)
+                }
             } else {
-                self.local_address(local, kind == 2, layout).unwrap_or(0)
+                match self.local_address(raw_local, kind == 2, layout) {
+                    Ok(addr) => Some(addr),
+                    Err(_) if include_corrupt => {
+                        notes.push("LocalAddr 结构不可读".into());
+                        None
+                    }
+                    Err(_) => Some(0),
+                }
             };
-            let families = if local == 0 && family == 23 {
+            let families = if local == Some(0) && family == 23 {
                 vec![2, 23]
             } else {
                 vec![family]
             };
-            let (pid, owner) = self.netstat_owner(address, layout, kind);
-            let time = self.netstat_time(address, layout, kind)?;
+            let (pid, mut owner) = self.netstat_owner(address, layout, kind);
+            if include_corrupt && pid == "-" && owner == "-" {
+                notes.push("Owner 进程不可读".into());
+                owner = "[corrupt]".into();
+            }
+            let time = self.netstat_time(address, layout, kind).unwrap_or_default();
             let mut rows = Vec::new();
             for family in families {
+                let local_text = match local {
+                    Some(addr) => match address_text(&self.vm, addr, family) {
+                        Ok(s) => s,
+                        Err(_) if include_corrupt => {
+                            notes.push("本地 IP 字节不可读".into());
+                            "[corrupt]".into()
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    None => "[corrupt]".into(),
+                };
                 rows.push(vec![
                     format!("{:#x}", address & 0x0000_ffff_ffff_ffff),
                     format!(
@@ -621,7 +872,7 @@ impl Windows<'_> {
                         if kind == 2 { "UDP" } else { "TCP" },
                         if family == 2 { 4 } else { 6 }
                     ),
-                    address_text(&self.vm, local, family)?,
+                    local_text,
                     port.to_string(),
                     if kind == 2 {
                         "*".into()
@@ -643,7 +894,18 @@ impl Windows<'_> {
             }
             Ok(rows)
         })();
-        parsed.unwrap_or_default()
+        match parsed {
+            Ok(rows) => {
+                if !notes.is_empty() && !rows.is_empty() {
+                    corrupt_issues.push((
+                        format!("netstat bound {address:#x} (corrupt)"),
+                        notes.join("; "),
+                    ));
+                }
+                rows
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     fn netstat_field(
@@ -866,5 +1128,65 @@ mod tests {
             "netscan-win7-x64"
         );
         assert!(read(&[1], 0, 2).is_err());
+    }
+
+    #[test]
+    fn include_corrupt_recovers_damaged_netstat_endpoint_with_diagnostics() {
+        let (mut b, isf) = fixture();
+        let layout = network_layout::manifest(
+            &PdbIdentity {
+                name: "tcpip.pdb".into(),
+                guid: "ABB23D00EE7E4165B6AFF66F2DF02EB2".into(),
+                age: 2,
+            },
+            Architecture::X64,
+            None,
+        )
+        .unwrap();
+        // Place a TCP endpoint at K + 0x3000 (PA 0xb000) and InetAF at K + 0x3400 (PA 0xb400).
+        let ep_va = K + 0x3000;
+        let af_va = K + 0x3400;
+        let ep_pa = 0xb000usize;
+        let af_pa = 0xb400usize;
+        let fields = layout.fields(0);
+        let write_u64 = |buf: &mut [u8], at: usize, v: u64| {
+            buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u16 = |buf: &mut [u8], at: usize, v: u16| {
+            buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        write_u64(&mut b, ep_pa + fields["InetAF"], af_va);
+        write_u16(&mut b, af_pa + layout.family as usize, 2); // AF_INET
+        set_u32(&mut b, ep_pa + fields["State"], 99); // 异常未知 TCP 状态
+        write_u16(&mut b, ep_pa + fields["LocalPort"], 443u16.swap_bytes());
+        write_u16(&mut b, ep_pa + fields["RemotePort"], 8080u16.swap_bytes());
+        write_u64(&mut b, ep_pa + fields["AddrInfo"], 0); // 损坏的 AddrInfo
+        write_u64(&mut b, ep_pa + fields["Owner"], 0); // 损坏的 Owner
+
+        let img = image(&b);
+        let w = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+
+        let mut issues = Vec::new();
+        let strict = w.netstat_endpoint(&layout, ep_va, false, false, &mut issues);
+        assert!(strict.is_empty());
+        assert!(issues.is_empty());
+
+        let recovered = w.netstat_endpoint(&layout, ep_va, true, true, &mut issues);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0][1], "TCPv4");
+        assert_eq!(recovered[0][2], "[corrupt]");
+        assert_eq!(recovered[0][3], "443");
+        assert_eq!(recovered[0][4], "[corrupt]");
+        assert_eq!(recovered[0][5], "8080");
+        assert_eq!(recovered[0][6], "UNKNOWN(99)");
+        assert_eq!(recovered[0][7], "-");
+        assert_eq!(recovered[0][8], "[corrupt]");
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].1.contains("LIST_ENTRY"));
+        assert!(issues[0].1.contains("UNKNOWN") || issues[0].1.contains("异常 TCP 状态(99)"));
     }
 }

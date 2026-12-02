@@ -160,6 +160,105 @@ impl Windows<'_> {
         let header_layout = self.object_header_layout();
         self.handles_with_layout(p, &header_layout, r, job)
     }
+    /// Resolve full registry key path from `_CM_KEY_BODY` -> `_CM_KEY_CONTROL_BLOCK` parent chain.
+    fn key_full_name(
+        &self,
+        body: u64,
+        has_trans: bool,
+        has_compressed: bool,
+        job: &Job,
+    ) -> Result<String> {
+        const KEY_HIVE_ENTRY: u64 = 0x04;
+        const MAX_KCB_DEPTH: usize = 128;
+        const MAX_KEY_NAME_BYTES: usize = 4096;
+
+        let mut kcb = self.number(body, "_CM_KEY_BODY", "KeyControlBlock")?;
+        if kcb == 0 || !self.vm.kernel(kcb) {
+            return Ok(String::new());
+        }
+        let mut parts = Vec::new();
+        let mut seen = HashSet::new();
+        while parts.len() <= MAX_KCB_DEPTH {
+            job.check()?;
+            if !seen.insert(kcb) {
+                bail!("KCB 父链循环");
+            }
+            let mut parent = self.number(kcb, "_CM_KEY_CONTROL_BLOCK", "ParentKcb")?;
+            if parent == 0 {
+                break;
+            }
+            ensure!(self.vm.kernel(parent), "KCB ParentKcb 无效");
+            if has_trans {
+                let flags = self.number(kcb, "_CM_KEY_CONTROL_BLOCK", "Flags")?;
+                if flags & KEY_HIVE_ENTRY == KEY_HIVE_ENTRY {
+                    kcb = parent;
+                    if !seen.insert(kcb) {
+                        bail!("KCB 父链循环");
+                    }
+                    parent = self.number(kcb, "_CM_KEY_CONTROL_BLOCK", "ParentKcb")?;
+                    if parent != 0 {
+                        ensure!(self.vm.kernel(parent), "KCB ParentKcb 无效");
+                    }
+                }
+            }
+            let name_block = self.number(kcb, "_CM_KEY_CONTROL_BLOCK", "NameBlock")?;
+            if name_block == 0 || !self.vm.kernel(name_block) {
+                break;
+            }
+            let name_len = usize::try_from(self.number(
+                name_block,
+                "_CM_NAME_CONTROL_BLOCK",
+                "NameLength",
+            )?)?;
+            if name_len == 0 || name_len > MAX_KEY_NAME_BYTES {
+                break;
+            }
+            let name_addr = self.field(name_block, "_CM_NAME_CONTROL_BLOCK", "Name")?;
+            let mut raw = vec![0u8; name_len];
+            self.vm.read(name_addr, &mut raw)?;
+            let compressed = if has_compressed {
+                self.number(name_block, "_CM_NAME_CONTROL_BLOCK", "Compressed")? != 0
+            } else {
+                true
+            };
+            let segment = if compressed || !name_len.is_multiple_of(2) {
+                String::from_utf8_lossy(&raw).into_owned()
+            } else {
+                crate::bytes::utf16_lossy(&raw)
+            };
+            parts.push(segment);
+            if parent == 0 {
+                break;
+            }
+            kcb = parent;
+        }
+        ensure!(parts.len() <= MAX_KCB_DEPTH, "KCB 路径深度超过上限");
+        parts.reverse();
+        Ok(parts.join("\\"))
+    }
+    /// Resolve `_FILE_OBJECT` name with its `\Device\<name>` prefix when the device object is named.
+    fn file_name_with_device(
+        &self,
+        body: u64,
+        body_offset: Option<u64>,
+        header_layout: &ObjectHeaderLayout,
+    ) -> Result<String> {
+        let file_name = self
+            .vm
+            .unicode(self.field(body, "_FILE_OBJECT", "FileName")?)?;
+        let device_prefix = body_offset
+            .and_then(|off| {
+                let device = self.number(body, "_FILE_OBJECT", "DeviceObject").ok()?;
+                if !self.vm.kernel(device) {
+                    return None;
+                }
+                let header = device.checked_sub(off)?;
+                let name = self.object_name(header, header_layout).ok()?;
+                (!name.is_empty()).then(|| format!("\\Device\\{name}"))
+            })
+            .unwrap_or_default();
+        Ok(format!("{device_prefix}{file_name}"))
+    }
     pub(super) fn handles_with_layout(
         &self,
         p: &Process,
@@ -178,18 +277,52 @@ impl Windows<'_> {
         // Constant for the whole table; the row count can reach tens of
         // thousands, so these are built once.
         let pid = p.pid.to_string();
+        let has_key_kcb = self.vm.isf.has_field("_CM_KEY_BODY", "KeyControlBlock")
+            && self.vm.isf.has_field("_CM_KEY_CONTROL_BLOCK", "ParentKcb")
+            && self.vm.isf.has_field("_CM_KEY_CONTROL_BLOCK", "NameBlock")
+            && self
+                .vm
+                .isf
+                .has_field("_CM_NAME_CONTROL_BLOCK", "NameLength")
+            && self.vm.isf.has_field("_CM_NAME_CONTROL_BLOCK", "Name");
+        let has_key_trans = self.vm.isf.has_field("_CM_KEY_BODY", "Trans")
+            && self.vm.isf.has_field("_CM_KEY_CONTROL_BLOCK", "Flags");
+        let has_ncb_compressed = self
+            .vm
+            .isf
+            .has_field("_CM_NAME_CONTROL_BLOCK", "Compressed");
+        let body_offset = self.vm.isf.offset("_OBJECT_HEADER", "Body").ok();
         for (handle, header, access) in entries {
             job.check()?;
             let read = (|| -> Result<Option<Vec<String>>> {
                 let body = self.field(header, "_OBJECT_HEADER", "Body")?;
                 let kind = self.object_type(header, header_layout)?;
                 let name = match kind.as_str() {
-                    "File" => self
-                        .vm
-                        .unicode(self.field(body, "_FILE_OBJECT", "FileName")?)?,
-                    "Process" => self.process(body)?.name,
+                    "File" => self.file_name_with_device(body, body_offset, header_layout)?,
+                    "Process" => {
+                        let target = self.process(body)?;
+                        format!("{} Pid {}", target.name, target.pid)
+                    }
                     "Thread" => {
-                        format!("TID {}", self.number(body, "_ETHREAD", "Cid.UniqueThread")?)
+                        let tid = self.number(body, "_ETHREAD", "Cid.UniqueThread")?;
+                        match self.number(body, "_ETHREAD", "Cid.UniqueProcess") {
+                            Ok(tpid) => format!("Tid {tid} Pid {tpid}"),
+                            Err(_) => format!("TID {tid}"),
+                        }
+                    }
+                    "Key" if has_key_kcb => {
+                        match self.key_full_name(body, has_key_trans, has_ncb_compressed, job) {
+                            Ok(full) => full,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(
+                                    r,
+                                    format!("PID {} handle {:#x} Key", p.pid, handle),
+                                    format!("{e:#}"),
+                                );
+                                String::new()
+                            }
+                        }
                     }
                     _ => self.object_name(header, header_layout)?,
                 };
@@ -337,10 +470,11 @@ impl Windows<'_> {
     ) -> Result<Results> {
         let mut r = self.result(plugin);
         if plugin == Plugin::WinPsscan {
+            let pid_filter = Self::options_pid_set(options);
             for p in self
                 .pool_processes(job)?
                 .into_iter()
-                .filter(|p| options.pid.is_none_or(|pid| p.pid == u64::from(pid)))
+                .filter(|p| pid_filter.as_ref().is_none_or(|set| set.contains(&p.pid)))
             {
                 r.rows.push(p.row());
             }
@@ -683,5 +817,107 @@ mod tests {
         assert_eq!(result.rows[0][2], hex(512 * 1024 * 4));
         assert_eq!(result.rows[0][3], "Event");
         assert_eq!(result.rows[0][5], "0x123");
+    }
+
+    #[test]
+    fn key_handles_resolve_kcb_paths_with_hive_entry_skip_and_utf16() {
+        let (mut b, mut isf) = fixture();
+        let k = super::super::tests::K;
+        let ptr = |offset| json!({"offset":offset,"type":{"kind":"pointer"}});
+        let u16f = |offset| json!({"offset":offset,"type":{"kind":"base","name":"u16"}});
+        let u32f = |offset| json!({"offset":offset,"type":{"kind":"base","name":"u32"}});
+        let bit = |pos, len| json!({"offset":0,"type":{"kind":"bitfield","bit_position":pos,"bit_length":len,"type":{"kind":"base","name":"u32"}}});
+        isf.data["base_types"]["u16"] = json!({"size":2});
+        isf.data["base_types"]["u32"] = json!({"size":4});
+        isf.data["user_types"]["_CM_KEY_BODY"] = json!({
+            "size": 24,
+            "fields": {"KeyControlBlock": ptr(0), "Trans": ptr(8)}
+        });
+        isf.data["user_types"]["_CM_KEY_CONTROL_BLOCK"] = json!({
+            "size": 32,
+            "fields": {"Flags": u32f(0), "ParentKcb": ptr(8), "NameBlock": ptr(16)}
+        });
+        isf.data["user_types"]["_CM_NAME_CONTROL_BLOCK"] = json!({
+            "size": 16,
+            "fields": {"Compressed": bit(0, 1), "NameLength": u16f(4), "Name": {"offset": 6, "type": {"kind": "array", "count": 1, "subtype": {"kind": "base", "name": "u16"}}}}
+        });
+        isf.invalidate_layouts();
+
+        // KCB chain: Run (UTF-16LE, uncompressed) -> SOFTWARE_HIVE_ENTRY (Flags=0x4, skipped)
+        // -> SOFTWARE (compressed ASCII) -> MACHINE (compressed ASCII) -> REGISTRY (ParentKcb=0).
+        // Fixture maps K+0x1e000 -> phys 0x26000.
+        let put = super::super::tests::put;
+        let body_va = k + 0x1e000;
+        let kcb_run_va = k + 0x1e040;
+        let kcb_hive_va = k + 0x1e080;
+        let kcb_sw_va = k + 0x1e0c0;
+        let kcb_mach_va = k + 0x1e100;
+        let kcb_root_va = k + 0x1e140;
+        let nb_run_va = k + 0x1e200;
+        let nb_sw_va = k + 0x1e240;
+        let nb_mach_va = k + 0x1e280;
+
+        put(&mut b, 0x26000, kcb_run_va); // body.KeyControlBlock
+        // kcb_run
+        put(&mut b, 0x26040, 0);
+        put(&mut b, 0x26048, kcb_hive_va);
+        put(&mut b, 0x26050, nb_run_va);
+        // kcb_hive (KEY_HIVE_ENTRY = 0x4; skipped when Trans present)
+        put(&mut b, 0x26080, 0x04);
+        put(&mut b, 0x26088, kcb_sw_va);
+        put(&mut b, 0x26090, nb_sw_va);
+        // kcb_sw
+        put(&mut b, 0x260c0, 0);
+        put(&mut b, 0x260c8, kcb_mach_va);
+        put(&mut b, 0x260d0, nb_sw_va);
+        // kcb_mach
+        put(&mut b, 0x26100, 0);
+        put(&mut b, 0x26108, kcb_root_va);
+        put(&mut b, 0x26110, nb_mach_va);
+        // kcb_root (ParentKcb = 0)
+        put(&mut b, 0x26140, 0);
+        put(&mut b, 0x26148, 0);
+        put(&mut b, 0x26150, 0);
+
+        // NameBlocks:
+        // Run (uncompressed UTF-16LE: Compressed=0, len=6 bytes)
+        b[0x26200..0x26204].copy_from_slice(&0u32.to_le_bytes());
+        b[0x26204..0x26206].copy_from_slice(&6u16.to_le_bytes());
+        let run_u16: Vec<u8> = "Run".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        b[0x26206..0x26206 + run_u16.len()].copy_from_slice(&run_u16);
+        // SOFTWARE (compressed ASCII: Compressed=1, len=8)
+        b[0x26240..0x26244].copy_from_slice(&1u32.to_le_bytes());
+        b[0x26244..0x26246].copy_from_slice(&8u16.to_le_bytes());
+        b[0x26246..0x2624e].copy_from_slice(b"SOFTWARE");
+        // MACHINE (compressed ASCII: Compressed=1, len=7)
+        b[0x26280..0x26284].copy_from_slice(&1u32.to_le_bytes());
+        b[0x26284..0x26286].copy_from_slice(&7u16.to_le_bytes());
+        b[0x26286..0x2628d].copy_from_slice(b"MACHINE");
+
+        let img = image(&b);
+        let engine = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: k,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        assert_eq!(
+            engine
+                .key_full_name(body_va, true, true, &Job::default())
+                .unwrap(),
+            "MACHINE\\SOFTWARE\\Run"
+        );
+        // Cycle detection rejects self-referential KCB parent links.
+        put(&mut b, 0x26108, kcb_run_va);
+        let img = image(&b);
+        let engine = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: k,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        assert!(
+            engine
+                .key_full_name(body_va, true, true, &Job::default())
+                .is_err()
+        );
     }
 }

@@ -139,6 +139,14 @@ fn transfer(
         .get("content-range")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    if let Some(length) = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        ensure!(length <= request.limit, "下载响应超过大小限制");
+    }
     let mut body = response.into_body().into_reader();
     let mut output = file;
     let mut written = 0u64;
@@ -248,6 +256,13 @@ mod tests {
     fn oversized_bodies_are_rejected() {
         let (url, server) = serve(vec![reply("200 OK", "", &[7; 32])]);
         let error = get(&url, None, 31, &Job::default()).unwrap_err();
+        assert!(error.to_string().contains("大小限制"), "{error:#}");
+        server.join().unwrap();
+        // Oversized Content-Length header is rejected even before streaming the body.
+        let header_only =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n".to_vec();
+        let (url, server) = serve(vec![header_only]);
+        let error = get(&url, None, 1024, &Job::default()).unwrap_err();
         assert!(error.to_string().contains("大小限制"), "{error:#}");
         server.join().unwrap();
     }

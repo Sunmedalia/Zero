@@ -116,7 +116,7 @@ struct Cli {
         global = true
     )]
     reveal_secrets: bool,
-    /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VadRegExScan / VadWalk / PsCallStack / PebMasquerade (comma-separated or repeated).
+    /// PID list for PsList / PsAux / Envars / Capabilities / Containers / Strings / VmaRegExScan / VmaYaraScan / VadRegExScan / VadYaraScan / VadWalk / PsCallStack / PebMasquerade / windows.callstack and other multi-PID plugins (comma-separated or repeated).
     #[arg(
         help_heading = "Process selection",
         long,
@@ -124,6 +124,9 @@ struct Cli {
         value_delimiter = ','
     )]
     pids: Vec<u32>,
+    /// Thread ID filter for windows.callstack.
+    #[arg(help_heading = "Process selection", long, global = true)]
+    tid: Option<u32>,
     /// Include unresolved nonzero saved stack words in PsCallStack.
     #[arg(help_heading = "Process selection", long, global = true)]
     unresolved: bool,
@@ -150,6 +153,9 @@ struct Cli {
     /// Address to inspect or query (repeatable for plugin analysis).
     #[arg(help_heading = "PE symbol plugins", long = "address", global = true, value_parser = zero_tui::dump::parse_address)]
     addresses: Vec<u64>,
+    /// Physical address of a _FILE_OBJECT to dump in windows.dumpfiles (repeatable).
+    #[arg(help_heading = "Scan plugins", long = "physaddr", global = true, value_parser = zero_tui::dump::parse_address)]
+    phys_addresses: Vec<u64>,
     /// Include user threads in linux.pslist.full / linux.pstree.full.
     #[arg(help_heading = "Linux plugins", long = "threads", global = true)]
     include_threads: bool,
@@ -189,6 +195,23 @@ struct Cli {
     /// Filter linux.pagecache.files by path substring.
     #[arg(help_heading = "Linux plugins", long, global = true)]
     find: Option<String>,
+    /// Limit linux.pagecache.files / recover_fs to tmpfs superblocks only.
+    #[arg(help_heading = "Linux plugins", long = "tmpfs-only", global = true)]
+    tmpfs_only: bool,
+    /// Package recovered files from linux.pagecache.recover_fs into a single .tar.gz archive.
+    #[arg(help_heading = "Linux plugins", long, global = true)]
+    archive: bool,
+    /// Filter source plugins run by windows.timeliner / linux.timeliner (comma-separated or repeated).
+    #[arg(
+        help_heading = "Scan plugins",
+        long = "plugin-filter",
+        global = true,
+        value_delimiter = ','
+    )]
+    plugin_filter: Vec<String>,
+    /// Retain partially corrupt network candidates in windows.netscan / windows.netstat.
+    #[arg(help_heading = "Scan plugins", long = "include-corrupt", global = true)]
+    include_corrupt: bool,
     /// Render module taints as compact characters in linux.modxview.
     #[arg(help_heading = "Linux plugins", long, global = true)]
     plain_taints: bool,
@@ -251,31 +274,44 @@ enum Command {
         #[command(subcommand)]
         action: YaraAction,
     },
-    /// Generate and save exact Linux symbols from debug ELF/config or official packages.
+    /// Generate and save exact Linux symbols from debug ELF/config, official packages, or debuginfod.
     SymbolsGenerate {
         #[arg(long)]
         image: PathBuf,
-        #[arg(long, requires = "config", conflicts_with_all = ["kali", "auto"])]
+        #[arg(long, conflicts_with_all = ["kali", "auto", "debuginfod", "from_image"])]
         elf: Option<PathBuf>,
-        #[arg(long, requires = "elf")]
+        #[arg(long, conflicts_with_all = ["kali", "auto", "from_image"])]
         config: Option<PathBuf>,
         #[arg(long)]
         tool: Option<PathBuf>,
-        #[arg(long, conflicts_with = "elf")]
+        #[arg(long, conflicts_with_all = ["elf", "debuginfod"])]
         kali: bool,
         /// Discover matching Ubuntu / Debian / Kali debug packages.
-        #[arg(long, conflicts_with_all = ["elf", "config", "kali"])]
+        #[arg(long, conflicts_with_all = ["elf", "config", "kali", "debuginfod"])]
         auto: bool,
         /// Select a package candidate by its one-based index when discovery is ambiguous.
-        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali"])]
+        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali", "debuginfod"])]
         candidate: Option<usize>,
         /// Refresh official package indexes instead of using a fresh cached copy.
-        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali"])]
+        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali", "debuginfod"])]
         refresh: bool,
+        /// Fetch exact debuginfo by kernel GNU Build ID via configured HTTPS debuginfod servers
+        /// (--debuginfod-url or DEBUGINFOD_URLS env var).
+        #[arg(long, conflicts_with_all = ["elf", "kali", "auto", "from_image"])]
+        debuginfod: bool,
+        /// Explicit HTTPS debuginfod server URL (repeatable; overrides DEBUGINFOD_URLS).
+        #[arg(long = "debuginfod-url", requires = "debuginfod")]
+        debuginfod_urls: Vec<String>,
+        /// Explicit lowercase/uppercase hex GNU Build ID for --debuginfod (defaults to image extraction).
+        #[arg(long = "build-id", requires = "debuginfod")]
+        build_id: Option<String>,
+        /// Experimental converter selector for local --elf or --debuginfod (default: dwarf2json).
+        #[arg(long, value_enum, conflicts_with_all = ["from_image", "auto", "kali"])]
+        converter: Option<zero_tui::prepare::IsfConverter>,
         /// Derive symbols from the image itself: embedded BTF types and kallsyms addresses
         /// (x86_64, CONFIG_DEBUG_INFO_BTF + CONFIG_KALLSYMS_ALL); when unavailable,
         /// validate and reuse an exact local ISF. No network or tools.
-        #[arg(long, conflicts_with_all = ["elf", "config", "kali", "auto", "tool"])]
+        #[arg(long, conflicts_with_all = ["elf", "config", "kali", "auto", "tool", "debuginfod", "converter"])]
         from_image: bool,
     },
     /// Identify kernel banners and exact repository download links.
@@ -308,6 +344,9 @@ enum Command {
         start: Option<u64>,
         #[arg(long, value_parser = zero_tui::dump::parse_address)]
         end: Option<u64>,
+        /// Windows PE/DLL/module reconstruction layout: raw (default), realign (VA=Raw), or unmap (compact FileAlignment).
+        #[arg(long = "pe-layout", value_enum, default_value = "raw")]
+        pe_layout: zero_tui::dump::PeLayout,
         #[arg(long)]
         symbol_choice: Option<String>,
     },
@@ -345,7 +384,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Live memory inspector: Hex/ASCII, ISF/PDB struct decoding, and Capstone disassembly.
+    /// Live memory inspector: Hex/ASCII, ISF/PDB struct decoding, Capstone disassembly, and pwndbg-style telescope.
     Inspect {
         #[arg(long)]
         image: PathBuf,
@@ -365,6 +404,10 @@ enum Command {
         struct_name: Option<String>,
         #[arg(long)]
         disasm: bool,
+        #[arg(long)]
+        telescope: bool,
+        #[arg(long, default_value_t = zero_tui::inspector::DEFAULT_TELESCOPE_DEPTH)]
+        telescope_depth: usize,
         #[arg(long, value_enum, default_value = "all")]
         view: zero_tui::inspector::InspectView,
         #[arg(long)]
@@ -387,6 +430,12 @@ enum Command {
         /// 使用指定的已启用 YARA 规则集，可重复指定。
         #[arg(long)]
         yara_set: Vec<String>,
+        /// 定义 YARA 外部变量（KEY=VALUE，支持 str:/bool:/int: 前缀），可重复指定。
+        #[arg(long = "yara-var")]
+        yara_var: Vec<String>,
+        /// 按规则标签过滤 YARA 命中（逗号分隔或重复指定，匹配任一标签即命中）。
+        #[arg(long = "yara-tag", value_delimiter = ',')]
+        yara_tag: Vec<String>,
         /// Exact candidate label printed when more than one ISF matches.
         #[arg(long)]
         symbol_choice: Option<String>,
@@ -403,6 +452,9 @@ enum Command {
         start: Option<u64>,
         #[arg(long, value_parser = zero_tui::dump::parse_address)]
         end: Option<u64>,
+        /// Windows PE/DLL/module reconstruction layout: raw (default), realign, or unmap.
+        #[arg(long = "pe-layout", value_enum, default_value = "raw")]
+        pe_layout: zero_tui::dump::PeLayout,
     },
 }
 #[derive(Subcommand)]
@@ -713,12 +765,15 @@ fn main() -> Result<()> {
         length,
         struct_name,
         disasm,
+        telescope,
+        telescope_depth,
         view,
         output,
         json,
     }) = &cli.command
     {
         zero_tui::inspector::validate_space(*space, *pid)?;
+        zero_tui::inspector::validate_telescope_depth(*telescope_depth)?;
         anyhow::ensure!(cli.addresses.len() <= 1, "inspect 只接受一个 --address");
         let job = Job::new(|s| eprintln!("{s}"));
         let symbols = symbols
@@ -746,6 +801,8 @@ fn main() -> Result<()> {
             length: *length,
             struct_name: struct_name.as_deref(),
             disasm: *disasm || matches!(view, zero_tui::inspector::InspectView::Disasm),
+            telescope: *telescope || matches!(view, zero_tui::inspector::InspectView::Telescope),
+            telescope_depth: *telescope_depth,
         };
         match zero_tui::inspector::inspect(&mut session, &req, &job)? {
             zero_tui::inspector::InspectOutcome::Choose(labels) => {
@@ -779,6 +836,10 @@ fn main() -> Result<()> {
         auto,
         candidate,
         refresh,
+        debuginfod,
+        debuginfod_urls,
+        build_id,
+        converter,
         from_image,
     }) = &cli.command
     {
@@ -787,6 +848,11 @@ fn main() -> Result<()> {
             "离线模式不能强制刷新官方索引"
         );
         anyhow::ensure!(*candidate != Some(0), "候选序号从 1 开始");
+        let selected_converter = converter.unwrap_or_default();
+        anyhow::ensure!(
+            !(selected_converter == zero_tui::prepare::IsfConverter::NativeDwarf && tool.is_some()),
+            "--converter native-dwarf 不使用外部 --tool"
+        );
         let job = Job::new(|s| eprintln!("{s}"));
         let mut session = linux::Session::default();
         let image = session.prepare_image(image, &cache, &job)?;
@@ -802,6 +868,13 @@ fn main() -> Result<()> {
         };
         let input = if *from_image {
             zero_tui::prepare::GenerationInput::Image
+        } else if *debuginfod {
+            zero_tui::prepare::GenerationInput::Debuginfod {
+                build_id: build_id.clone(),
+                urls: debuginfod_urls.clone(),
+                config: config.clone(),
+                converter: selected_converter,
+            }
         } else if *auto {
             zero_tui::prepare::GenerationInput::Auto {
                 candidate: *candidate,
@@ -810,18 +883,33 @@ fn main() -> Result<()> {
         } else if *kali {
             zero_tui::prepare::GenerationInput::Kali
         } else {
-            zero_tui::prepare::GenerationInput::Local {
-                elf: elf.clone().ok_or_else(|| {
-                    anyhow::anyhow!("需要 --elf / --config、--auto、--kali 或 --from-image")
-                })?,
-                config: config.clone().ok_or_else(|| {
-                    anyhow::anyhow!("需要 --elf / --config、--auto、--kali 或 --from-image")
-                })?,
-                tool: tool.clone().unwrap_or_else(|| {
-                    cache
-                        .join("symbols/build/dwarf2json")
-                        .join(format!("dwarf2json{}", std::env::consts::EXE_SUFFIX))
-                }),
+            let elf = elf.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "需要 --elf / --config、--debuginfod、--auto、--kali 或 --from-image"
+                )
+            })?;
+            match selected_converter {
+                zero_tui::prepare::IsfConverter::Dwarf2json => {
+                    zero_tui::prepare::GenerationInput::Local {
+                        elf,
+                        config: config.clone().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "需要 --elf / --config、--debuginfod、--auto、--kali 或 --from-image"
+                            )
+                        })?,
+                        tool: tool.clone().unwrap_or_else(|| {
+                            cache
+                                .join("symbols/build/dwarf2json")
+                                .join(format!("dwarf2json{}", std::env::consts::EXE_SUFFIX))
+                        }),
+                    }
+                }
+                zero_tui::prepare::IsfConverter::NativeDwarf => {
+                    zero_tui::prepare::GenerationInput::LocalNative {
+                        elf,
+                        config: config.clone(),
+                    }
+                }
             }
         };
         let path = service.run(input)?;
@@ -884,8 +972,11 @@ fn main() -> Result<()> {
             dump_dir,
             start,
             end,
+            pe_layout,
             yara_library,
             yara_set,
+            yara_var,
+            yara_tag,
         }) => {
             anyhow::ensure!(
                 !yara_library || yara_set.is_empty(),
@@ -896,6 +987,15 @@ fn main() -> Result<()> {
             } else {
                 (!yara_set.is_empty()).then_some(YaraLibrarySelection::Named(yara_set))
             };
+            let mut yara_vars = std::collections::BTreeMap::new();
+            for raw in yara_var {
+                let (key, value) = zero_tui::yara::YaraVar::parse_cli(&raw)?;
+                anyhow::ensure!(
+                    !yara_vars.contains_key(&key),
+                    "重复定义 YARA 外部变量：{key}"
+                );
+                yara_vars.insert(key, value);
+            }
             Some((
                 image,
                 symbols,
@@ -907,7 +1007,10 @@ fn main() -> Result<()> {
                 dump_dir,
                 start,
                 end,
+                pe_layout,
                 selection,
+                yara_vars,
+                yara_tag,
             ))
         }
         Some(Command::Dump {
@@ -919,6 +1022,7 @@ fn main() -> Result<()> {
             output,
             start,
             end,
+            pe_layout,
             symbol_choice,
         }) => Some((
             image,
@@ -931,7 +1035,10 @@ fn main() -> Result<()> {
             Some(dump_dir),
             start,
             end,
+            pe_layout,
             None,
+            std::collections::BTreeMap::new(),
+            Vec::new(),
         )),
         _ => None,
     };
@@ -946,7 +1053,10 @@ fn main() -> Result<()> {
         dump_dir,
         start,
         end,
+        pe_layout,
         yara_library,
+        yara_vars,
+        yara_tags,
     )) = analysis
     {
         let job = Job::new(|s| eprintln!("{s}"));
@@ -960,6 +1070,7 @@ fn main() -> Result<()> {
                     plugin,
                     Plugin::ModuleExtract
                         | Plugin::WinModdump
+                        | Plugin::WinDumpfiles
                         | Plugin::Fbdev
                         | Plugin::Lsmod
                         | Plugin::CheckModules
@@ -979,22 +1090,31 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Dump 插件必须指定 --dump-dir"))?,
                 start,
                 end,
+                pe_layout,
             })
         } else {
             anyhow::ensure!(
-                dump_dir.is_none() && start.is_none() && end.is_none(),
+                dump_dir.is_none()
+                    && start.is_none()
+                    && end.is_none()
+                    && pe_layout == zero_tui::dump::PeLayout::Raw,
                 "转储参数仅用于 Dump 插件"
             );
             None
         };
         let mut options = cli.analysis_options();
         options.yara_library = yara_library;
+        options.yara_vars = yara_vars;
+        options.yara_tags = yara_tags;
         options.pid = if dump.is_some() && !plugin.dump_uses_analysis_pid() {
             None
         } else {
             pid
         };
-        if matches!(plugin, Plugin::LinuxMaps | Plugin::WinVadinfo) {
+        if matches!(
+            plugin,
+            Plugin::LinuxMaps | Plugin::WinVadinfo | Plugin::WinDumpfiles
+        ) {
             options.vma_addresses = std::mem::take(&mut options.pe.addresses);
         }
         match zero_tui::analysis::analyze_with_export(
@@ -1082,10 +1202,13 @@ impl Cli {
             yara_file: self.yara_file.clone(),
             yara_rules: self.yara_rules.clone(),
             yara_library: None,
+            yara_vars: std::collections::BTreeMap::new(),
+            yara_tags: Vec::new(),
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
             reveal_secrets: self.reveal_secrets,
             pids: self.pids.clone(),
+            tid: self.tid,
             maxsize: self.maxsize,
             unresolved: self.unresolved,
             include_threads: self.include_threads,
@@ -1094,12 +1217,17 @@ impl Cli {
             files_only: self.files_only,
             netns: self.netns,
             vma_addresses: Vec::new(),
+            phys_addresses: self.phys_addresses.clone(),
             hexdump_size: self.hexdump_size,
             show_all_dirty_pages: self.show_all_dirty_pages,
             mntns: self.mntns,
             mount_format: self.mount_format,
             file_types: self.file_types.clone(),
             find: self.find.clone(),
+            tmpfs_only: self.tmpfs_only,
+            archive: self.archive,
+            plugin_filter: self.plugin_filter.clone(),
+            include_corrupt: self.include_corrupt,
             kallsyms: zero_tui::analysis::KallsymsOptions {
                 core: self.core,
                 modules: self.modules,
@@ -1492,6 +1620,245 @@ mod cli_tests {
                 plugin: Plugin::WinLsass,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn cli_parses_pe_layout_and_windows_findevil_aliases() {
+        for (layout_arg, expected) in [
+            ("raw", zero_tui::dump::PeLayout::Raw),
+            ("realign", zero_tui::dump::PeLayout::Realign),
+            ("unmap", zero_tui::dump::PeLayout::Unmap),
+        ] {
+            let cli = Cli::try_parse_from([
+                "zero",
+                "dump",
+                "--image",
+                "memory.raw",
+                "--mode",
+                "pe",
+                "--pid",
+                "42",
+                "--pe-layout",
+                layout_arg,
+                "--dump-dir",
+                "dumps",
+                "--output",
+                "manifest.json",
+            ])
+            .unwrap();
+            assert!(
+                matches!(cli.command, Some(Command::Dump { pe_layout, .. }) if pe_layout == expected)
+            );
+        }
+
+        let analyze_pe = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "memory.raw",
+            "--plugin",
+            "windows.dlldump",
+            "--pid",
+            "42",
+            "--dump-dir",
+            "dumps",
+            "--pe-layout",
+            "realign",
+            "--output",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            analyze_pe.command,
+            Some(Command::Analyze {
+                plugin: Plugin::WinDlldump,
+                pe_layout: zero_tui::dump::PeLayout::Realign,
+                ..
+            })
+        ));
+
+        for name in ["windows.findevil", "windows.pe_sieve"] {
+            let cli = Cli::try_parse_from([
+                "zero",
+                "analyze",
+                "--image",
+                "memory.raw",
+                "--plugin",
+                name,
+                "--pids",
+                "4,1040",
+                "--output",
+                "findevil.json",
+            ])
+            .unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Analyze {
+                    plugin: Plugin::WinFindEvil,
+                    ..
+                })
+            ));
+            assert_eq!(cli.analysis_options().pids, vec![4, 1040]);
+        }
+    }
+
+    #[test]
+    fn debuginfod_converter_and_callstack_alias_cli_contracts() {
+        let cli = Cli::try_parse_from([
+            "zero",
+            "symbols-generate",
+            "--image",
+            "mem.raw",
+            "--debuginfod",
+            "--debuginfod-url",
+            "https://debuginfod.elfutils.org",
+            "--debuginfod-url",
+            "https://debuginfod.ubuntu.com",
+            "--build-id",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--converter",
+            "native-dwarf",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::SymbolsGenerate {
+                debuginfod: true,
+                debuginfod_urls,
+                build_id: Some(_),
+                converter: Some(zero_tui::prepare::IsfConverter::NativeDwarf),
+                ..
+            }) if debuginfod_urls.len() == 2
+        ));
+
+        let local_native = Cli::try_parse_from([
+            "zero",
+            "symbols-generate",
+            "--image",
+            "mem.raw",
+            "--elf",
+            "vmlinux.debug",
+            "--converter",
+            "native-dwarf",
+        ])
+        .unwrap();
+        assert!(matches!(
+            local_native.command,
+            Some(Command::SymbolsGenerate {
+                elf: Some(_),
+                converter: Some(zero_tui::prepare::IsfConverter::NativeDwarf),
+                ..
+            })
+        ));
+
+        for invalid in [
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--debuginfod-url",
+                "https://debuginfod.elfutils.org",
+            ][..],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--build-id",
+                "0123456789abcdef",
+            ],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--debuginfod",
+                "--elf",
+                "vmlinux",
+            ],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--debuginfod",
+                "--auto",
+            ],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--from-image",
+                "--converter",
+                "native-dwarf",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+        }
+
+        let callstack = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "mem.raw",
+            "--plugin",
+            "linux.callstack",
+            "--output",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            callstack.command,
+            Some(Command::Analyze {
+                plugin: zero_tui::linux::Plugin::PsCallStack,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn yara_var_tag_and_pids_switches_parse_for_yara_analyze() {
+        for args in [
+            vec!["zero", "--yara-var", "a=1"],
+            vec!["zero", "--yara-tag", "c2"],
+            vec!["zero", "yara", "list", "--yara-tag", "c2"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.vmayarascan",
+            "--output",
+            "hits.json",
+            "--pids",
+            "10,20",
+            "--yara-rules",
+            "rule r : c2 { condition: flag }",
+            "--yara-var",
+            "flag=true",
+            "--yara-var",
+            "limit=10",
+            "--yara-tag",
+            "c2,loader",
+            "--yara-tag",
+            "apt",
+        ])
+        .unwrap();
+        assert_eq!(cli.pids, vec![10, 20]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Analyze {
+                yara_var,
+                yara_tag,
+                ..
+            }) if yara_var == ["flag=true", "limit=10"] && yara_tag == ["c2", "loader", "apt"]
         ));
     }
 }

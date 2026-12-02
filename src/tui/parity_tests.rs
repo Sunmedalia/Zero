@@ -656,6 +656,7 @@ fn every_command_has_an_action() {
             Command::RulesRefresh => 64,
             Command::RulesCopy => 65,
             Command::RulesDetail => 66,
+            Command::Frequency => 67,
         }
     }
     let all = [
@@ -726,6 +727,7 @@ fn every_command_has_an_action() {
         Command::RulesRefresh,
         Command::RulesCopy,
         Command::RulesDetail,
+        Command::Frequency,
     ];
     for (index, command) in all.into_iter().enumerate() {
         assert_eq!(position(command), index);
