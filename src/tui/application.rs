@@ -278,6 +278,7 @@ impl App {
             inspector_report: None,
             inspector_query: None,
             inspector_history: Vec::new(),
+            inspector_forward: Vec::new(),
             inspector_running: false,
             page: Page::Assets,
             section: AssetSection::Images,
@@ -337,6 +338,7 @@ impl App {
             history_source: None,
             query: String::new(),
             sort: None,
+            selected_column: None,
             descending: false,
             row: 0,
             collapsed: HashSet::new(),
@@ -524,6 +526,7 @@ impl App {
         self.inspector_report = None;
         self.inspector_query = None;
         self.inspector_history.clear();
+        self.inspector_forward.clear();
         self.object_version += 1;
         self.prepared_stamp = None;
         self.verified = None;

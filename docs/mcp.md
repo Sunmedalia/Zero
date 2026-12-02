@@ -6,7 +6,7 @@
 
 ## 工具与快照分页
 
-工具包括 `zero_plugins`、`zero_symbols`、`zero_symbols_generate`、`zero_diagnose`、`zero_doctor`、`zero_analyze`、`zero_results`、`zero_dump` 和 `zero_cache_list`。
+工具包括 `zero_plugins`、`zero_symbols`、`zero_symbols_generate`、`zero_diagnose`、`zero_doctor`、`zero_analyze`、`zero_results`、`zero_dump`、`zero_dossier`、`zero_triage`、`zero_inspect`、`zero_yara_library_*` 和 `zero_cache_list`。其中 `zero_inspect` 支持 `view: "all"|"hex"|"struct"|"disasm"|"telescope"`、`telescope: true` 与 `telescope_depth`（1–16，默认 6），返回只读地址翻译、Hex/ASCII、ISF/PDB 结构体字段、Capstone 反汇编以及带内核符号／模块、进程 VMA／VAD 权限路径和字符串／反汇编预览的有界递归指针链。
 
 1. 调用 `zero_analyze`，传入镜像、插件、精确符号以及可选 `limit`、`output`。默认返回 50 行，最多 200 行，并返回 `result_id`。
 2. 用 `zero_results` 传入 `result_id`、`offset: next_offset` 和 `limit`，直到 `next_offset` 为 null。

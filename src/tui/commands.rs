@@ -284,7 +284,9 @@ impl App {
                 };
                 empty.then_some("列表为空，请导入或搜索")
             }
-            Command::Export | Command::Sort | Command::Rows if self.result().is_none() => {
+            Command::Export | Command::Sort | Command::Frequency | Command::Rows
+                if self.result().is_none() =>
+            {
                 Some("尚无结果；先运行插件")
             }
             Command::RulesCheck | Command::RulesCheckAll if busy => {

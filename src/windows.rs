@@ -761,6 +761,29 @@ impl Windows<'_> {
     fn modules_partial(&self, job: &Job, r: &mut Results) -> Result<Vec<KernelModule>> {
         self.module_entries(job, r, true)
     }
+    /// Collect loaded Windows kernel module ranges for inspector region annotation.
+    pub(crate) fn inspect_kernel_modules(
+        &self,
+        job: &Job,
+    ) -> Result<Vec<(u64, u64, String, String)>> {
+        let mut dummy = self.result(Plugin::WinModules);
+        let Ok(modules) = self.module_entries(job, &mut dummy, true) else {
+            job.check()?;
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(modules.len().min(4096));
+        for m in modules.into_iter().take(4096) {
+            job.check()?;
+            if m.base == 0 || m.size == 0 {
+                continue;
+            }
+            let end = m.base.saturating_add(m.size);
+            if end > m.base {
+                out.push((m.base, end, m.name, m.path));
+            }
+        }
+        Ok(out)
+    }
     /// Ownership lookups need BaseDllName and ranges; do not read optional
     /// FullDllName pages unless the caller actually displays the path.
     fn module_entries(&self, job: &Job, r: &mut Results, paths: bool) -> Result<Vec<KernelModule>> {

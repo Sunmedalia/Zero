@@ -2075,6 +2075,87 @@ fn inspect_cli_and_mcp_preserve_physical_bytes_at_end_of_image() -> Result<()> {
 }
 
 #[test]
+fn inspect_telescope_cli_and_mcp_expand_pointer_chains_and_validate_depth() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut img = vec![0u8; 256];
+    // Slot 0 @ 0x00 -> 0x40 -> 0x80 -> ASCII "telescope-ok"
+    img[0x00..0x08].copy_from_slice(&0x40u64.to_le_bytes());
+    img[0x40..0x48].copy_from_slice(&0x80u64.to_le_bytes());
+    img[0x80..0x8d].copy_from_slice(b"telescope-ok\0");
+    // Slot 1 @ 0x08 -> self-cycle 0x08
+    img[0x08..0x10].copy_from_slice(&0x08u64.to_le_bytes());
+    fs::write(dir.path().join("phys.raw"), &img)?;
+
+    let text_out = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "inspect",
+            "--image",
+            "phys.raw",
+            "--space",
+            "physical",
+            "--address",
+            "0x0",
+            "--length",
+            "16",
+            "--view",
+            "telescope",
+        ])
+        .output()?;
+    assert!(
+        text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(stdout.contains("Telescope 指针链"), "{stdout}");
+    assert!(stdout.contains("\"telescope-ok\""), "{stdout}");
+    assert!(stdout.contains("[环 -> 0x8]"), "{stdout}");
+
+    let requests = [
+        mcp_call(
+            1,
+            "zero_inspect",
+            json!({
+                "image": "phys.raw",
+                "space": "physical",
+                "address": "0x0",
+                "length": 16,
+                "view": "telescope",
+                "telescope_depth": 6,
+                "offline": true
+            }),
+        ),
+        mcp_call(
+            2,
+            "zero_inspect",
+            json!({
+                "image": "phys.raw",
+                "space": "physical",
+                "address": "0x0",
+                "length": 16,
+                "view": "telescope",
+                "telescope_depth": 99,
+                "offline": true
+            }),
+        ),
+    ];
+    let input = requests.map(|r| r.to_string()).join("\n");
+    let replies = mcp_exchange(dir.path(), &input)?;
+    assert_eq!(replies[0]["result"]["isError"], false, "{replies:?}");
+    let slots = replies[0]["result"]["structuredContent"]["telescope"]
+        .as_array()
+        .unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["stop_reason"], "string");
+    assert_eq!(slots[0]["preview"]["text"], "telescope-ok");
+    assert_eq!(slots[1]["stop_reason"], "cycle");
+    assert_eq!(replies[1]["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
 fn pslist_dump_preserves_single_pid_filter_through_cli_and_mcp() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (bytes, mut isf) = discoverable();

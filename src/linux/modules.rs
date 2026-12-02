@@ -324,6 +324,30 @@ impl Linux<'_> {
             job,
         )
     }
+    /// Collect loaded Linux kernel module address ranges for inspector region annotation.
+    pub(crate) fn inspect_module_regions(&self, job: &Job) -> Result<Vec<(u64, u64, String)>> {
+        let Ok(modules) = self.listed_modules(job) else {
+            job.check()?;
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for module in modules.into_iter().take(4096) {
+            job.check()?;
+            let Ok((start, end)) = self.module_range(module) else {
+                continue;
+            };
+            if start >= end {
+                continue;
+            }
+            let name = self
+                .module_name(module, job)
+                .ok()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("module@{module:#x}"));
+            out.push((start, end, name));
+        }
+        Ok(out)
+    }
     pub(super) fn sysfs_modules(&self, r: &mut Results, job: &Job) -> Result<Vec<u64>> {
         let kset = self.vm.uint(
             self.isf

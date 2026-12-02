@@ -33,6 +33,82 @@ struct Histent {
     histnum: u64,
 }
 impl Linux<'_> {
+    /// Collect one process's VMAs (start, end, rwxp permissions, path/label) for inspector annotation.
+    pub(crate) fn inspect_process_vmas(
+        &self,
+        task: u64,
+        job: &Job,
+    ) -> Result<Vec<(u64, u64, String, String)>> {
+        let Ok(mm) = self.number(task, "task_struct", "mm") else {
+            job.check()?;
+            return Ok(Vec::new());
+        };
+        if mm == 0 {
+            return Ok(Vec::new());
+        }
+        let mut dummy = self.result(Plugin::Maps);
+        let Ok(nodes) = self.vma_nodes(mm, job, &mut dummy) else {
+            job.check()?;
+            return Ok(Vec::new());
+        };
+        let root = self.process_root(task).ok();
+        let start_brk = self.number(mm, "mm_struct", "start_brk").ok();
+        let brk = self.number(mm, "mm_struct", "brk").ok();
+        let start_stack = self.number(mm, "mm_struct", "start_stack").ok();
+        let vdso = self.number(mm, "mm_struct", "context.vdso").ok();
+        let mut out = Vec::new();
+        for node in nodes.into_iter().take(65_536) {
+            job.check()?;
+            let Ok(start) = self.number(node, "vm_area_struct", "vm_start") else {
+                continue;
+            };
+            let Ok(end) = self.number(node, "vm_area_struct", "vm_end") else {
+                continue;
+            };
+            if start >= end {
+                continue;
+            }
+            let flags = self.number(node, "vm_area_struct", "vm_flags").unwrap_or(0);
+            let perm = permissions(flags);
+            let file = self.number(node, "vm_area_struct", "vm_file").unwrap_or(0);
+            let path = if file == 0 {
+                if let (Some(sb), Some(b)) = (start_brk, brk)
+                    && sb != 0
+                    && b != 0
+                    && start <= b
+                    && end >= sb
+                {
+                    String::from("[heap]")
+                } else if let Some(ss) = start_stack
+                    && ss != 0
+                    && start <= ss
+                    && end >= ss
+                {
+                    String::from("[stack]")
+                } else if let Some(v) = vdso
+                    && v != 0
+                    && start == v
+                {
+                    String::from("[vdso]")
+                } else {
+                    String::from("[anonymous]")
+                }
+            } else {
+                match root.map_or_else(
+                    || self.file_path(task, file, job),
+                    |r| self.file_path_from(r, file, job),
+                ) {
+                    Ok(p) if !p.is_empty() => p,
+                    _ => {
+                        job.check()?;
+                        String::from("[file]")
+                    }
+                }
+            };
+            out.push((start, end, perm, path));
+        }
+        Ok(out)
+    }
     pub(super) fn maps(
         &self,
         task: u64,

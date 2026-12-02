@@ -6,6 +6,16 @@ pub(super) struct VadLayout {
     fast_ref: bool,
     mask: u64,
 }
+#[derive(Clone, Debug)]
+pub(crate) struct VadRegion {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) rwx: String,
+    pub(crate) protection: String,
+    pub(crate) private: bool,
+    pub(crate) path: String,
+}
+
 #[derive(Default)]
 pub(super) struct Vad {
     pub address: u64,
@@ -633,6 +643,36 @@ impl Windows<'_> {
     }
     pub(super) fn vads(&self, p: &Process, job: &Job) -> Result<Vec<Vad>> {
         self.vads_partial(p, job, None)
+    }
+    /// Collect one process's VAD ranges for inspector region annotation.
+    pub(crate) fn inspect_process_vads(&self, p: &Process, job: &Job) -> Result<Vec<VadRegion>> {
+        let Ok(vads) = self.vads_partial(p, job, None) else {
+            job.check()?;
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(vads.len().min(65_536));
+        for v in vads.into_iter().take(65_536) {
+            job.check()?;
+            if v.start < v.end {
+                let rwx = match v.protection & 7 {
+                    1 => "r--",
+                    2 => "--x",
+                    3 => "r-x",
+                    4 | 5 => "rw-",
+                    6 | 7 => "rwx",
+                    _ => "---",
+                };
+                out.push(VadRegion {
+                    start: v.start,
+                    end: v.end,
+                    rwx: rwx.to_owned(),
+                    protection: protection(v.protection),
+                    private: v.private,
+                    path: v.path,
+                });
+            }
+        }
+        Ok(out)
     }
     pub(super) fn vads_partial(
         &self,
