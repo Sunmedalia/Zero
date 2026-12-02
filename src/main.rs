@@ -244,31 +244,44 @@ enum Command {
         #[command(subcommand)]
         action: YaraAction,
     },
-    /// Generate and save exact Linux symbols from debug ELF/config or official packages.
+    /// Generate and save exact Linux symbols from debug ELF/config, official packages, or debuginfod.
     SymbolsGenerate {
         #[arg(long)]
         image: PathBuf,
-        #[arg(long, requires = "config", conflicts_with_all = ["kali", "auto"])]
+        #[arg(long, conflicts_with_all = ["kali", "auto", "debuginfod", "from_image"])]
         elf: Option<PathBuf>,
-        #[arg(long, requires = "elf")]
+        #[arg(long, conflicts_with_all = ["kali", "auto", "from_image"])]
         config: Option<PathBuf>,
         #[arg(long)]
         tool: Option<PathBuf>,
-        #[arg(long, conflicts_with = "elf")]
+        #[arg(long, conflicts_with_all = ["elf", "debuginfod"])]
         kali: bool,
         /// Discover matching Ubuntu / Debian / Kali debug packages.
-        #[arg(long, conflicts_with_all = ["elf", "config", "kali"])]
+        #[arg(long, conflicts_with_all = ["elf", "config", "kali", "debuginfod"])]
         auto: bool,
         /// Select a package candidate by its one-based index when discovery is ambiguous.
-        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali"])]
+        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali", "debuginfod"])]
         candidate: Option<usize>,
         /// Refresh official package indexes instead of using a fresh cached copy.
-        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali"])]
+        #[arg(long, requires = "auto", conflicts_with_all = ["elf", "config", "kali", "debuginfod"])]
         refresh: bool,
+        /// Fetch exact debuginfo by kernel GNU Build ID via configured HTTPS debuginfod servers
+        /// (--debuginfod-url or DEBUGINFOD_URLS env var).
+        #[arg(long, conflicts_with_all = ["elf", "kali", "auto", "from_image"])]
+        debuginfod: bool,
+        /// Explicit HTTPS debuginfod server URL (repeatable; overrides DEBUGINFOD_URLS).
+        #[arg(long = "debuginfod-url", requires = "debuginfod")]
+        debuginfod_urls: Vec<String>,
+        /// Explicit lowercase/uppercase hex GNU Build ID for --debuginfod (defaults to image extraction).
+        #[arg(long = "build-id", requires = "debuginfod")]
+        build_id: Option<String>,
+        /// Experimental converter selector for local --elf or --debuginfod (default: dwarf2json).
+        #[arg(long, value_enum, conflicts_with_all = ["from_image", "auto", "kali"])]
+        converter: Option<zero_tui::prepare::IsfConverter>,
         /// Derive symbols from the image itself: embedded BTF types and kallsyms addresses
         /// (x86_64, CONFIG_DEBUG_INFO_BTF + CONFIG_KALLSYMS_ALL); when unavailable,
         /// validate and reuse an exact local ISF. No network or tools.
-        #[arg(long, conflicts_with_all = ["elf", "config", "kali", "auto", "tool"])]
+        #[arg(long, conflicts_with_all = ["elf", "config", "kali", "auto", "tool", "debuginfod", "converter"])]
         from_image: bool,
     },
     /// Identify kernel banners and exact repository download links.
@@ -772,6 +785,10 @@ fn main() -> Result<()> {
         auto,
         candidate,
         refresh,
+        debuginfod,
+        debuginfod_urls,
+        build_id,
+        converter,
         from_image,
     }) = &cli.command
     {
@@ -780,6 +797,11 @@ fn main() -> Result<()> {
             "离线模式不能强制刷新官方索引"
         );
         anyhow::ensure!(*candidate != Some(0), "候选序号从 1 开始");
+        let selected_converter = converter.unwrap_or_default();
+        anyhow::ensure!(
+            !(selected_converter == zero_tui::prepare::IsfConverter::NativeDwarf && tool.is_some()),
+            "--converter native-dwarf 不使用外部 --tool"
+        );
         let job = Job::new(|s| eprintln!("{s}"));
         let mut session = linux::Session::default();
         let image = session.prepare_image(image, &cache, &job)?;
@@ -795,6 +817,13 @@ fn main() -> Result<()> {
         };
         let input = if *from_image {
             zero_tui::prepare::GenerationInput::Image
+        } else if *debuginfod {
+            zero_tui::prepare::GenerationInput::Debuginfod {
+                build_id: build_id.clone(),
+                urls: debuginfod_urls.clone(),
+                config: config.clone(),
+                converter: selected_converter,
+            }
         } else if *auto {
             zero_tui::prepare::GenerationInput::Auto {
                 candidate: *candidate,
@@ -803,18 +832,33 @@ fn main() -> Result<()> {
         } else if *kali {
             zero_tui::prepare::GenerationInput::Kali
         } else {
-            zero_tui::prepare::GenerationInput::Local {
-                elf: elf.clone().ok_or_else(|| {
-                    anyhow::anyhow!("需要 --elf / --config、--auto、--kali 或 --from-image")
-                })?,
-                config: config.clone().ok_or_else(|| {
-                    anyhow::anyhow!("需要 --elf / --config、--auto、--kali 或 --from-image")
-                })?,
-                tool: tool.clone().unwrap_or_else(|| {
-                    cache
-                        .join("symbols/build/dwarf2json")
-                        .join(format!("dwarf2json{}", std::env::consts::EXE_SUFFIX))
-                }),
+            let elf = elf.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "需要 --elf / --config、--debuginfod、--auto、--kali 或 --from-image"
+                )
+            })?;
+            match selected_converter {
+                zero_tui::prepare::IsfConverter::Dwarf2json => {
+                    zero_tui::prepare::GenerationInput::Local {
+                        elf,
+                        config: config.clone().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "需要 --elf / --config、--debuginfod、--auto、--kali 或 --from-image"
+                            )
+                        })?,
+                        tool: tool.clone().unwrap_or_else(|| {
+                            cache
+                                .join("symbols/build/dwarf2json")
+                                .join(format!("dwarf2json{}", std::env::consts::EXE_SUFFIX))
+                        }),
+                    }
+                }
+                zero_tui::prepare::IsfConverter::NativeDwarf => {
+                    zero_tui::prepare::GenerationInput::LocalNative {
+                        elf,
+                        config: config.clone(),
+                    }
+                }
             }
         };
         let path = service.run(input)?;
@@ -1440,5 +1484,120 @@ mod cli_tests {
             .unwrap();
             assert!(matches!(cli.command, Some(Command::Dump { mode: m, .. }) if m == expected));
         }
+    }
+    #[test]
+    fn debuginfod_converter_and_callstack_alias_cli_contracts() {
+        let cli = Cli::try_parse_from([
+            "zero",
+            "symbols-generate",
+            "--image",
+            "mem.raw",
+            "--debuginfod",
+            "--debuginfod-url",
+            "https://debuginfod.elfutils.org",
+            "--debuginfod-url",
+            "https://debuginfod.ubuntu.com",
+            "--build-id",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--converter",
+            "native-dwarf",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::SymbolsGenerate {
+                debuginfod: true,
+                debuginfod_urls,
+                build_id: Some(_),
+                converter: Some(zero_tui::prepare::IsfConverter::NativeDwarf),
+                ..
+            }) if debuginfod_urls.len() == 2
+        ));
+
+        let local_native = Cli::try_parse_from([
+            "zero",
+            "symbols-generate",
+            "--image",
+            "mem.raw",
+            "--elf",
+            "vmlinux.debug",
+            "--converter",
+            "native-dwarf",
+        ])
+        .unwrap();
+        assert!(matches!(
+            local_native.command,
+            Some(Command::SymbolsGenerate {
+                elf: Some(_),
+                converter: Some(zero_tui::prepare::IsfConverter::NativeDwarf),
+                ..
+            })
+        ));
+
+        for invalid in [
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--debuginfod-url",
+                "https://debuginfod.elfutils.org",
+            ][..],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--build-id",
+                "0123456789abcdef",
+            ],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--debuginfod",
+                "--elf",
+                "vmlinux",
+            ],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--debuginfod",
+                "--auto",
+            ],
+            &[
+                "zero",
+                "symbols-generate",
+                "--image",
+                "m.raw",
+                "--from-image",
+                "--converter",
+                "native-dwarf",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+        }
+
+        let callstack = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "mem.raw",
+            "--plugin",
+            "linux.callstack",
+            "--output",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            callstack.command,
+            Some(Command::Analyze {
+                plugin: zero_tui::linux::Plugin::PsCallStack,
+                ..
+            })
+        ));
     }
 }

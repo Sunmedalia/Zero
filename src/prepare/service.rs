@@ -13,6 +13,18 @@ pub enum GenerationInput {
         config: PathBuf,
         tool: PathBuf,
     },
+    /// Experimental pure-Rust DWARF -> ISF conversion from a local debug ELF.
+    LocalNative {
+        elf: PathBuf,
+        config: Option<PathBuf>,
+    },
+    /// Fetch exact debuginfo by GNU Build ID via configured HTTPS debuginfod servers.
+    Debuginfod {
+        build_id: Option<String>,
+        urls: Vec<String>,
+        config: Option<PathBuf>,
+        converter: IsfConverter,
+    },
     /// Types from the image's embedded BTF, addresses from its kallsyms.
     Image,
 }
@@ -125,6 +137,31 @@ impl Generation<'_> {
             GenerationInput::Local { elf, config, tool } => {
                 generate(&elf, &config, &tool, self.image, self.cache, self.job)?
             }
+            GenerationInput::LocalNative { elf, config } => generate_with_converter(
+                &elf,
+                config.as_deref(),
+                None,
+                IsfConverter::NativeDwarf,
+                self.image,
+                self.cache,
+                self.job,
+            )?,
+            GenerationInput::Debuginfod {
+                build_id,
+                urls,
+                config,
+                converter,
+            } => prepare_debuginfod(
+                build_id.as_deref(),
+                &urls,
+                config.as_deref(),
+                self.tool,
+                converter,
+                self.image,
+                self.cache,
+                self.network,
+                self.job,
+            )?,
             GenerationInput::Image => {
                 match from_image::generate(self.image, self.cache, self.job) {
                     Ok(path) => path,

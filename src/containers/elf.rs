@@ -19,6 +19,7 @@ const EI_DATA_LSB: u8 = 1;
 const ET_CORE: u16 = 4;
 const PT_LOAD: u32 = 1;
 const PT_NOTE: u32 = 4;
+const NT_GNU_BUILD_ID: u32 = 3;
 const PN_XNUM: u16 = 0xffff;
 const MAX_PHDRS: usize = 65_536;
 const MAX_NOTE_BYTES: usize = 16 * 1024 * 1024;
@@ -292,6 +293,19 @@ fn parse_notes(bytes: &[u8], e_machine: u16, metadata: &mut VmMetadata, has_qemu
                 .to_owned();
             if !text.is_empty() && metadata.vmcoreinfo.is_none() {
                 metadata.vmcoreinfo = Some(text);
+            }
+        } else if name == "GNU"
+            && n_type == NT_GNU_BUILD_ID
+            && (4..=64).contains(&desc.len())
+            && metadata.gnu_build_ids.len() < 16
+        {
+            let mut hex = String::with_capacity(desc.len() * 2);
+            for byte in desc {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            if !metadata.gnu_build_ids.contains(&hex) {
+                metadata.gnu_build_ids.push(hex);
             }
         } else if !name.is_empty() && metadata.notes.len() < 32 {
             let label = format!("{name} (type={n_type})");

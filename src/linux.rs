@@ -41,6 +41,7 @@ mod modules;
 mod mountinfo;
 mod net;
 mod netdev;
+mod orc;
 mod pagecache;
 mod process;
 mod psaux;

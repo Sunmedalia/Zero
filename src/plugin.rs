@@ -238,6 +238,7 @@ pub enum Plugin {
     #[value(
         name = "linux.pscallstack",
         alias = "linux.pscallstack.PsCallStack",
+        alias = "linux.callstack",
         alias = "pscallstack"
     )]
     PsCallStack,

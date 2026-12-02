@@ -1,0 +1,506 @@
+//! Optional elfutils `debuginfod` client (`/buildid/<hex>/debuginfo`).
+//!
+//! Strictly routes every transfer through `crate::symbols::http` (native rustls
+//! HTTPS-only, hard size cap, immediate `Job` cancellation) and enforces `--offline`.
+//! Never contacts any server unless explicitly invoked with configured HTTPS URLs
+//! (CLI `--debuginfod-url` or `DEBUGINFOD_URLS` allowlist). Every downloaded ELF
+//! has its `.note.gnu.build-id` verified against the requested Build ID before caching.
+
+use super::{build_id, stages};
+use crate::{
+    Job,
+    image::digest_reader,
+    store,
+    symbols::{http, is_not_found},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Upper bound for a single kernel debuginfo ELF downloaded via debuginfod.
+pub const MAX_DEBUGINFO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_SERVERS: usize = 16;
+
+/// Well-known official Linux distribution HTTPS debuginfod endpoints (reference only;
+/// never contacted unless explicitly configured by the user).
+pub const OFFICIAL_SERVERS: &[&str] = &[
+    "https://debuginfod.elfutils.org",
+    "https://debuginfod.debian.net",
+    "https://debuginfod.ubuntu.com",
+    "https://debuginfod.fedoraproject.org",
+    "https://debuginfod.archlinux.org",
+    "https://debuginfod.opensuse.org",
+    "https://debuginfod.centos.org",
+    "https://debuginfod.kali.org",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebuginfodArtifact {
+    pub path: PathBuf,
+    pub build_id: String,
+    pub sha256: String,
+    pub url: Option<String>,
+    pub cached: bool,
+}
+
+/// Validate a single debuginfod server base URL under strict HTTPS-only policy.
+pub fn validate_server_url(raw: &str) -> Result<String> {
+    validate_server_url_inner(raw, true)
+}
+
+fn validate_server_url_inner(raw: &str, https_only: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "debuginfod 服务器 URL 不能为空");
+    ensure!(
+        !trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+        "debuginfod 服务器 URL 包含非法空白或控制字符"
+    );
+    let rest = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if !https_only && let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else {
+        bail!("debuginfod 仅允许 HTTPS 服务器 URL（已拒绝: {trimmed}）");
+    };
+    ensure!(
+        !rest.contains(['?', '#', '@']),
+        "debuginfod 服务器 URL 不允许携带凭据、查询参数或片段: {trimmed}"
+    );
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    ensure!(!authority.is_empty(), "debuginfod 服务器 URL 缺少主机名");
+    let valid_authority = authority
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    ensure!(valid_authority, "debuginfod 服务器主机名无效: {authority}");
+    if !path.is_empty() {
+        for segment in path.split('/') {
+            ensure!(
+                segment != ".." && segment != ".",
+                "debuginfod 服务器 URL 不允许包含相对路径段: {trimmed}"
+            );
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// Resolve and validate debuginfod servers from explicit CLI URLs or `DEBUGINFOD_URLS`.
+///
+/// Explicit URLs take precedence when non-empty. Otherwise `env_urls` (space-separated
+/// per the elfutils specification) is parsed. Returns an empty `Vec` if neither is set.
+pub fn parse_server_urls(explicit: &[String], env_urls: Option<&str>) -> Result<Vec<String>> {
+    parse_server_urls_inner(explicit, env_urls, true)
+}
+
+fn parse_server_urls_inner(
+    explicit: &[String],
+    env_urls: Option<&str>,
+    https_only: bool,
+) -> Result<Vec<String>> {
+    let raw_entries: Vec<&str> = if !explicit.is_empty() {
+        explicit
+            .iter()
+            .flat_map(|item| item.split_ascii_whitespace())
+            .collect()
+    } else if let Some(env_value) = env_urls {
+        env_value.split_ascii_whitespace().collect()
+    } else {
+        Vec::new()
+    };
+    let mut servers = Vec::new();
+    for entry in raw_entries {
+        ensure!(
+            servers.len() < MAX_SERVERS,
+            "debuginfod 服务器列表超过 {MAX_SERVERS} 个上限"
+        );
+        let validated = validate_server_url_inner(entry, https_only)?;
+        if !servers.contains(&validated) {
+            servers.push(validated);
+        }
+    }
+    Ok(servers)
+}
+
+/// Read configured servers from explicit arguments or the process `DEBUGINFOD_URLS` env var.
+pub fn configured_servers(explicit: &[String]) -> Result<Vec<String>> {
+    let env_value = std::env::var("DEBUGINFOD_URLS").ok();
+    parse_server_urls(explicit, env_value.as_deref())
+}
+
+pub fn debuginfo_endpoint(server_base: &str, build_id: &str) -> Result<String> {
+    let base = validate_server_url(server_base)?;
+    let id = build_id::normalize_build_id(build_id)?;
+    Ok(format!("{base}/buildid/{id}/debuginfo"))
+}
+
+pub fn is_official_server(server_base: &str) -> bool {
+    let normalized = server_base.trim().trim_end_matches('/');
+    OFFICIAL_SERVERS
+        .iter()
+        .any(|official| normalized.eq_ignore_ascii_case(official))
+}
+
+fn verify_elf_matches_build_id(path: &Path, expected_build_id: &str) -> Result<()> {
+    let actual = build_id::extract_from_elf_file(path)?.with_context(|| {
+        format!("下载的 debuginfo 缺少 .note.gnu.build-id（期望 {expected_build_id}）")
+    })?;
+    ensure!(
+        actual == expected_build_id,
+        "debuginfo GNU Build ID 不匹配：期望 {expected_build_id}，实际 {actual}"
+    );
+    Ok(())
+}
+
+/// Fetch (or reuse from cache) the exact debuginfo ELF for `build_id`.
+///
+/// Strictly enforces HTTPS-only URLs, `--offline` (`network == false`), hard size
+/// limits, `Job` cancellation, and post-download GNU Build ID verification.
+pub fn fetch_debuginfo(
+    build_id: &str,
+    servers: &[String],
+    cache: &Path,
+    network: bool,
+    job: &Job,
+) -> Result<DebuginfodArtifact> {
+    let validated_servers = parse_server_urls_inner(servers, None, true)?;
+    fetch_debuginfo_inner(
+        build_id,
+        &validated_servers,
+        cache,
+        network,
+        MAX_DEBUGINFO_BYTES,
+        true,
+        job,
+    )
+}
+
+fn fetch_debuginfo_inner(
+    raw_build_id: &str,
+    servers: &[String],
+    cache: &Path,
+    network: bool,
+    limit: u64,
+    https_only: bool,
+    job: &Job,
+) -> Result<DebuginfodArtifact> {
+    job.check()?;
+    let id = build_id::normalize_build_id(raw_build_id)?;
+    let _cache_lock = crate::cache::lock(cache, false)?;
+    let root = cache.join("symbols/build/debuginfod").join(&id);
+    let _artifact_lock = stages::artifact_lock(
+        &root.join("download.lock"),
+        "相同 Build ID 的 debuginfod 符号正在下载",
+        job,
+    )?;
+    let target = root.join("debuginfo");
+    let sidecar = root.join("source.json");
+
+    if target.is_file() {
+        match verify_elf_matches_build_id(&target, &id) {
+            Ok(()) => {
+                let sha256 = digest_reader(File::open(&target)?, job)?;
+                let url = stages::read_json(&sidecar)
+                    .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned));
+                job.report(format!("复用已验证的 debuginfod 本地缓存: {id}"));
+                return Ok(DebuginfodArtifact {
+                    path: target,
+                    build_id: id,
+                    sha256,
+                    url,
+                    cached: true,
+                });
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&target);
+                let _ = fs::remove_file(&sidecar);
+                if !network {
+                    return Err(error.context(format!(
+                        "本地 debuginfod 缓存校验失败且处于离线模式（Build ID {id}）"
+                    )));
+                }
+                job.report(format!(
+                    "本地 debuginfod 缓存损坏，已清理并重新拉取: {error:#}"
+                ));
+            }
+        }
+    }
+
+    ensure!(
+        network,
+        "离线模式且本地缺少 Build ID {id} 的 debuginfod 缓存；请取消 --offline 或提前拉取符号"
+    );
+    ensure!(
+        !servers.is_empty(),
+        "未配置 debuginfod 服务器；请通过 --debuginfod-url 指定 HTTPS 地址，或设置 DEBUGINFOD_URLS 环境变量白名单（如 {}）",
+        OFFICIAL_SERVERS.join(" ")
+    );
+
+    fs::create_dir_all(&root)?;
+    let mut errors = Vec::new();
+    for server in servers {
+        job.check()?;
+        let base = validate_server_url_inner(server, https_only)?;
+        let url = format!("{base}/buildid/{id}/debuginfo");
+        job.report(format!("通过 debuginfod 拉取精确符号: {url}"));
+        let temporary = tempfile::NamedTempFile::new_in(&root)?;
+        let download_result = http::download(
+            http::Request {
+                url: &url,
+                range: None,
+                limit,
+                timeout: Duration::from_secs(1800),
+                https_only,
+            },
+            temporary.reopen()?,
+            job,
+        );
+        match download_result {
+            Ok(_) => {
+                job.check()?;
+                if let Err(error) = verify_elf_matches_build_id(temporary.path(), &id) {
+                    errors.push(format!("{url}: {error:#}"));
+                    continue;
+                }
+                let sha256 = digest_reader(File::open(temporary.path())?, job)?;
+                temporary.as_file().sync_all()?;
+                temporary.persist(&target).map_err(|e| e.error)?;
+                let provenance = json!({
+                    "source": "debuginfod",
+                    "build_id": id,
+                    "server": base,
+                    "url": url,
+                    "official_server": is_official_server(&base),
+                    "debuginfo_sha256": sha256,
+                });
+                store::atomic_write(&sidecar, &serde_json::to_vec_pretty(&provenance)?)?;
+                job.report(format!("已通过 debuginfod 获取并验证 Build ID {id}"));
+                return Ok(DebuginfodArtifact {
+                    path: target,
+                    build_id: id,
+                    sha256,
+                    url: Some(url),
+                    cached: false,
+                });
+            }
+            Err(error) => {
+                job.check()?;
+                if is_not_found(&error) {
+                    errors.push(format!("{url}: HTTP 404 未收录此 Build ID"));
+                } else {
+                    errors.push(format!("{url}: {error:#}"));
+                }
+            }
+        }
+    }
+
+    bail!(
+        "所有配置的 debuginfod 服务器均未返回 Build ID {id} 的有效调试符号：{}",
+        errors.join("；")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::atomic::Ordering,
+        thread,
+    };
+
+    fn synthetic_elf_with_build_id(raw_id: &[u8]) -> Vec<u8> {
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes());
+        note.extend_from_slice(&(raw_id.len() as u32).to_le_bytes());
+        note.extend_from_slice(&3u32.to_le_bytes());
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(raw_id);
+        while !note.len().is_multiple_of(4) {
+            note.push(0);
+        }
+        let mut elf = vec![0u8; 512];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        // PT_NOTE
+        elf[64..68].copy_from_slice(&4u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&256u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        elf[112..120].copy_from_slice(&4u64.to_le_bytes());
+        elf[256..256 + note.len()].copy_from_slice(&note);
+        elf
+    }
+
+    fn serve(responses: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let mut heads = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 2 && !head.ends_with("\r\n\r\n") {}
+                heads.push(head);
+                let _ = stream.write_all(&response);
+            }
+            heads
+        });
+        (url, handle)
+    }
+
+    fn reply(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn url_validation_enforces_https_only_and_rejects_unsafe_forms() {
+        assert_eq!(
+            validate_server_url("https://debuginfod.debian.net/").unwrap(),
+            "https://debuginfod.debian.net"
+        );
+        assert!(is_official_server("https://debuginfod.fedoraproject.org/"));
+        assert!(!is_official_server("https://custom.internal.example"));
+        for bad in [
+            "http://debuginfod.debian.net",
+            "file:///etc/passwd",
+            "https://user:pass@debuginfod.debian.net",
+            "https://debuginfod.debian.net?q=1",
+            "https://debuginfod.debian.net#frag",
+            "https://debuginfod.debian.net/../escape",
+            "",
+        ] {
+            assert!(validate_server_url(bad).is_err(), "should reject: {bad}");
+        }
+        let parsed = parse_server_urls(
+            &[],
+            Some("https://debuginfod.debian.net/ https://debuginfod.ubuntu.com https://debuginfod.debian.net"),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "https://debuginfod.debian.net",
+                "https://debuginfod.ubuntu.com"
+            ]
+        );
+    }
+
+    #[test]
+    fn production_fetch_rejects_plain_http_and_offline_before_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0102030405060708090a0b0c0d0e0f1011121314";
+        let err = fetch_debuginfo(
+            id,
+            &["http://127.0.0.1:9".into()],
+            dir.path(),
+            true,
+            &Job::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("HTTPS"), "{err:#}");
+
+        let err = fetch_debuginfo(
+            id,
+            &["https://debuginfod.debian.net".into()],
+            dir.path(),
+            false,
+            &Job::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("离线模式"), "{err:#}");
+    }
+
+    #[test]
+    fn fetches_verifies_build_id_caches_and_falls_back_after_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_id: [u8; 20] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+        ];
+        let hex_id = "0102030405060708090a0b0c0d0e0f1011121314";
+        let elf = synthetic_elf_with_build_id(&raw_id);
+        let wrong_elf = synthetic_elf_with_build_id(&[0xff; 20]);
+
+        let (s1, h1) = serve(vec![reply("404 Not Found", b"missing")]);
+        let (s2, h2) = serve(vec![reply("200 OK", &wrong_elf)]);
+        let (s3, h3) = serve(vec![reply("200 OK", &elf)]);
+
+        let fetched = fetch_debuginfo_inner(
+            hex_id,
+            &[s1, s2, s3],
+            dir.path(),
+            true,
+            1024 * 1024,
+            false,
+            &Job::default(),
+        )
+        .unwrap();
+        assert!(!fetched.cached);
+        assert_eq!(fetched.build_id, hex_id);
+        assert_eq!(fs::read(&fetched.path).unwrap(), elf);
+
+        let r1 = h1.join().unwrap();
+        let _ = h2.join().unwrap();
+        let r3 = h3.join().unwrap();
+        assert!(r1[0].starts_with(&format!("GET /buildid/{hex_id}/debuginfo HTTP/1.1")));
+        assert!(r3[0].starts_with(&format!("GET /buildid/{hex_id}/debuginfo HTTP/1.1")));
+
+        // Cached artifact is reused even in offline mode with zero server list.
+        let reused = fetch_debuginfo(hex_id, &[], dir.path(), false, &Job::default()).unwrap();
+        assert!(reused.cached);
+        assert_eq!(reused.path, fetched.path);
+        assert_eq!(reused.sha256, fetched.sha256);
+    }
+
+    #[test]
+    fn enforces_size_limit_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_id = [0x42u8; 20];
+        let hex_id = "42".repeat(20);
+        let elf = synthetic_elf_with_build_id(&raw_id);
+        let (s1, h1) = serve(vec![reply("200 OK", &elf)]);
+        let err = fetch_debuginfo_inner(
+            &hex_id,
+            &[s1],
+            dir.path(),
+            true,
+            128,
+            false,
+            &Job::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("大小限制"), "{err:#}");
+        h1.join().unwrap();
+
+        let job = Job::default();
+        job.cancel.store(true, Ordering::Relaxed);
+        let err = fetch_debuginfo(
+            &hex_id,
+            &["https://debuginfod.debian.net".into()],
+            dir.path(),
+            true,
+            &job,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+    }
+}

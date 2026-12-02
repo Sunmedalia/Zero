@@ -563,7 +563,7 @@ catalog! {
         "按字节正则扫描进程全部虚拟内存区域",
         ["PID", "Process", "Offset", "Text", "Hex"], [8, 18, 18, 40, 0];
     PsCallStack, "linux.pscallstack", "pscallstack", Process,
-        "逐字扫描保存的内核栈，并查询运行时符号；不等同帧展开",
+        "优先使用 x86_64 ORC 表精确展开内核调用栈；缺少 ORC 表或符号时回退逐字栈扫描并标注来源",
         ["TID", "Comm", "Position", "Address", "Value", "Name", "Type", "Module"], [8, 18, 10, 18, 18, 32, 6, 16];
     Fbdev, "linux.fbdev", "fbdev", System,
         "列举 fbdev framebuffer；可显式导出 PNG 或原始像素",

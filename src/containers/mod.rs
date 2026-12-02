@@ -37,6 +37,9 @@ pub struct VmMetadata {
     pub vcpus: Vec<VcpuState>,
     pub companion_path: Option<PathBuf>,
     pub vmcoreinfo: Option<String>,
+    /// GNU Build IDs (lowercase hex) parsed from ELF `PT_NOTE` (`NT_GNU_BUILD_ID`).
+    #[serde(default)]
+    pub gnu_build_ids: Vec<String>,
     pub notes: Vec<String>,
 }
 
