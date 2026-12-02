@@ -135,7 +135,23 @@ fn process_fields_filter_and_damaged_list() {
             &Job::default(),
         )
         .unwrap();
+    // pstree 筛选 PID 8 时保留完整祖先血缘（PID 4 + PID 8），并输出 13 列（含 Audit/Cmd/Path）。
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(r.rows[0].len(), 13);
+    assert_eq!(r.rows[0][0], "4");
+    assert_eq!(r.rows[1][0], "8");
+    let r = engine
+        .run(
+            Plugin::WinPslist,
+            &Options {
+                pids: vec![8],
+                ..Default::default()
+            },
+            &Job::default(),
+        )
+        .unwrap();
     assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][0], "8");
     put(&mut b, 0xa018, K + 0x400);
     let damaged = image(&b);
     let engine = Windows {

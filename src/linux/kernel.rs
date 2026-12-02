@@ -614,6 +614,116 @@ impl Linux<'_> {
         symbols.sort_unstable();
         Ok(CodeMap { ranges, symbols })
     }
+    fn syscall_table_count(
+        &self,
+        table_name: &str,
+        table: u64,
+        width: u64,
+        code: &CodeMap<'_>,
+        r: &mut Results,
+    ) -> Result<u64> {
+        let exact = self.isf.data.key("metadata")["zero"].key("symbol_sizes")[table_name]
+            .as_u64()
+            .or_else(|| {
+                self.isf.data.key("symbols")[table_name].key("type")["count"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .and_then(|n| n.checked_mul(width))
+            });
+        if let Some(size) = exact {
+            ensure!(
+                size > 0 && size % width == 0 && size / width <= 4096,
+                "{table_name} 长度无效"
+            );
+            return Ok(size / width);
+        }
+        // Fallback 1: distance to the immediately following symbol in sorted ISF address order.
+        let next_idx = code.symbols.partition_point(|(addr, _)| *addr <= table);
+        if let Some(&(next_addr, next_name)) = code.symbols.get(next_idx)
+            && next_addr > table
+        {
+            let delta = next_addr - table;
+            let entries = delta / width;
+            if delta.is_multiple_of(width) && (1..=1024).contains(&entries) {
+                partial(
+                    r,
+                    table_name,
+                    anyhow::anyhow!(
+                        "ISF 缺少 {table_name} 精确长度，按下一符号 {next_name} 间距推断 {entries} 项"
+                    ),
+                );
+                return Ok(entries);
+            }
+        }
+        // Fallback 2 (x86_64): bounded Capstone disassembly of syscall entry for `cmp reg, NR_syscalls`.
+        if !self.arm64()
+            && let Some(entries) = self.syscall_count_from_disasm(table_name, width)
+        {
+            partial(
+                r,
+                table_name,
+                anyhow::anyhow!(
+                    "ISF 缺少 {table_name} 精确长度，按入口反汇编上界推断 {entries} 项"
+                ),
+            );
+            return Ok(entries);
+        }
+        bail!("不支持: ISF 缺少准确的 {table_name} 长度；请从调试 ELF 生成符号")
+    }
+
+    fn syscall_count_from_disasm(&self, table_name: &str, width: u64) -> Option<u64> {
+        use capstone::prelude::*;
+        let candidates: &[&str] = if table_name == "ia32_sys_call_table" || width == 4 {
+            &["do_int80_syscall_32", "sysenter_do_call", "ia32_syscall"]
+        } else {
+            &["do_syscall_64", "system_call_fastpath", "entry_SYSCALL_64"]
+        };
+        let mode = if width == 4 {
+            capstone::arch::x86::ArchMode::Mode32
+        } else {
+            capstone::arch::x86::ArchMode::Mode64
+        };
+        let cs = Capstone::new().x86().mode(mode).build().ok()?;
+        let mut buf = [0u8; 128];
+        for &sym in candidates {
+            let Ok(addr) = self.isf.address(sym) else {
+                continue;
+            };
+            if self.vm.read(addr, &mut buf).is_err() {
+                continue;
+            }
+            let Ok(insns) = cs.disasm_all(&buf, addr) else {
+                continue;
+            };
+            for insn in insns.iter() {
+                if !insn
+                    .mnemonic()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("cmp"))
+                {
+                    continue;
+                }
+                let Some(imm_str) = insn.op_str().and_then(|ops| ops.split(',').nth(1)) else {
+                    continue;
+                };
+                let imm_str = imm_str.trim();
+                let parsed = if let Some(hex_str) = imm_str
+                    .strip_prefix("0x")
+                    .or_else(|| imm_str.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex_str, 16).ok()
+                } else {
+                    imm_str.parse::<u64>().ok()
+                };
+                if let Some(n) = parsed
+                    && (200..=1024).contains(&n)
+                {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn check_syscall(&self, r: &mut Results, job: &Job) -> Result<()> {
         let width = self.isf.data.key("base_types")["pointer"]
             .key("size")
@@ -624,43 +734,47 @@ impl Linux<'_> {
             .isf
             .address("sys_call_table")
             .context("不支持: 缺少 sys_call_table")?;
-        let size = self.isf.data.key("metadata")["zero"].key("symbol_sizes")["sys_call_table"]
-            .as_u64()
-            .or_else(|| {
-                self.isf.data.key("symbols")["sys_call_table"].key("type")["count"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .and_then(|n| n.checked_mul(width))
-            })
-            .context("不支持: ISF 缺少准确的 sys_call_table 长度；请从调试 ELF 生成符号")?;
-        ensure!(
-            size > 0 && size % width == 0 && size / width <= 4096,
-            "sys_call_table 长度无效"
-        );
         let code = self.code_map(job)?;
-        for i in 0..size / width {
-            job.check()?;
-            let read = (|| -> Result<Vec<String>> {
-                let address = add(
-                    table,
-                    i.checked_mul(width).context("sys_call_table 偏移溢出")?,
-                )?;
-                let target = self.vm.uint(address, usize::try_from(width)?)?;
-                let (symbol, owner, reason) = code.describe(target);
-                let mut byte = [0];
-                self.vm.read(target, &mut byte)?;
-                Ok(vec![
-                    "sys_call_table".into(),
-                    i.to_string(),
-                    hex(target),
-                    symbol,
-                    owner,
-                    reason.into(),
-                ])
-            })();
-            match read {
-                Ok(row) => r.rows.push(row),
-                Err(e) => partial(r, format!("sys_call_table[{i}]"), e),
+        let mut tables = vec![(
+            "sys_call_table",
+            table,
+            self.syscall_table_count("sys_call_table", table, width, &code, r)?,
+        )];
+        if width == 8
+            && !self.arm64()
+            && let Ok(ia32_table) = self.isf.address("ia32_sys_call_table")
+        {
+            match self.syscall_table_count("ia32_sys_call_table", ia32_table, width, &code, r) {
+                Ok(count) => tables.push(("ia32_sys_call_table", ia32_table, count)),
+                Err(e) => partial(r, "ia32_sys_call_table", e),
+            }
+        }
+        for (table_name, table_addr, count) in tables {
+            for i in 0..count {
+                job.check()?;
+                let read = (|| -> Result<Vec<String>> {
+                    let address = add(
+                        table_addr,
+                        i.checked_mul(width)
+                            .with_context(|| format!("{table_name} 偏移溢出"))?,
+                    )?;
+                    let target = self.vm.uint(address, usize::try_from(width)?)?;
+                    let (symbol, owner, reason) = code.describe(target);
+                    let mut byte = [0];
+                    self.vm.read(target, &mut byte)?;
+                    Ok(vec![
+                        table_name.into(),
+                        i.to_string(),
+                        hex(target),
+                        symbol,
+                        owner,
+                        reason.into(),
+                    ])
+                })();
+                match read {
+                    Ok(row) => r.rows.push(row),
+                    Err(e) => partial(r, format!("{table_name}[{i}]"), e),
+                }
             }
         }
         Ok(())

@@ -169,6 +169,37 @@ impl<'a> Memory<'a> {
         }
         Ok((table | (va & 4095), 12))
     }
+    /// Inspect the Intel hardware Dirty bit (bit 6) on the leaf PTE or large-page PDE.
+    /// Returns `(is_dirty, covered_span_bytes)`. ARM64 and non-present/transition PTEs
+    /// conservatively return `false` without fabricating hardware dirty state.
+    pub(super) fn is_dirty_span(&self, va: u64) -> Result<(bool, u64)> {
+        let geometry = self.paging()?;
+        if geometry.arch == Architecture::Arm64 {
+            return Ok((false, 4096 - (va & 4095)));
+        }
+        let va = geometry.translation_address(va);
+        ensure!(geometry.canonical(va), "Windows 非 canonical 地址");
+        let mut table = self.root & geometry.root_mask();
+        for (level, &shift) in geometry.shifts().iter().enumerate() {
+            let index = usize::try_from((va >> shift) & (geometry.entries(level) as u64 - 1))?;
+            let entry = self.captured_table_entry(geometry, table, index)?;
+            let span = (1u64 << shift) - (va & ((1u64 << shift) - 1));
+            if entry & 1 == 0 {
+                // Only hardware-present PTEs carry the x86/x64 hardware Dirty bit (bit 6);
+                // software/transition PTEs reuse bit 6 for protection flags.
+                return Ok((false, span));
+            }
+            if geometry.block(entry, shift) || shift == 12 {
+                return Ok((entry & (1 << 6) != 0, span));
+            }
+            table = entry & geometry.mask();
+        }
+        Ok((false, 4096 - (va & 4095)))
+    }
+    #[cfg(test)]
+    pub(super) fn is_dirty(&self, va: u64) -> Result<bool> {
+        self.is_dirty_span(va).map(|(dirty, _)| dirty)
+    }
     /// Conservative skip hint for a zero page-table entry in this read-only image.
     /// Nonzero software/prototype/pagefile PTEs, missing tables and captured-page
     /// holes produce no hint and still pass through the normal recovery reader.

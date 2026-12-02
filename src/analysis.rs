@@ -103,12 +103,22 @@ pub struct Options {
     pub files_only: bool,
     pub netns: Option<u64>,
     pub vma_addresses: Vec<u64>,
+    /// Physical addresses of `_FILE_OBJECT` structures for `windows.dumpfiles`.
+    pub phys_addresses: Vec<u64>,
     pub hexdump_size: Option<usize>,
     pub show_all_dirty_pages: bool,
     pub mntns: Option<u64>,
     pub mount_format: bool,
     pub file_types: Vec<String>,
     pub find: Option<String>,
+    /// Filter `linux.pagecache.files` / `linux.pagecache.recover_fs` to `tmpfs` superblocks only.
+    pub tmpfs_only: bool,
+    /// Package recovered files from `linux.pagecache.recover_fs` into an atomic `.tar.gz` archive.
+    pub archive: bool,
+    /// Filter source plugins executed by `windows.timeliner` / `linux.timeliner`.
+    pub plugin_filter: Vec<String>,
+    /// Retain partially corrupt/unlinked network candidates in `windows.netscan` / `windows.netstat`.
+    pub include_corrupt: bool,
     pub kallsyms: KallsymsOptions,
     pub hive: Option<u64>,
     pub key: String,
@@ -385,8 +395,19 @@ fn analyze_internal(
     );
     ensure!(
         options.vma_addresses.is_empty()
-            || matches!(request.plugin, Plugin::LinuxMaps | Plugin::WinVadinfo),
-        "vma_addresses / --address 仅支持 linux.proc.Maps / windows.vadinfo"
+            || matches!(
+                request.plugin,
+                Plugin::LinuxMaps | Plugin::WinVadinfo | Plugin::WinDumpfiles
+            ),
+        "vma_addresses / --address 仅支持 linux.proc.Maps / windows.vadinfo / windows.dumpfiles"
+    );
+    ensure!(
+        options.phys_addresses.len() <= 4096,
+        "物理地址列表超过 4096 项"
+    );
+    ensure!(
+        options.phys_addresses.is_empty() || request.plugin == Plugin::WinDumpfiles,
+        "phys_addresses / --physaddr 仅支持 windows.dumpfiles"
     );
     ensure!(
         (options.hexdump_size.is_none() && !options.show_all_dirty_pages)
@@ -421,6 +442,31 @@ fn analyze_internal(
         "find 仅支持 linux.pagecache.Files / InodePages / RecoverFs"
     );
     ensure!(
+        !options.tmpfs_only
+            || matches!(
+                request.plugin,
+                Plugin::LinuxPagecacheFiles | Plugin::LinuxPagecacheRecoverFs
+            ),
+        "tmpfs-only 仅支持 linux.pagecache.Files / linux.pagecache.RecoverFs"
+    );
+    ensure!(
+        !options.archive || request.plugin == Plugin::LinuxPagecacheRecoverFs,
+        "archive 仅支持 linux.pagecache.RecoverFs"
+    );
+    ensure!(
+        options.plugin_filter.is_empty()
+            || matches!(
+                request.plugin,
+                Plugin::WinTimeliner | Plugin::LinuxTimeliner
+            ),
+        "plugin-filter 仅支持 windows.timeliner / linux.timeliner"
+    );
+    ensure!(
+        !options.include_corrupt
+            || matches!(request.plugin, Plugin::WinNetscan | Plugin::WinNetstat),
+        "include-corrupt 仅支持 windows.netscan / windows.netstat"
+    );
+    ensure!(
         !options.plain_taints || request.plugin == Plugin::Modxview,
         "plain_taints 仅支持 linux.malware.modxview.Modxview"
     );
@@ -438,8 +484,11 @@ fn analyze_internal(
     );
     ensure!(
         (options.name_filter.is_none() && !options.ignore_case)
-            || matches!(request.plugin, Plugin::WinDlllist | Plugin::WinHivelist),
-        "name / ignore_case 仅支持 windows.dlllist / windows.hivelist"
+            || matches!(
+                request.plugin,
+                Plugin::WinDlllist | Plugin::WinHivelist | Plugin::WinDumpfiles
+            ),
+        "name / ignore_case 仅支持 windows.dlllist / windows.hivelist / windows.dumpfiles"
     );
     if let Some(dump) = dump {
         dump.validate(request.plugin)?;

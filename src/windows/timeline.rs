@@ -15,15 +15,50 @@ pub(super) fn filetime_utc(ticks: u64) -> String {
     crate::report::utc(((ticks - EPOCH_TICKS) / 10_000_000) as i64)
 }
 
+/// Parse either raw FILETIME ticks or a UTC timestamp string (`YYYY-MM-DD HH:MM:SS UTC` / ISO-8601)
+/// into FILETIME ticks, keeping only plausible timestamps in 1990-01-01..2100-01-01.
+pub(super) fn parse_windows_timestamp_ticks(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "N/A" || trimmed == "-" {
+        return None;
+    }
+    let ticks = trimmed.parse::<u64>().ok().or_else(|| {
+        let secs = crate::linux::timeliner::parse_iso_utc_seconds(trimmed)?;
+        let secs = u64::try_from(secs).ok()?;
+        EPOCH_TICKS.checked_add(secs.checked_mul(10_000_000)?)
+    })?;
+    // Carved records can hold garbage; keep 1990-01-01..2100-01-01.
+    (122_756_544_000_000_000..157_469_184_000_000_000)
+        .contains(&ticks)
+        .then_some(ticks)
+}
+
 /// (plugin, timestamp column, event label, description columns).
 const SOURCES: &[(Plugin, usize, &str, &[usize])] = &[
     (Plugin::WinPslist, 6, "Process created", &[0, 2]),
     (Plugin::WinPslist, 7, "Process exited", &[0, 2]),
+    (Plugin::WinPsscan, 6, "Scanned process created", &[0, 2]),
+    (Plugin::WinPsscan, 7, "Scanned process exited", &[0, 2]),
+    (Plugin::WinThrdscan, 6, "Thread created", &[2, 3, 8]),
+    (Plugin::WinThrdscan, 7, "Thread exited", &[2, 3, 8]),
+    (Plugin::WinDlllist, 7, "DLL loaded", &[0, 1, 4]),
+    (
+        Plugin::WinSessions,
+        3,
+        "Session process created",
+        &[0, 1, 2, 6],
+    ),
     (
         Plugin::WinNetscan,
         7,
         "Connection created",
         &[1, 2, 3, 5, 6],
+    ),
+    (
+        Plugin::WinNetstat,
+        9,
+        "Active connection created",
+        &[1, 2, 3, 4, 5, 7, 8],
     ),
     (Plugin::WinSymlinkscan, 4, "Symbolic link created", &[2, 3]),
     (Plugin::WinUserassist, 6, "UserAssist last run", &[2, 3]),
@@ -42,27 +77,78 @@ const SOURCES: &[(Plugin, usize, &str, &[usize])] = &[
     (Plugin::WinAmcache, 5, "Amcache entry written", &[0, 1]),
     (Plugin::WinMftscan, 6, "MFT $SI created", &[4, 1]),
     (Plugin::WinMftscan, 7, "MFT $SI modified", &[4, 1]),
+    (Plugin::WinMftscan, 8, "MFT $FN created", &[4, 1]),
+    (Plugin::WinMftscan, 9, "MFT $FN modified", &[4, 1]),
     (Plugin::WinUnloadedmodules, 3, "Driver unloaded", &[0, 1]),
     (Plugin::WinShimcache, 2, "Shimcache modified", &[1, 0]),
+    (Plugin::WinShimcacheMem, 1, "ShimcacheMem modified", &[5, 0]),
+    (Plugin::WinShimcacheMem, 2, "ShimcacheMem updated", &[5, 0]),
 ];
 
-impl Windows<'_> {
-    pub(super) fn timeliner(&self, job: &Job) -> Result<Results> {
-        self.timeliner_with_dump(None, job)
+fn resolve_plugin_filter(filters: &[String]) -> Result<Option<HashSet<Plugin>>> {
+    if filters.is_empty() {
+        return Ok(None);
     }
+    let mut supported: Vec<Plugin> = Vec::new();
+    for &(plugin, _, _, _) in SOURCES {
+        if !supported.contains(&plugin) {
+            supported.push(plugin);
+        }
+    }
+    let mut selected = HashSet::new();
+    for raw in filters {
+        let needle = raw.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let lower = needle.to_ascii_lowercase();
+        let found = supported.iter().copied().find(|p| {
+            let full = p.name().to_ascii_lowercase();
+            let label = p.descriptor().label.to_ascii_lowercase();
+            let short = full.strip_prefix("windows.").unwrap_or(&full);
+            let tail = full.rsplit('.').next().unwrap_or(&full);
+            lower == full || lower == label || lower == short || lower == tail
+        });
+        let Some(plugin) = found else {
+            let names = supported
+                .iter()
+                .map(|p| p.descriptor().label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("windows.timeliner --plugin-filter 包含不支持的源插件 {needle:?}；可选: {names}");
+        };
+        selected.insert(plugin);
+    }
+    Ok((!selected.is_empty()).then_some(selected))
+}
 
-    pub(super) fn timeliner_with_dump(
+impl Windows<'_> {
+    pub(super) fn timeliner_with_options(
         &self,
+        options: &Options,
         dump: Option<&DumpOptions>,
+        resources: Option<(&std::path::Path, bool)>,
         job: &Job,
     ) -> Result<Results> {
+        let selected = resolve_plugin_filter(&options.plugin_filter)?;
         let mut r = self.result(Plugin::WinTimeliner);
         let mut events = Vec::new();
         let mut cache: Vec<(Plugin, Results)> = Vec::new();
+        let default_opts = Options::default();
         for &(plugin, column, label, description) in SOURCES {
             job.check()?;
+            if let Some(allowed) = &selected
+                && !allowed.contains(&plugin)
+            {
+                continue;
+            }
             if !cache.iter().any(|(p, _)| *p == plugin) {
-                match self.run(plugin, &Options::default(), job) {
+                let run_res = match plugin {
+                    Plugin::WinNetscan => self.netscan_with_options(&default_opts, job, resources),
+                    Plugin::WinNetstat => self.netstat_with_options(&default_opts, job, resources),
+                    _ => self.run(plugin, &default_opts, job),
+                };
+                match run_res {
                     Ok(result) => {
                         if !result.complete {
                             r.complete = false;
@@ -85,17 +171,16 @@ impl Windows<'_> {
                 continue;
             };
             for row in &result.rows {
-                let Some(ticks) = row.get(column).and_then(|t| t.parse::<u64>().ok()) else {
+                let Some(ticks) = row
+                    .get(column)
+                    .and_then(|t| parse_windows_timestamp_ticks(t))
+                else {
                     continue;
                 };
-                // Carved records can hold garbage; keep 1990-01-01..2100-01-01.
-                if !(122_756_544_000_000_000..157_469_184_000_000_000).contains(&ticks) {
-                    continue;
-                }
                 let text = description
                     .iter()
                     .filter_map(|i| row.get(*i))
-                    .filter(|t| !t.is_empty())
+                    .filter(|t| !t.is_empty() && *t != "N/A")
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -132,8 +217,13 @@ impl Windows<'_> {
             })
             .collect();
         *r.kernel_identity.key_mut("coverage")? = serde_json::json!(
-            "pslist, netscan, symlinkscan, userassist, scheduled_tasks, amcache, mftscan, unloadedmodules and shimcache timestamps"
+            "pslist, psscan, thrdscan, dlllist, sessions, netscan, netstat, symlinkscan, userassist, scheduled_tasks, amcache, mftscan ($SI+$FN), unloadedmodules, shimcache and shimcachemem timestamps"
         );
+        if let Some(allowed) = &selected {
+            let mut names: Vec<_> = allowed.iter().map(|p| p.name()).collect();
+            names.sort();
+            *r.kernel_identity.key_mut("plugin_filter")? = serde_json::json!(names);
+        }
         Ok(r)
     }
 }
@@ -150,6 +240,15 @@ mod tests {
             "2018-06-08 00:11:39 UTC"
         );
         assert_eq!(filetime_utc(1), "");
+        assert_eq!(
+            parse_windows_timestamp_ticks("131728902999966832"),
+            Some(131_728_902_999_966_832)
+        );
+        assert_eq!(
+            parse_windows_timestamp_ticks("2018-06-08 00:11:39 UTC"),
+            Some(131_728_902_990_000_000)
+        );
+        assert_eq!(parse_windows_timestamp_ticks("N/A"), None);
     }
 
     #[test]
@@ -162,11 +261,28 @@ mod tests {
                     || columns[*column].contains("Created")
                     || columns[*column].contains("Modified")
                     || columns[*column].contains("LastRun")
-                    || columns[*column].contains("LastUpdated"),
+                    || columns[*column].contains("LastUpdated")
+                    || columns[*column].contains("Update"),
                 "{plugin:?} {}",
                 columns[*column]
             );
             assert!(description.iter().all(|i| *i < columns.len()), "{plugin:?}");
         }
+    }
+
+    #[test]
+    fn plugin_filter_accepts_known_aliases_and_rejects_unknown() {
+        let filtered = resolve_plugin_filter(&[
+            "pslist".into(),
+            "windows.shimcachemem".into(),
+            "mftscan".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(filtered.contains(&Plugin::WinPslist));
+        assert!(filtered.contains(&Plugin::WinShimcacheMem));
+        assert!(filtered.contains(&Plugin::WinMftscan));
+        assert_eq!(filtered.len(), 3);
+        assert!(resolve_plugin_filter(&["not_a_real_plugin".into()]).is_err());
     }
 }

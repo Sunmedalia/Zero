@@ -119,8 +119,8 @@ catalog! {
         "扫描旧版 Windows 套接字对象",
         ["Physical", "PID", "LocalAddress", "LocalPort", "Protocol", "CreateTime"], [0, 0, 0, 0, 0, 0];
     WinConsoles, "windows.consoles", "consoles", Process,
-        "恢复控制台保存的记录",
-        ["PID", "Name", "Address", "Title", "HistorySize", "HistoryCount"], [0, 0, 0, 0, 0, 0];
+        "恢复控制台保存的记录与屏幕缓冲文本",
+        ["PID", "Name", "Address", "Title", "HistorySize", "HistoryCount", "ScreenText"], [0, 0, 0, 0, 0, 0, 0];
     WinCmdscan, "windows.cmdscan", "cmdscan", Process,
         "扫描命令历史记录",
         ["PID", "Name", "History", "Application", "Index", "Command"], [0, 0, 0, 0, 0, 0];
@@ -152,8 +152,8 @@ catalog! {
         "列出活动进程、会话与 WOW64 状态",
         ["PID", "PPID", "Name", "Address", "Threads", "Handles", "CreateTime", "ExitTime", "SessionId", "Wow64"], [12, 12, 0, 12, 10, 10, 12, 12, 10, 6];
     WinPstree, "windows.pstree", "pstree", Process,
-        "按父进程关系浏览进程树、会话与 WOW64 状态",
-        ["PID", "PPID", "Name", "Address", "Threads", "Handles", "CreateTime", "ExitTime", "SessionId", "Wow64"], [12, 12, 0, 12, 10, 10, 12, 12, 10, 6];
+        "按父进程关系浏览进程树、会话、WOW64、审计路径与命令行",
+        ["PID", "PPID", "Name", "Address", "Threads", "Handles", "CreateTime", "ExitTime", "SessionId", "Wow64", "Audit", "Cmd", "Path"], [12, 12, 0, 12, 10, 10, 12, 12, 10, 6, 24, 32, 28];
     WinCmdline, "windows.cmdline", "cmdline", Process,
         "读取进程命令行",
         ["PID", "Name", "CommandLine", "View"], [12, 0, 0, 10];
@@ -275,7 +275,7 @@ catalog! {
         "列出起始地址不在任何内核模块中的系统线程",
         ["PID", "TID", "Address", "StartAddress", "CreateTime"], [6, 8, 18, 18, 20];
     WinEtwpatch, "windows.etwpatch", "etwpatch", Integrity,
-        "检查各进程 ntdll ETW 入口是否被打补丁",
+        "检查各进程 ntdll/advapi32 ETW 入口是否被打补丁",
         ["PID", "Name", "Module", "Function", "Address", "Bytes", "Reason"], [8, 16, 0, 14, 18, 24, 0];
     WinScheduledTasksV4, "windows.registry.scheduled_tasks.full", "registry.scheduled_tasks.full", Files,
         "解码计划任务的动作、触发器、主体与执行历史",
@@ -437,8 +437,8 @@ catalog! {
         "列出已注册的 ftrace 回调、标志与挂钩符号",
         ["Ops", "Handler", "Symbol", "Owner", "Reason", "Flags", "HookedSymbols"], [18, 18, 0, 16, 0, 18, 24];
     PerfEvents, "linux.perf_events", "perf_events", Integrity,
-        "列出进程持有的 perf 事件及溢出处理函数",
-        ["PID", "Name", "Event", "Type", "Config", "Handler", "Symbol", "Owner", "Reason"], [6, 14, 18, 6, 10, 18, 0, 16, 0];
+        "列出进程及线程持有的 perf 事件、PMU、溢出处理函数与关联 eBPF 程序",
+        ["PID", "Name", "Event", "Type", "Config", "Handler", "Symbol", "Owner", "Reason", "PMU", "ProgName", "ProgAddress"], [6, 14, 18, 6, 10, 18, 0, 16, 0, 14, 24, 18];
     Ebpf, "linux.ebpf", "ebpf", Integrity,
         "列出已加载的 eBPF 程序及其 Tag",
         ["ID", "Name", "Type", "Address", "Function", "Tag"], [6, 16, 0, 18, 18, 18];

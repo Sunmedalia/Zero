@@ -35,22 +35,141 @@ pub(super) fn nf_hook(family: u64, hook: u64) -> String {
         .map_or_else(|| hook.to_string(), |name| (*name).to_string())
 }
 
+/// Walk an ISF type description into a compact chain like `["array", "array", "pointer", "nf_hook_entry"]`.
+fn isf_type_chain(mut ty: &serde_json::Value) -> Vec<String> {
+    let mut chain = Vec::new();
+    for _ in 0..8 {
+        match ty.key("kind").as_str() {
+            Some("array") => {
+                chain.push("array".into());
+                ty = ty.key("subtype");
+            }
+            Some("pointer") => {
+                chain.push("pointer".into());
+                ty = ty.key("subtype");
+            }
+            Some("struct" | "union" | "base") => {
+                if let Some(name) = ty.key("name").as_str() {
+                    chain.push(name.into());
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
 impl Linux<'_> {
-    /// netfilter: legacy global `nf_hooks` lists, or the per-namespace
-    /// `nf_hook_entries` arrays used since 4.13.
+    fn nf_ops_priority(&self, op: u64) -> String {
+        self.number(op, "nf_hook_ops", "priority")
+            .ok()
+            .and_then(|p| u32::try_from(p).ok())
+            .map_or_else(|| "-".into(), |p| (p as i32).to_string())
+    }
+
+    fn read_nf_hook_list(&self, head: u64, job: &Job) -> Result<Vec<(u64, String)>> {
+        let offset = self.isf.offset("nf_hook_ops", "list")?;
+        let mut out = Vec::new();
+        for op in self.list_objects(head, offset, job)? {
+            job.check()?;
+            let handler = self.number(op, "nf_hook_ops", "hook")?;
+            out.push((handler, self.nf_ops_priority(op)));
+        }
+        Ok(out)
+    }
+
+    /// Linux 4.9–4.14 singly-linked `struct nf_hook_entry *` list.
+    fn read_nf_hook_entry_slist(&self, first: u64, job: &Job) -> Result<Vec<(u64, String)>> {
+        let has_hook = self.isf.field("nf_hook_entry", "hook").is_ok();
+        let has_orig = self.isf.field("nf_hook_entry", "orig_ops").is_ok();
+        let has_ops = self.isf.field("nf_hook_entry", "ops").is_ok();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut entry = first;
+        while entry != 0 {
+            job.check()?;
+            ensure!(
+                seen.insert(entry) && seen.len() <= HOOK_LIMIT,
+                "nf_hook_entry 单链表循环或超限"
+            );
+            let orig = if has_orig {
+                self.number(entry, "nf_hook_entry", "orig_ops").unwrap_or(0)
+            } else {
+                0
+            };
+            let handler = if has_hook {
+                self.number(entry, "nf_hook_entry", "hook")?
+            } else if orig != 0 {
+                self.number(orig, "nf_hook_ops", "hook")?
+            } else if has_ops {
+                let ops = self.field_address(entry, "nf_hook_entry", "ops")?;
+                self.number(ops, "nf_hook_ops", "hook")?
+            } else {
+                bail!("nf_hook_entry 缺少 hook/orig_ops/ops 字段")
+            };
+            let priority = if orig != 0 {
+                self.nf_ops_priority(orig)
+            } else if has_ops {
+                self.field_address(entry, "nf_hook_entry", "ops")
+                    .map(|ops| self.nf_ops_priority(ops))
+                    .unwrap_or_else(|_| "-".into())
+            } else {
+                "-".into()
+            };
+            out.push((handler, priority));
+            entry = self.number(entry, "nf_hook_entry", "next")?;
+        }
+        Ok(out)
+    }
+
+    /// Linux 4.14+ `struct nf_hook_entries *` array.
+    fn read_nf_hook_entries(&self, entries: u64, job: &Job) -> Result<Vec<(u64, String)>> {
+        if entries == 0 {
+            return Ok(vec![]);
+        }
+        let n = self.number(entries, "nf_hook_entries", "num_hook_entries")?;
+        ensure!(
+            usize::try_from(n)? <= HOOK_LIMIT,
+            "nf_hook_entries 数量超限"
+        );
+        let hooks = self.field_address(entries, "nf_hook_entries", "hooks")?;
+        let size = self.isf.data.key("user_types")["nf_hook_entry"]
+            .key("size")
+            .as_u64()
+            .context("nf_hook_entry 大小缺失")?;
+        // The original nf_hook_ops pointers follow the hooks array.
+        let origin = add(hooks, n * size)?;
+        let mut out = Vec::new();
+        for i in 0..n {
+            job.check()?;
+            let handler = self.number(add(hooks, i * size)?, "nf_hook_entry", "hook")?;
+            let priority = self
+                .vm
+                .uint(add(origin, i * 8)?, 8)
+                .map(|ops| self.nf_ops_priority(ops))
+                .unwrap_or_else(|_| "-".into());
+            out.push((handler, priority));
+        }
+        Ok(out)
+    }
+
+    /// netfilter: supports <= 4.2 global `nf_hooks`, 4.3–4.16 per-namespace 2D
+    /// `netns_nf.hooks` (list_head / nf_hook_entry* / nf_hook_entries*), >= 4.16
+    /// per-protocol `hooks_ipv4/...`, and per-NIC NetDev `nf_hooks_ingress`/`nf_hooks_egress`.
     pub(super) fn netfilter(&self, r: &mut Results, job: &Job) -> Result<()> {
         let code = self.code_map(job)?;
         let push = |r: &mut Results,
                     namespace: String,
                     family: u64,
-                    hook: u64,
+                    hook_name: String,
                     priority: String,
                     handler: u64| {
             let (symbol, owner, reason) = code.describe(handler);
             r.rows.push(vec![
                 namespace,
                 nf_protocol(family).into(),
-                nf_hook(family, hook),
+                hook_name,
                 priority,
                 hex(handler),
                 symbol,
@@ -58,7 +177,9 @@ impl Linux<'_> {
                 reason.into(),
             ]);
         };
+        let mut supported = false;
         if let Ok(table) = self.isf.address("nf_hooks") {
+            supported = true;
             let families = self.isf.data.key("symbols")["nf_hooks"].key("type")["count"]
                 .as_u64()
                 .context("nf_hooks 缺少协议数")?;
@@ -71,113 +192,236 @@ impl Linux<'_> {
                 .key("size")
                 .as_u64()
                 .unwrap_or(16);
-            let offset = self.isf.offset("nf_hook_ops", "list")?;
             for family in 0..families {
                 for hook in 0..hooks {
                     job.check()?;
                     let head = add(table, (family * hooks + hook) * size)?;
-                    match self.list_objects(head, offset, job) {
-                        Ok(ops) => {
-                            for op in ops {
-                                let read = (|| -> Result<(u64, i64)> {
-                                    Ok((
-                                        self.number(op, "nf_hook_ops", "hook")?,
-                                        u32::try_from(self.number(
-                                            op,
-                                            "nf_hook_ops",
-                                            "priority",
-                                        )?)? as i32 as i64,
-                                    ))
-                                })();
-                                match read {
-                                    Ok((handler, priority)) => push(
-                                        r,
-                                        "global".into(),
-                                        family,
-                                        hook,
-                                        priority.to_string(),
-                                        handler,
-                                    ),
-                                    Err(e) => partial(r, format!("nf_hook_ops {op:#x}"), e),
-                                }
+                    match self.read_nf_hook_list(head, job) {
+                        Ok(entries) => {
+                            for (handler, priority) in entries {
+                                push(
+                                    r,
+                                    "global".into(),
+                                    family,
+                                    nf_hook(family, hook),
+                                    priority,
+                                    handler,
+                                );
                             }
                         }
                         Err(e) => partial(r, format!("nf_hooks[{family}][{hook}]"), e),
                     }
                 }
             }
-            return Ok(());
-        }
-        ensure!(
-            self.isf.field("netns_nf", "hooks_ipv4").is_ok(),
-            "不支持: 缺少 nf_hooks 与 netns_nf.hooks_ipv4"
-        );
-        for namespace in self.net_namespaces(job)? {
-            let nf = self.field_address(namespace, "net", "nf")?;
-            for (family, field) in [
-                (2u64, "hooks_ipv4"),
-                (10, "hooks_ipv6"),
-                (3, "hooks_arp"),
-                (7, "hooks_bridge"),
-            ] {
-                if self.isf.field("netns_nf", field).is_err() {
-                    continue;
-                }
-                let count = self.isf.field("netns_nf", field)?["type"]
-                    .key("count")
-                    .as_u64()
-                    .context("netns_nf hook 数缺失")?;
-                ensure!(count <= 16, "netns_nf hook 数无效");
-                let base = self.field_address(nf, "netns_nf", field)?;
-                for hook in 0..count {
-                    job.check()?;
-                    let read = (|| -> Result<Vec<(u64, String)>> {
-                        let entries = self.vm.uint(add(base, hook * 8)?, 8)?;
-                        if entries == 0 {
-                            return Ok(vec![]);
-                        }
-                        let n = self.number(entries, "nf_hook_entries", "num_hook_entries")?;
-                        ensure!(
-                            usize::try_from(n)? <= HOOK_LIMIT,
-                            "nf_hook_entries 数量超限"
-                        );
-                        let hooks = self.field_address(entries, "nf_hook_entries", "hooks")?;
-                        let size = self.isf.data.key("user_types")["nf_hook_entry"]
-                            .key("size")
-                            .as_u64()
-                            .context("nf_hook_entry 大小缺失")?;
-                        // The original nf_hook_ops pointers follow the hooks array.
-                        let origin = add(hooks, n * size)?;
-                        let mut out = Vec::new();
-                        for i in 0..n {
-                            let handler =
-                                self.number(add(hooks, i * size)?, "nf_hook_entry", "hook")?;
-                            let priority = self
-                                .vm
-                                .uint(add(origin, i * 8)?, 8)
-                                .and_then(|ops| self.number(ops, "nf_hook_ops", "priority"))
-                                .map_or_else(
-                                    |_| "-".into(),
-                                    |p| {
-                                        u32::try_from(p)
-                                            .map_or_else(|_| "-".into(), |p| (p as i32).to_string())
-                                    },
-                                );
-                            out.push((handler, priority));
-                        }
-                        Ok(out)
-                    })();
-                    match read {
-                        Ok(hooks) => {
-                            for (handler, priority) in hooks {
-                                push(r, hex(namespace), family, hook, priority, handler);
+        } else if self.isf.field("netns_nf", "hooks_ipv4").is_ok() {
+            supported = true;
+            for namespace in self.net_namespaces(job)? {
+                let nf = self.field_address(namespace, "net", "nf")?;
+                for (family, field) in [
+                    (2u64, "hooks_ipv4"),
+                    (10, "hooks_ipv6"),
+                    (3, "hooks_arp"),
+                    (7, "hooks_bridge"),
+                    (12, "hooks_decnet"),
+                ] {
+                    if self.isf.field("netns_nf", field).is_err() {
+                        continue;
+                    }
+                    let count = self.isf.field("netns_nf", field)?["type"]
+                        .key("count")
+                        .as_u64()
+                        .context("netns_nf hook 数缺失")?;
+                    ensure!(count <= 16, "netns_nf hook 数无效");
+                    let base = self.field_address(nf, "netns_nf", field)?;
+                    for hook in 0..count {
+                        job.check()?;
+                        let read = (|| -> Result<Vec<(u64, String)>> {
+                            let entries = self.vm.uint(add(base, hook * 8)?, 8)?;
+                            self.read_nf_hook_entries(entries, job)
+                        })();
+                        match read {
+                            Ok(hooks) => {
+                                for (handler, priority) in hooks {
+                                    push(
+                                        r,
+                                        hex(namespace),
+                                        family,
+                                        nf_hook(family, hook),
+                                        priority,
+                                        handler,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                partial(r, format!("netns {namespace:#x} {field}[{hook}]"), e)
                             }
                         }
-                        Err(e) => partial(r, format!("netns {namespace:#x} {field}[{hook}]"), e),
+                    }
+                }
+            }
+        } else if let Ok(hooks_field) = self.isf.field("netns_nf", "hooks") {
+            let chain = isf_type_chain(&hooks_field["type"]);
+            let mode = match chain
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["array", "array", "list_head"] => Some(0u8),
+                ["array", "array", "pointer", "nf_hook_entry"] => Some(1u8),
+                ["array", "array", "pointer", "nf_hook_entries"] => Some(2u8),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                supported = true;
+                let families = hooks_field["type"]
+                    .key("count")
+                    .as_u64()
+                    .context("netns_nf.hooks 缺少协议数")?;
+                let hooks = hooks_field["type"]
+                    .key("subtype")
+                    .key("count")
+                    .as_u64()
+                    .context("netns_nf.hooks 缺少 hook 数")?;
+                ensure!(families <= 32 && hooks <= 16, "netns_nf.hooks 维度无效");
+                let elem_size = if mode == 0 {
+                    self.isf.data.key("user_types")["list_head"]
+                        .key("size")
+                        .as_u64()
+                        .unwrap_or(16)
+                } else {
+                    8
+                };
+                for namespace in self.net_namespaces(job)? {
+                    let nf = self.field_address(namespace, "net", "nf")?;
+                    let base = self.field_address(nf, "netns_nf", "hooks")?;
+                    for family in 0..families {
+                        for hook in 0..hooks {
+                            job.check()?;
+                            let slot = add(base, (family * hooks + hook) * elem_size)?;
+                            let read = match mode {
+                                0 => self.read_nf_hook_list(slot, job),
+                                1 => self
+                                    .vm
+                                    .uint(slot, 8)
+                                    .and_then(|p| self.read_nf_hook_entry_slist(p, job)),
+                                _ => self
+                                    .vm
+                                    .uint(slot, 8)
+                                    .and_then(|p| self.read_nf_hook_entries(p, job)),
+                            };
+                            match read {
+                                Ok(entries) => {
+                                    for (handler, priority) in entries {
+                                        push(
+                                            r,
+                                            hex(namespace),
+                                            family,
+                                            nf_hook(family, hook),
+                                            priority,
+                                            handler,
+                                        );
+                                    }
+                                }
+                                Err(e) => partial(
+                                    r,
+                                    format!("netns {namespace:#x} hooks[{family}][{hook}]"),
+                                    e,
+                                ),
+                            }
+                        }
                     }
                 }
             }
         }
+        // Per-NIC NetDev ingress / egress hooks (Linux 4.2+).
+        let has_netdev_hooks = self.isf.field("net", "dev_base_head").is_ok()
+            && self.isf.field("net_device", "dev_list").is_ok()
+            && (self.isf.field("net_device", "nf_hooks_ingress").is_ok()
+                || self.isf.field("net_device", "nf_hooks_egress").is_ok());
+        if has_netdev_hooks && let Ok(namespaces) = self.net_namespaces(job) {
+            supported = true;
+            let dev_list_off = self.isf.offset("net_device", "dev_list")?;
+            let has_name = self.isf.field("net_device", "name").is_ok();
+            let name_len = self.isf.size("net_device", "name").unwrap_or(16).min(128);
+            for namespace in namespaces {
+                job.check()?;
+                let head = match self.field_address(namespace, "net", "dev_base_head") {
+                    Ok(h) => h,
+                    Err(e) => {
+                        partial(r, format!("netns {namespace:#x} dev_base_head"), e);
+                        continue;
+                    }
+                };
+                let devices = match self.list_objects(head, dev_list_off, job) {
+                    Ok(devs) => devs,
+                    Err(e) => {
+                        partial(r, format!("netns {namespace:#x} dev_base_head"), e);
+                        continue;
+                    }
+                };
+                for dev in devices {
+                    job.check()?;
+                    let iface = if has_name {
+                        self.field_address(dev, "net_device", "name")
+                            .and_then(|addr| self.kernel_text(addr, name_len))
+                            .unwrap_or_else(|_| hex(dev))
+                    } else {
+                        hex(dev)
+                    };
+                    for (field, dir) in [
+                        ("nf_hooks_ingress", "INGRESS"),
+                        ("nf_hooks_egress", "EGRESS"),
+                    ] {
+                        let Ok(meta) = self.isf.field("net_device", field) else {
+                            continue;
+                        };
+                        let chain = isf_type_chain(&meta["type"]);
+                        let Ok(slot) = self.field_address(dev, "net_device", field) else {
+                            continue;
+                        };
+                        let read = match chain
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .as_slice()
+                        {
+                            ["list_head"] => self.read_nf_hook_list(slot, job),
+                            ["pointer", "nf_hook_entry"] => self
+                                .vm
+                                .uint(slot, 8)
+                                .and_then(|p| self.read_nf_hook_entry_slist(p, job)),
+                            ["pointer", "nf_hook_entries"] => self
+                                .vm
+                                .uint(slot, 8)
+                                .and_then(|p| self.read_nf_hook_entries(p, job)),
+                            _ => continue,
+                        };
+                        match read {
+                            Ok(entries) => {
+                                for (handler, priority) in entries {
+                                    push(
+                                        r,
+                                        hex(namespace),
+                                        5,
+                                        format!("{dir}({iface})"),
+                                        priority,
+                                        handler,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                partial(r, format!("netns {namespace:#x} {iface} {field}"), e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ensure!(
+            supported,
+            "不支持: 缺少 nf_hooks、netns_nf.hooks* 与 net_device.nf_hooks_ingress"
+        );
         Ok(())
     }
     fn net_namespaces(&self, job: &Job) -> Result<Vec<u64>> {
@@ -378,7 +622,8 @@ impl Linux<'_> {
         }
         names.join(", ")
     }
-    /// perf_events: events each process owns and their overflow handlers.
+    /// perf_events: events each process and thread owns, their PMU, overflow handler,
+    /// and any attached eBPF program (`event.prog -> aux.ksym.name / aux.name`).
     pub(super) fn perf_events(&self, job: &Job) -> Result<Results> {
         self.require(&[
             ("task_struct", "perf_event_list"),
@@ -387,15 +632,53 @@ impl Linux<'_> {
             ("perf_event_attr", "type"),
             ("perf_event_attr", "config"),
         ])?;
-        let (mut r, tasks) = self.tasks(Plugin::PerfEvents, job)?;
+        let (mut r, leaders) = self.tasks(Plugin::PerfEvents, job)?;
         let code = self.code_map(job)?;
         let offset = self.isf.offset("perf_event", "owner_entry")?;
         let handler_field = self.isf.field("perf_event", "overflow_handler").is_ok();
-        for task in tasks {
+        let has_pmu =
+            self.isf.field("perf_event", "pmu").is_ok() && self.isf.field("pmu", "name").is_ok();
+        let has_prog = self.isf.field("perf_event", "prog").is_ok();
+        let has_threads = self.isf.field("task_struct", "thread_group").is_ok()
+            && self.isf.field("task_struct", "group_leader").is_ok();
+        let mut seen_tasks = HashSet::new();
+        let mut all_tasks: Vec<(u64, String, String)> = Vec::new();
+        for task in leaders {
+            job.check()?;
+            if seen_tasks.insert(task.address) {
+                all_tasks.push((task.address, task.pid.clone(), task.name.clone()));
+            }
+            if has_threads {
+                match self.thread_nodes(task.address, job) {
+                    Ok(nodes) => {
+                        for node in nodes {
+                            if !seen_tasks.insert(node) {
+                                continue;
+                            }
+                            let tid = self
+                                .number(node, "task_struct", "pid")
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|_| task.pid.clone());
+                            let comm = self
+                                .field_address(node, "task_struct", "comm")
+                                .and_then(|a| self.kernel_text(a, 16))
+                                .unwrap_or_else(|_| task.name.clone());
+                            all_tasks.push((node, tid, comm));
+                        }
+                    }
+                    Err(e) => {
+                        job.check()?;
+                        partial(&mut r, format!("PID {} thread_group", task.pid), e);
+                    }
+                }
+            }
+        }
+        for (task_addr, task_pid, task_name) in all_tasks {
             job.check()?;
             let read = (|| -> Result<()> {
-                let head = self.field_address(task.address, "task_struct", "perf_event_list")?;
+                let head = self.field_address(task_addr, "task_struct", "perf_event_list")?;
                 for event in self.list_objects(head, offset, job)? {
+                    job.check()?;
                     let attr = self.field_address(event, "perf_event", "attr")?;
                     let handler = if handler_field {
                         self.number(event, "perf_event", "overflow_handler")?
@@ -407,9 +690,28 @@ impl Linux<'_> {
                     } else {
                         code.describe(handler)
                     };
+                    let pmu_name = if has_pmu
+                        && let Ok(pmu) = self.number(event, "perf_event", "pmu")
+                        && pmu != 0
+                        && let Ok(name_ptr) = self.number(pmu, "pmu", "name")
+                        && name_ptr != 0
+                    {
+                        self.kernel_text(name_ptr, 64).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let (prog_name, prog_addr) = if has_prog
+                        && let Ok(prog) = self.number(event, "perf_event", "prog")
+                        && prog != 0
+                    {
+                        let name = self.perf_event_bpf_name(prog);
+                        (name, hex(prog))
+                    } else {
+                        (String::new(), String::new())
+                    };
                     r.rows.push(vec![
-                        task.pid.clone(),
-                        task.name.clone(),
+                        task_pid.clone(),
+                        task_name.clone(),
                         hex(event),
                         self.number(attr, "perf_event_attr", "type")?.to_string(),
                         format!("{:#x}", self.number(attr, "perf_event_attr", "config")?),
@@ -417,16 +719,40 @@ impl Linux<'_> {
                         symbol,
                         owner,
                         reason.into(),
+                        pmu_name,
+                        prog_name,
+                        prog_addr,
                     ]);
                 }
                 Ok(())
             })();
             if let Err(e) = read {
                 job.check()?;
-                partial(&mut r, format!("PID {} perf_event_list", task.pid), e);
+                partial(&mut r, format!("PID {task_pid} perf_event_list"), e);
             }
         }
         Ok(r)
+    }
+
+    fn perf_event_bpf_name(&self, prog: u64) -> String {
+        let Ok(aux) = self.number(prog, "bpf_prog", "aux") else {
+            return String::new();
+        };
+        if aux == 0 {
+            return String::new();
+        }
+        if let Ok(ksym_name) = self.field_address(aux, "bpf_prog_aux", "ksym.name")
+            && let Ok(full) = self.kernel_text(ksym_name, 512)
+            && !full.is_empty()
+        {
+            return full;
+        }
+        if let Ok(short_addr) = self.field_address(aux, "bpf_prog_aux", "name")
+            && let Ok(short) = self.kernel_text(short_addr, 64)
+        {
+            return short;
+        }
+        String::new()
     }
     /// ebpf: programs indexed by `prog_idr`.
     pub(super) fn ebpf(&self, r: &mut Results, job: &Job) -> Result<()> {
@@ -704,5 +1030,136 @@ mod tests {
         assert_eq!(r.rows.len(), 1);
         assert_eq!(r.rows[0][0], "sched_switch");
         assert_eq!(r.rows[0][4], "KernelText");
+    }
+
+    #[test]
+    fn netfilter_enumerates_netdev_ingress_and_4_9_entry_slist() {
+        let (mut b, mut isf) = kernel();
+        isf.data["base_types"]["int"] = json!({"size":4,"signed":true});
+        isf.data["symbols"]["init_net"] = json!({"address":0x32000});
+        isf.data["user_types"]["net"] = json!({"size":64,"fields":{
+            "nf":{"offset":0,"type":{"kind":"struct","name":"netns_nf"}},
+            "dev_base_head":{"offset":32,"type":{"kind":"struct","name":"list_head"}},
+        }});
+        isf.data["user_types"]["netns_nf"] = json!({"size":32,"fields":{
+            "hooks":{"offset":0,"type":{"kind":"array","count":3,"subtype":{"kind":"array","count":1,"subtype":{"kind":"pointer","subtype":{"kind":"struct","name":"nf_hook_entry"}}}}}
+        }});
+        isf.data["user_types"]["nf_hook_entry"] = json!({"size":32,"fields":{
+            "next":u64_field(0),
+            "hook":u64_field(8),
+            "orig_ops":u64_field(16),
+        }});
+        isf.data["user_types"]["nf_hook_ops"] = json!({"size":32,"fields":{
+            "hook":u64_field(0),
+            "priority":{"offset":8,"type":{"kind":"base","name":"int"}},
+        }});
+        isf.data["user_types"]["net_device"] = json!({"size":64,"fields":{
+            "dev_list":{"offset":0,"type":{"kind":"struct","name":"list_head"}},
+            "name":{"offset":16,"type":{"kind":"array","count":16,"subtype":{"kind":"base","name":"char"}}},
+            "nf_hooks_ingress":{"offset":32,"type":{"kind":"pointer","subtype":{"kind":"struct","name":"nf_hook_entry"}}},
+        }});
+        // netns_nf.hooks[2][0] -> nf_hook_entry @ 0x33000 -> handler 0x18010, orig_ops @ 0x33100 (prio -100)
+        put(&mut b, 0x32000 + 16, 0x33000);
+        put(&mut b, 0x33000, 0);
+        put(&mut b, 0x33008, 0x18010);
+        put(&mut b, 0x33010, 0x33100);
+        b[0x33108..0x3310c].copy_from_slice(&(-100i32).to_le_bytes());
+
+        // init_net.dev_base_head -> net_device "eth0" @ 0x34000 with nf_hooks_ingress -> 0x34100 (hook 0x1f000)
+        put(&mut b, 0x32020, 0x34000);
+        put(&mut b, 0x32028, 0x34000);
+        put(&mut b, 0x34000, 0x32020);
+        put(&mut b, 0x34008, 0x32020);
+        b[0x34010..0x34014].copy_from_slice(b"eth0");
+        put(&mut b, 0x34020, 0x34100);
+        put(&mut b, 0x34100, 0);
+        put(&mut b, 0x34108, 0x1f000);
+        put(&mut b, 0x34110, 0x33100);
+
+        let im = image(&b);
+        let r = engine(&im, &isf)
+            .run(Plugin::Netfilter, &Job::default())
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 2, "rows={:?}", r.rows);
+        assert_eq!(&r.rows[0][1..4], ["IPV4", "PRE_ROUTING", "-100"]);
+        assert_eq!(r.rows[0][7], "KernelText");
+        assert_eq!(&r.rows[1][1..4], ["NETDEV", "INGRESS(eth0)", "-100"]);
+        assert_eq!(r.rows[1][7], "OutsideKnownExecutableRanges");
+    }
+
+    #[test]
+    fn perf_events_extracts_pmu_and_ebpf_program_from_worker_thread() {
+        let (mut b, mut isf) = kernel();
+        let task = &mut isf.data["user_types"]["task_struct"];
+        task["size"] = json!(208);
+        task["fields"]["perf_event_list"] =
+            json!({"offset":160,"type":{"kind":"struct","name":"list_head"}});
+        task["fields"]["group_leader"] = u64_field(176);
+        task["fields"]["thread_group"] =
+            json!({"offset":184,"type":{"kind":"struct","name":"list_head"}});
+        isf.data["user_types"]["perf_event"] = json!({"size":64,"fields":{
+            "owner_entry":{"offset":0,"type":{"kind":"struct","name":"list_head"}},
+            "attr":{"offset":16,"type":{"kind":"struct","name":"perf_event_attr"}},
+            "overflow_handler":u64_field(40),
+            "pmu":u64_field(48),
+            "prog":u64_field(56),
+        }});
+        isf.data["user_types"]["perf_event_attr"] =
+            json!({"size":16,"fields":{"type":u64_field(0),"config":u64_field(8)}});
+        isf.data["user_types"]["pmu"] = json!({"size":8,"fields":{"name":u64_field(0)}});
+        isf.data["user_types"]["bpf_prog"] = json!({"size":8,"fields":{"aux":u64_field(0)}});
+        isf.data["user_types"]["bpf_prog_aux"] = json!({"size":64,"fields":{
+            "name":{"offset":0,"type":{"kind":"array","count":16,"subtype":{"kind":"base","name":"char"}}},
+            "ksym":{"offset":16,"type":{"kind":"struct","name":"bpf_ksym"}},
+        }});
+        isf.data["user_types"]["bpf_ksym"] = json!({"size":48,"fields":{
+            "name":{"offset":0,"type":{"kind":"array","count":48,"subtype":{"kind":"base","name":"char"}}},
+        }});
+
+        // init (0xa000) & kth (0xa100) 空 perf_event_list；init 的子线程 0xa200 挂载一个带 eBPF prog 的 kprobe perf_event。
+        for (addr, head) in [(0xa000usize, 0xa0a0usize), (0xa100, 0xa1a0)] {
+            put(&mut b, head, head as u64);
+            put(&mut b, head + 8, head as u64);
+            put(&mut b, addr + 176, addr as u64);
+            put(&mut b, addr + 184, (addr + 184) as u64);
+            put(&mut b, addr + 192, (addr + 184) as u64);
+        }
+        // 子线程 0xa200 加入 init 的 thread_group。
+        put(&mut b, 0xa0b8, 0xa2b8);
+        put(&mut b, 0xa0c0, 0xa2b8);
+        put(&mut b, 0xa2b8, 0xa0b8);
+        put(&mut b, 0xa2c0, 0xa0b8);
+        put(&mut b, 0xa210, 42); // pid/tid
+        put(&mut b, 0xa218, 1); // tgid
+        b[0xa228..0xa22e].copy_from_slice(b"worker");
+        put(&mut b, 0xa2b0, 0xa000); // group_leader
+        // worker.perf_event_list -> 0x36000
+        put(&mut b, 0xa2a0, 0x36000);
+        put(&mut b, 0xa2a8, 0x36000);
+        put(&mut b, 0x36000, 0xa2a0);
+        put(&mut b, 0x36008, 0xa2a0);
+        put(&mut b, 0x36010, 6); // type
+        put(&mut b, 0x36018, 0x1); // config
+        put(&mut b, 0x36028, 0x18010); // overflow_handler
+        put(&mut b, 0x36030, 0x36100); // pmu
+        put(&mut b, 0x36038, 0x36200); // prog
+        put(&mut b, 0x36100, 0x36120); // pmu.name ptr
+        b[0x36120..0x36126].copy_from_slice(b"kprobe");
+        put(&mut b, 0x36200, 0x36300); // prog.aux
+        b[0x36300..0x36309].copy_from_slice(b"hide_proc");
+        b[0x36310..0x36324].copy_from_slice(b"bpf_prog_1234_hide_p");
+
+        let im = image(&b);
+        let r = engine(&im, &isf)
+            .run(Plugin::PerfEvents, &Job::default())
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], "42");
+        assert_eq!(r.rows[0][1], "worker");
+        assert_eq!(r.rows[0][9], "kprobe");
+        assert_eq!(r.rows[0][10], "bpf_prog_1234_hide_p");
+        assert_eq!(r.rows[0][11], hex(0x36200));
     }
 }

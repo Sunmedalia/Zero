@@ -79,13 +79,34 @@ pub(super) fn etw_patch(bytes: &[u8]) -> &'static str {
         [0xc3, ..] => "Patched: ret",
         [0xc2, _, _, ..] => "Patched: ret imm16",
         [0x33, 0xc0, 0xc3, ..] | [0x31, 0xc0, 0xc3, ..] => "Patched: xor eax,eax; ret",
+        [0x33, 0xc0, 0xc2, _, _, ..] | [0x31, 0xc0, 0xc2, _, _, ..] => {
+            "Patched: xor eax,eax; ret imm16"
+        }
         [0x48, 0x33, 0xc0, 0xc3, ..] | [0x48, 0x31, 0xc0, 0xc3, ..] => "Patched: xor rax,rax; ret",
         [0xb8, _, _, _, _, 0xc3, ..] => "Patched: mov eax,imm; ret",
+        [0xb8, _, _, _, _, 0xc2, _, _, ..] => "Patched: mov eax,imm; ret imm16",
+        [0x48, 0xc7, 0xc0, _, _, _, _, 0xc3, ..] => "Patched: mov rax,imm; ret",
         [0xe9, ..] | [0xff, 0x25, ..] => "Hooked: jmp",
+        [0xcc, ..] => "Patched: int3",
+        [0x90, 0x90, 0x90, ..] => "Patched: nop sled",
         _ => "Normal",
     }
 }
-const ETW_FUNCTIONS: &[&str] = &["EtwEventWrite", "NtTraceEvent"];
+const ETW_TARGETS: &[(&str, &[&str])] = &[
+    (
+        "\\ntdll.dll",
+        &[
+            "EtwEventWrite",
+            "EtwEventWriteFull",
+            "EtwpEventWriteFull",
+            "NtTraceEvent",
+            "ZwTraceEvent",
+            "NtTraceControl",
+            "ZwTraceControl",
+        ],
+    ),
+    ("\\advapi32.dll", &["EventWrite", "TraceEvent"]),
+];
 
 impl Windows<'_> {
     fn read_image(&self, vm: &Memory<'_>, base: u64, rva: u32, out: &mut [u8]) -> Result<()> {
@@ -198,17 +219,18 @@ impl Windows<'_> {
         }
         Ok(())
     }
-    /// RVA of an exported name, walking the export name table.
-    fn export_rva(
+    /// Resolve RVAs for a set of exported names in a single walk of the export name table.
+    fn export_rvas(
         &self,
         vm: &Memory<'_>,
         base: u64,
         header: &Header,
-        wanted: &str,
-    ) -> Result<Option<u32>> {
+        wanted: &[&'static str],
+        job: &Job,
+    ) -> Result<Vec<(&'static str, u32)>> {
         let (directory, size) = header.exports;
-        if directory == 0 || size == 0 {
-            return Ok(None);
+        if directory == 0 || size == 0 || wanted.is_empty() {
+            return Ok(Vec::new());
         }
         let mut table = [0u8; 40];
         self.read_image(vm, base, directory, &mut table)?;
@@ -217,63 +239,91 @@ impl Windows<'_> {
         ensure!(names <= IMPORT_LIMIT, "导出名称数量超限");
         let mut pointers = vec![0u8; names as usize * 4];
         self.read_image(vm, base, name_table, &mut pointers)?;
+        let mut found: std::collections::HashMap<&'static str, u32> =
+            std::collections::HashMap::new();
         for (index, pointer) in pointers.chunks_exact(4).enumerate() {
+            job.check()?;
             let rva = u32::from_le_bytes(pointer.try_into()?);
-            if self
-                .ascii_at(vm, base, rva)
-                .is_ok_and(|name| name == wanted)
-            {
-                let mut ordinal = [0u8; 2];
-                self.read_image(vm, base, ordinals + u32::try_from(index)? * 2, &mut ordinal)?;
-                let mut function = [0u8; 4];
-                self.read_image(
-                    vm,
-                    base,
-                    functions + u32::from(u16::from_le_bytes(ordinal)) * 4,
-                    &mut function,
-                )?;
-                return Ok(Some(u32::from_le_bytes(function)));
+            let Ok(name) = self.ascii_at(vm, base, rva) else {
+                continue;
+            };
+            let Some(&matched) = wanted.iter().find(|&&w| w == name) else {
+                continue;
+            };
+            let mut ordinal = [0u8; 2];
+            self.read_image(vm, base, ordinals + u32::try_from(index)? * 2, &mut ordinal)?;
+            let mut function = [0u8; 4];
+            self.read_image(
+                vm,
+                base,
+                functions + u32::from(u16::from_le_bytes(ordinal)) * 4,
+                &mut function,
+            )?;
+            found.insert(matched, u32::from_le_bytes(function));
+            if found.len() == wanted.len() {
+                break;
             }
         }
-        Ok(None)
+        Ok(wanted
+            .iter()
+            .filter_map(|&name| found.get(name).map(|&rva| (name, rva)))
+            .collect())
     }
-    /// windows.etwpatch: first bytes of ntdll's ETW entry points per process.
+    /// windows.etwpatch: first bytes of ntdll & advapi32 ETW entry points per process.
     pub(super) fn etwpatch(&self, p: &Process, r: &mut Results, job: &Job) -> Result<()> {
         let vm = self.process_memory(p)?;
         let dlls = self.dlls_partial(p, job, None)?;
-        let Some((base, _, path, _)) = dlls
-            .into_iter()
-            .find(|(_, _, path, _)| path.to_ascii_lowercase().ends_with("\\ntdll.dll"))
-        else {
-            return Ok(());
-        };
-        let header = self.image_header(&vm, base)?;
-        for &function in ETW_FUNCTIONS {
-            job.check()?;
-            let read = (|| -> Result<Option<Vec<String>>> {
-                let Some(rva) = self.export_rva(&vm, base, &header, function)? else {
-                    return Ok(None);
+        let mut seen = HashSet::new();
+        for &(suffix, functions) in ETW_TARGETS {
+            for (base, _, path, _) in dlls
+                .iter()
+                .filter(|(_, _, path, _)| path.to_ascii_lowercase().ends_with(suffix))
+            {
+                job.check()?;
+                let header = match self.image_header(&vm, *base) {
+                    Ok(header) => header,
+                    Err(e) => {
+                        Self::issue(r, format!("PID {} {path}", p.pid), format!("{e:#}"));
+                        continue;
+                    }
                 };
-                let mut bytes = [0u8; 8];
-                self.read_image(&vm, base, rva, &mut bytes)?;
-                Ok(Some(vec![
-                    p.pid.to_string(),
-                    p.name.clone(),
-                    path.clone(),
-                    function.into(),
-                    hex(add(base, u64::from(rva))?),
-                    bytes
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    etw_patch(&bytes).into(),
-                ]))
-            })();
-            match read {
-                Ok(Some(row)) => r.rows.push(row),
-                Ok(None) => {}
-                Err(e) => Self::issue(r, format!("PID {} {function}", p.pid), format!("{e:#}")),
+                let exports = match self.export_rvas(&vm, *base, &header, functions, job) {
+                    Ok(exports) => exports,
+                    Err(e) => {
+                        job.check()?;
+                        Self::issue(r, format!("PID {} {path} exports", p.pid), format!("{e:#}"));
+                        continue;
+                    }
+                };
+                for (function, rva) in exports {
+                    job.check()?;
+                    if !seen.insert((*base, function)) {
+                        continue;
+                    }
+                    let read = (|| -> Result<Vec<String>> {
+                        let mut bytes = [0u8; 8];
+                        self.read_image(&vm, *base, rva, &mut bytes)?;
+                        Ok(vec![
+                            p.pid.to_string(),
+                            p.name.clone(),
+                            path.clone(),
+                            function.into(),
+                            hex(add(*base, u64::from(rva))?),
+                            bytes
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            etw_patch(&bytes).into(),
+                        ])
+                    })();
+                    match read {
+                        Ok(row) => r.rows.push(row),
+                        Err(e) => {
+                            Self::issue(r, format!("PID {} {function}", p.pid), format!("{e:#}"))
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -417,10 +467,26 @@ mod tests {
         assert_eq!(etw_patch(&[0xc3, 0, 0]), "Patched: ret");
         assert_eq!(etw_patch(&[0xc2, 0x14, 0x00]), "Patched: ret imm16");
         assert_eq!(
+            etw_patch(&[0x33, 0xc0, 0xc2, 0x14, 0x00]),
+            "Patched: xor eax,eax; ret imm16"
+        );
+        assert_eq!(
             etw_patch(&[0x48, 0x33, 0xc0, 0xc3]),
             "Patched: xor rax,rax; ret"
         );
+        assert_eq!(
+            etw_patch(&[0xb8, 0, 0, 0, 0, 0xc2, 0x14, 0]),
+            "Patched: mov eax,imm; ret imm16"
+        );
+        assert_eq!(
+            etw_patch(&[0x48, 0xc7, 0xc0, 0, 0, 0, 0, 0xc3]),
+            "Patched: mov rax,imm; ret"
+        );
         assert_eq!(etw_patch(&[0xe9, 1, 2, 3, 4]), "Hooked: jmp");
+        assert_eq!(etw_patch(&[0xcc, 0x90]), "Patched: int3");
+        assert_eq!(etw_patch(&[0x90, 0x90, 0x90, 0xc3]), "Patched: nop sled");
+        let total: usize = ETW_TARGETS.iter().map(|(_, fns)| fns.len()).sum();
+        assert_eq!(total, 9);
     }
 
     #[test]

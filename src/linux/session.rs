@@ -322,7 +322,17 @@ impl Session {
             self.symbols.at(0)?.clone()
         };
         let identity = if let Some(spec) = &yara_spec {
-            format!("{}:{}", request.plugin.name(), spec.cache_identity())
+            if request.plugin == Plugin::Vmayarascan {
+                format!(
+                    "{}:{}:pid={:?}:pids={:?}",
+                    request.plugin.name(),
+                    spec.cache_identity(),
+                    options.pid,
+                    options.pids
+                )
+            } else {
+                format!("{}:{}", request.plugin.name(), spec.cache_identity())
+            }
         } else {
             match pattern {
                 Some(pattern) => format!("{}:{}", request.plugin.name(), pattern.source()),
@@ -398,12 +408,19 @@ impl Session {
                 ) =>
                 {
                     format!(
-                        "{}:types={:?}:find={:?}",
+                        "{}:types={:?}:find={:?}:tmpfs={}:archive={}",
                         request.plugin.name(),
                         options.file_types,
-                        options.find
+                        options.find,
+                        options.tmpfs_only,
+                        options.archive
                     )
                 }
+                None if request.plugin == Plugin::LinuxTimeliner => format!(
+                    "{}:filter={:?}",
+                    request.plugin.name(),
+                    options.plugin_filter
+                ),
                 None if matches!(
                     request.plugin,
                     Plugin::LinuxCapabilities
@@ -412,6 +429,7 @@ impl Session {
                         | Plugin::LinuxBash
                         | Plugin::LinuxElfs
                         | Plugin::LinuxLibraryList
+                        | Plugin::ProcessSpoofing
                 ) =>
                 {
                     format!(
@@ -489,7 +507,7 @@ impl Session {
         } else if request.plugin == Plugin::LinuxPslist {
             engine.process_details_with_options(options, dump, job)?
         } else if request.plugin == Plugin::LinuxTimeliner {
-            engine.linux_timeliner(dump, job)?
+            engine.linux_timeliner(options, dump, job)?
         } else if request.plugin == Plugin::LinuxPagecacheInodePages {
             engine.linux_pagecache_inode_pages(options, dump, job)?
         } else if request.plugin == Plugin::LinuxPagecacheRecoverFs {
@@ -501,10 +519,13 @@ impl Session {
         } else if request.plugin == Plugin::VmaRegExScan {
             engine.vma_regex_scan(options, job)?
         } else if request.plugin == Plugin::Vmayarascan {
-            engine.vma_yara_scan(
+            engine.vma_yara_scan_with_options(
                 yara_spec.context("linux.vmayarascan 缺少预编译的规则或字节模式")?,
+                options,
                 job,
             )?
+        } else if request.plugin == Plugin::ProcessSpoofing {
+            engine.process_spoofing_with_options(options, job)?
         } else if request.plugin == Plugin::Kallsyms {
             engine.kallsyms(options.kallsyms, job)?
         } else if request.plugin == Plugin::Modxview {

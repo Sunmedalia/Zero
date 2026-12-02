@@ -25,6 +25,28 @@ pub(super) struct ConsoleLayout {
     pub history: i64,
     #[serde(rename = "HistoryBufferCount")]
     pub count: i64,
+    #[serde(rename = "CurrentScreenBuffer")]
+    pub current_screen_buffer: u64,
+    #[serde(rename = "GetScreenBuffer")]
+    pub get_screen_buffer: u64,
+    #[serde(rename = "ScreenNext")]
+    pub screen_next: u64,
+    #[serde(rename = "TextBufferInfo")]
+    pub text_buffer_info: u64,
+    #[serde(rename = "BufferCapacity")]
+    pub buffer_capacity: u64,
+    #[serde(rename = "BufferStart")]
+    pub buffer_start: u64,
+    #[serde(rename = "BufferRows")]
+    pub buffer_rows: u64,
+    #[serde(rename = "RowInline")]
+    pub row_inline: bool,
+    #[serde(rename = "RowSize")]
+    pub row_size: u64,
+    #[serde(rename = "RowLength")]
+    pub row_length: i64,
+    #[serde(rename = "CharRow")]
+    pub char_row: u64,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -114,7 +136,18 @@ pub(super) fn console(arch: Architecture, version: [u16; 4]) -> Result<ConsoleLa
             && l.buffers == l.maximum + 4
             && l.title < 65536
             && l.history.abs() < 65536
-            && l.count == l.history + 8,
+            && l.count == l.history + 8
+            && l.current_screen_buffer < 65536
+            && l.get_screen_buffer < 65536
+            && l.screen_next < 4096
+            && l.text_buffer_info < 4096
+            && l.buffer_capacity < 4096
+            && l.buffer_start < 4096
+            && l.buffer_rows < 4096
+            && l.row_size > 0
+            && l.row_size < 4096
+            && l.row_length.abs() < 4096
+            && l.char_row < 4096,
         "控制台布局越界"
     );
     Ok(l)

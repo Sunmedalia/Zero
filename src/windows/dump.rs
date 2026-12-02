@@ -18,7 +18,7 @@ impl Windows<'_> {
             return self.dump_hives(options, analysis, job);
         }
         if p == Plugin::WinTimeliner {
-            return self.timeliner_with_dump(Some(options), job);
+            return self.timeliner_with_options(analysis, Some(options), None, job);
         }
         if p == Plugin::WinMalfind {
             let (processes, diagnostics) = self.processes_partial(job)?;
@@ -53,6 +53,9 @@ impl Windows<'_> {
         if p == Plugin::WinModdump {
             return self.run_moddump(options, job);
         }
+        if p == Plugin::WinDumpfiles {
+            return self.run_dumpfiles_dispatch(options, analysis, job);
+        }
         let (processes, diagnostics) = self.processes_partial(job)?;
         let process = processes
             .into_iter()
@@ -65,7 +68,6 @@ impl Windows<'_> {
         match p {
             Plugin::WinVaddump => return self.run_vaddump(&process, &vm, options, r, job),
             Plugin::WinDlldump => return self.run_dlldump(&process, &vm, options, r, job),
-            Plugin::WinDumpfiles => return self.run_dumpfiles(&process, options, r, job),
             _ => {}
         }
         let mut regions = if p == Plugin::WinMemdump {

@@ -362,7 +362,18 @@
       "HistoryBufferMax": 148,
       "Title": 1672,
       "HistoryList": -760,
-      "HistoryBufferCount": -752
+      "HistoryBufferCount": -752,
+      "CurrentScreenBuffer": 1384,
+      "GetScreenBuffer": 1800,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 32,
+      "BufferStart": 112,
+      "BufferRows": 8,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-17763-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-17763-x64.json",
@@ -370,7 +381,18 @@
       "HistoryBufferMax": 148,
       "Title": 1672,
       "HistoryList": -760,
-      "HistoryBufferCount": -752
+      "HistoryBufferCount": -752,
+      "CurrentScreenBuffer": 1384,
+      "GetScreenBuffer": 1800,
+      "ScreenNext": 36,
+      "TextBufferInfo": 32,
+      "BufferCapacity": 32,
+      "BufferStart": 112,
+      "BufferRows": 8,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-18362-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-18362-x64.json",
@@ -378,7 +400,18 @@
       "HistoryBufferMax": 148,
       "Title": 1680,
       "HistoryList": -768,
-      "HistoryBufferCount": -760
+      "HistoryBufferCount": -760,
+      "CurrentScreenBuffer": 1392,
+      "GetScreenBuffer": 1808,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 32,
+      "BufferStart": 88,
+      "BufferRows": 8,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-19041-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-19041-x64.json",
@@ -386,7 +419,18 @@
       "HistoryBufferMax": 148,
       "Title": 1688,
       "HistoryList": -352,
-      "HistoryBufferCount": -344
+      "HistoryBufferCount": -344,
+      "CurrentScreenBuffer": 1392,
+      "GetScreenBuffer": 1816,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 32,
+      "BufferStart": 88,
+      "BufferRows": 8,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-20348-1970-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-20348-1970-x64.json",
@@ -394,7 +438,18 @@
       "HistoryBufferMax": 140,
       "Title": 1552,
       "HistoryList": 9320,
-      "HistoryBufferCount": 9328
+      "HistoryBufferCount": 9328,
+      "CurrentScreenBuffer": 1296,
+      "GetScreenBuffer": 1680,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 40,
+      "BufferStart": 96,
+      "BufferRows": 16,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-20348-2461-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-20348-2461-x64.json",
@@ -402,7 +457,18 @@
       "HistoryBufferMax": 140,
       "Title": 1552,
       "HistoryList": 9176,
-      "HistoryBufferCount": 9184
+      "HistoryBufferCount": 9184,
+      "CurrentScreenBuffer": 1296,
+      "GetScreenBuffer": 1680,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 40,
+      "BufferStart": 96,
+      "BufferRows": 16,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-20348-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-20348-x64.json",
@@ -410,7 +476,18 @@
       "HistoryBufferMax": 140,
       "Title": 1552,
       "HistoryList": -288,
-      "HistoryBufferCount": -280
+      "HistoryBufferCount": -280,
+      "CurrentScreenBuffer": 1296,
+      "GetScreenBuffer": 1680,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 40,
+      "BufferStart": 96,
+      "BufferRows": 16,
+      "RowInline": false,
+      "RowSize": 96,
+      "RowLength": 64,
+      "CharRow": 8
     },
     "consoles-win10-22000-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-22000-x64.json",
@@ -418,7 +495,18 @@
       "HistoryBufferMax": 140,
       "Title": 1616,
       "HistoryList": -920,
-      "HistoryBufferCount": -912
+      "HistoryBufferCount": -912,
+      "CurrentScreenBuffer": 1296,
+      "GetScreenBuffer": 1664,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 6,
+      "BufferStart": 80,
+      "BufferRows": 8,
+      "RowInline": true,
+      "RowSize": 480,
+      "RowLength": -18,
+      "CharRow": 0
     },
     "consoles-win10-22621-3527-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-22621-3527-x64.json",
@@ -426,7 +514,18 @@
       "HistoryBufferMax": 2516,
       "Title": 2912,
       "HistoryList": 10640,
-      "HistoryBufferCount": 10648
+      "HistoryBufferCount": 10648,
+      "CurrentScreenBuffer": 2632,
+      "GetScreenBuffer": 3008,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 6,
+      "BufferStart": 72,
+      "BufferRows": 8,
+      "RowInline": true,
+      "RowSize": 472,
+      "RowLength": 8,
+      "CharRow": 0
     },
     "consoles-win10-22621-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-22621-x64.json",
@@ -434,7 +533,18 @@
       "HistoryBufferMax": 2516,
       "Title": 2912,
       "HistoryList": 10664,
-      "HistoryBufferCount": 10672
+      "HistoryBufferCount": 10672,
+      "CurrentScreenBuffer": 2632,
+      "GetScreenBuffer": 3008,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 6,
+      "BufferStart": 72,
+      "BufferRows": 8,
+      "RowInline": true,
+      "RowSize": 480,
+      "RowLength": 8,
+      "CharRow": 0
     },
     "consoles-win10-25398-x64": {
       "source": "https://raw.githubusercontent.com/volatilityfoundation/volatility3/v2.28.0/volatility3/framework/symbols/windows/consoles/consoles-win10-25398-x64.json",
@@ -442,7 +552,18 @@
       "HistoryBufferMax": 2708,
       "Title": 3120,
       "HistoryList": -360,
-      "HistoryBufferCount": -352
+      "HistoryBufferCount": -352,
+      "CurrentScreenBuffer": 2824,
+      "GetScreenBuffer": 3216,
+      "ScreenNext": 64,
+      "TextBufferInfo": 56,
+      "BufferCapacity": 10,
+      "BufferStart": 88,
+      "BufferRows": 16,
+      "RowInline": false,
+      "RowSize": 464,
+      "RowLength": 8,
+      "CharRow": 0
     }
   }
 }

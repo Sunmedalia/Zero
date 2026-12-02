@@ -335,13 +335,39 @@ impl Linux<'_> {
     }
 
     /// vmayarascan: every readable VMA of each task, scanned with YARA-X rules or literal byte patterns.
+    #[cfg(test)]
     pub(crate) fn vma_yara_scan(&self, spec: &crate::yara::YaraSpec, job: &Job) -> Result<Results> {
+        self.vma_yara_scan_with_options(spec, &crate::analysis::Options::default(), job)
+    }
+
+    pub(crate) fn vma_yara_scan_with_options(
+        &self,
+        spec: &crate::yara::YaraSpec,
+        options: &crate::analysis::Options,
+        job: &Job,
+    ) -> Result<Results> {
         let (mut r, tasks) = self.tasks(Plugin::Vmayarascan, job)?;
         use crate::pattern::HIT_LIMIT;
         use crate::yara::StopReason;
 
+        let pid_filter: Option<HashSet<String>> =
+            if options.pid.is_none() && options.pids.is_empty() {
+                None
+            } else {
+                let mut set = HashSet::new();
+                if let Some(pid) = options.pid {
+                    set.insert(pid.to_string());
+                }
+                for &pid in &options.pids {
+                    set.insert(pid.to_string());
+                }
+                Some(set)
+            };
         let mut scanner = spec.scanner();
-        for task in tasks {
+        for task in tasks
+            .into_iter()
+            .filter(|t| pid_filter.as_ref().is_none_or(|set| set.contains(&t.pid)))
+        {
             job.check()?;
             let read = (|| -> Result<bool> {
                 let mm = self.number(task.address, "task_struct", "mm")?;
