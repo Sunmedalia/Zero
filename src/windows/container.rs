@@ -302,12 +302,29 @@ fn extract_dump_header_fault(
         && crash.exception_code.is_none()
         && crash.exception_address.is_none()
     {
+        const PAGE_SENTINEL_32: u64 = 0x4547_4150;
+        const PAGE_SENTINEL_64: u64 = 0x4547_4150_4547_4150;
         r.bytes(exc_offset, exc_size)?;
         let code = r.uint(exc_offset, 4)?;
         let address = r.uint(exc_offset + exc_addr_rel, width)?;
-        if code != 0 || address != 0 {
-            crash.exception_code = (code != 0).then(|| u32::try_from(code)).transpose()?;
-            crash.exception_address = (address != 0).then_some(address);
+        let addr_sentinel = if wide {
+            PAGE_SENTINEL_64
+        } else {
+            PAGE_SENTINEL_32
+        };
+        let addr_canonical = match arch {
+            Architecture::X64 => (address >> 47) == 0 || (address >> 47) == 0x1ffff,
+            Architecture::Arm64 => (address >> 48) == 0 || (address >> 48) == 0xffff,
+            Architecture::X86 => address <= u32::MAX as u64,
+            Architecture::Auto => false,
+        };
+        if code != PAGE_SENTINEL_32 {
+            let code_valid = code != 0;
+            let addr_valid = address != 0 && address != addr_sentinel && addr_canonical;
+            if code_valid || addr_valid {
+                crash.exception_code = code_valid.then(|| u32::try_from(code)).transpose()?;
+                crash.exception_address = addr_valid.then_some(address);
+            }
         }
     }
     Ok(())
@@ -758,7 +775,7 @@ pub(super) fn analyze(
             .rows
             .push(vec!["SavedRanges".into(), image.segments.len().to_string()]);
         *result.kernel_identity.key_mut("callstack")? =
-            super::callstack::crashinfo_callstack_summary(image, meta, job);
+            super::callstack::crashinfo_callstack_summary(image, meta, job)?;
         Windows::issue(
             &mut result,
             "dump",

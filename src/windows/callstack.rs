@@ -3,7 +3,7 @@
 use super::unwind::{
     Arm64State, CpuState, MemoryReader, ModuleInfo, ModuleTable, REG_R8, REG_R9, REG_R10, REG_R11,
     REG_RAX, REG_RBP, REG_RBX, REG_RCX, REG_RDI, REG_RDX, REG_RSI, UnwindCache, UnwindConfig,
-    UnwindOutcome, X64State, X86State, unwind_stack,
+    UnwindOutcome, X64State, X86State, is_plausible_return_address, unwind_stack,
 };
 use super::*;
 use std::collections::HashMap;
@@ -95,6 +95,9 @@ pub(super) fn container_callstack(
 
     // Summary-only dump without saved memory segments: report captured fault frame 0 only.
     if !meta.virtual_memory && !meta.kernel_virtual && image.segments.is_empty() {
+        if !requested_pids.is_empty() && !requested_pids.contains(&0) {
+            bail!("summary 小型转储仅支持内核上下文 (PID 0)");
+        }
         if meta.contexts.is_empty() {
             Windows::issue(
                 result,
@@ -103,6 +106,7 @@ pub(super) fn container_callstack(
             );
             return Ok(());
         }
+        let mut matched_any = false;
         for ctx in &meta.contexts {
             job.check()?;
             if let Some(filter_tid) = options.tid
@@ -110,6 +114,7 @@ pub(super) fn container_callstack(
             {
                 continue;
             }
+            matched_any = true;
             let tid_str = ctx.thread_id.map(|t| t.to_string()).unwrap_or_default();
             match CpuState::from_thread_context(meta.architecture, ctx) {
                 Ok(state) => {
@@ -117,7 +122,7 @@ pub(super) fn container_callstack(
                     let sp = state.sp();
                     let module = modules.find(ip);
                     let (mod_name, symbol) =
-                        cache.format_symbol(image, module, ip, None, None, job)?;
+                        cache.format_symbol(image, module, ip, ip, None, None, None, job)?;
                     let outcome = UnwindOutcome {
                         frames: vec![super::unwind::UnwoundFrame {
                             index: 0,
@@ -148,6 +153,13 @@ pub(super) fn container_callstack(
                 Err(err) => Windows::issue(result, "summary context", format!("{err:#}")),
             }
         }
+        if !matched_any && let Some(filter_tid) = options.tid {
+            Windows::issue(
+                result,
+                "small crash",
+                format!("summary 小型转储未找到 TID {filter_tid} 对应的保存线程上下文"),
+            );
+        }
         return Ok(());
     }
 
@@ -159,6 +171,7 @@ pub(super) fn container_callstack(
             Windows::issue(result, "triage", "triage 转储未包含故障上下文");
             return Ok(());
         }
+        let mut matched_any = false;
         for ctx in &meta.contexts {
             job.check()?;
             if let Some(filter_tid) = options.tid
@@ -166,6 +179,7 @@ pub(super) fn container_callstack(
             {
                 continue;
             }
+            matched_any = true;
             let tid_str = ctx.thread_id.map(|t| t.to_string()).unwrap_or_default();
             match CpuState::from_thread_context(meta.architecture, ctx) {
                 Ok(state) => {
@@ -190,6 +204,13 @@ pub(super) fn container_callstack(
                 }
                 Err(err) => Windows::issue(result, "triage context", format!("{err:#}")),
             }
+        }
+        if !matched_any && let Some(filter_tid) = options.tid {
+            Windows::issue(
+                result,
+                "triage",
+                format!("triage 转储未找到 TID {filter_tid} 对应的保存线程上下文"),
+            );
         }
         return Ok(());
     }
@@ -309,14 +330,15 @@ pub(super) fn crashinfo_callstack_summary(
     image: &Image,
     meta: &container::Metadata,
     job: &Job,
-) -> serde_json::Value {
+) -> Result<serde_json::Value> {
+    job.check()?;
     if !meta.virtual_memory && !meta.kernel_virtual {
-        return serde_json::json!({
+        return Ok(serde_json::json!({
             "plugin": Plugin::WinCallstack.name(),
             "requires_symbols": !image.segments.is_empty(),
             "contexts_available": meta.contexts.len(),
             "hint": "运行 windows.callstack 展开完整调用栈"
-        });
+        }));
     }
     let Some(ctx) = meta
         .contexts
@@ -324,17 +346,17 @@ pub(super) fn crashinfo_callstack_summary(
         .find(|c| c.exception)
         .or_else(|| meta.contexts.first())
     else {
-        return serde_json::json!({
+        return Ok(serde_json::json!({
             "plugin": Plugin::WinCallstack.name(),
             "contexts_available": 0
-        });
+        }));
     };
     let Ok(state) = CpuState::from_thread_context(meta.architecture, ctx) else {
-        return serde_json::json!({
+        return Ok(serde_json::json!({
             "plugin": Plugin::WinCallstack.name(),
             "contexts_available": meta.contexts.len(),
             "error": "故障上下文缺少控制寄存器"
-        });
+        }));
     };
     let modules = ModuleTable::new(
         meta.modules
@@ -356,6 +378,7 @@ pub(super) fn crashinfo_callstack_summary(
         } else {
             "user".into()
         },
+        initial_is_return_addr: false,
     };
     match unwind_stack(state, image, &modules, &mut cache, &config, None, job) {
         Ok(outcome) => {
@@ -374,19 +397,22 @@ pub(super) fn crashinfo_callstack_summary(
                     })
                 })
                 .collect();
-            serde_json::json!({
+            Ok(serde_json::json!({
                 "plugin": Plugin::WinCallstack.name(),
                 "thread_id": ctx.thread_id,
                 "frame_count": outcome.frames.len(),
                 "complete": outcome.complete,
                 "preview": preview,
                 "diagnostics": outcome.diagnostics,
-            })
+            }))
         }
-        Err(err) => serde_json::json!({
-            "plugin": Plugin::WinCallstack.name(),
-            "error": format!("{err:#}")
-        }),
+        Err(err) => {
+            job.check()?;
+            Ok(serde_json::json!({
+                "plugin": Plugin::WinCallstack.name(),
+                "error": format!("{err:#}")
+            }))
+        }
     }
 }
 
@@ -586,6 +612,7 @@ impl Windows<'_> {
 
                 let kstack_range = self.thread_kernel_stack_range(thread);
                 let mut produced = false;
+                let mut user_produced = false;
 
                 // 1. KPRCB ProcessorState.ContextFrame if this thread is running on a CPU.
                 if let Some(ctx) = kprcb_contexts.get(&thread)
@@ -608,22 +635,25 @@ impl Windows<'_> {
                             resources,
                             job,
                         )?
-                    } else if let Some((uvm, umods, ucache)) =
-                        self.ensure_user_unwind_env(&process, &mut user_env, &mut result, job)?
-                    {
-                        let config = UnwindConfig {
-                            source_label: "kprcb_context".into(),
-                            mode_label: "user".into(),
-                            ..Default::default()
-                        };
-                        unwind_stack(state, uvm, umods, ucache, &config, resources, job)?
                     } else {
-                        UnwindOutcome {
-                            frames: Vec::new(),
-                            complete: false,
-                            diagnostics: vec![
-                                "无法打开用户态地址空间以展开 KPRCB 用户上下文".into(),
-                            ],
+                        user_produced = true;
+                        if let Some((uvm, umods, ucache)) =
+                            self.ensure_user_unwind_env(&process, &mut user_env, &mut result, job)?
+                        {
+                            let config = UnwindConfig {
+                                source_label: "kprcb_context".into(),
+                                mode_label: "user".into(),
+                                ..Default::default()
+                            };
+                            unwind_stack(state, uvm, umods, ucache, &config, resources, job)?
+                        } else {
+                            UnwindOutcome {
+                                frames: Vec::new(),
+                                complete: false,
+                                diagnostics: vec![
+                                    "无法打开用户态地址空间以展开 KPRCB 用户上下文".into(),
+                                ],
+                            }
                         }
                     };
                     produced = true;
@@ -676,7 +706,7 @@ impl Windows<'_> {
 
                 // 3. _KTHREAD.TrapFrame (user-mode trap frame or kernel-mode trap frame).
                 if let Some((trap_state, is_user)) = self.extract_trap_frame_state(thread, arch)? {
-                    if is_user {
+                    if is_user && !user_produced {
                         if let Some((uvm, umods, ucache)) =
                             self.ensure_user_unwind_env(&process, &mut user_env, &mut result, job)?
                         {
@@ -703,7 +733,7 @@ impl Windows<'_> {
                                 break 'processes;
                             }
                         }
-                    } else if !produced {
+                    } else if !is_user && !produced {
                         let config = UnwindConfig {
                             stack_range: kstack_range,
                             source_label: "trap_frame".into(),
@@ -757,7 +787,15 @@ impl Windows<'_> {
                             break;
                         };
                         if self.vm.kernel(word)
-                            && kernel_table.find(word.saturating_sub(1)).is_some()
+                            && is_plausible_return_address(
+                                arch,
+                                word,
+                                &self.vm,
+                                &kernel_table,
+                                &mut kernel_cache,
+                                job,
+                            )?
+                            .is_some()
                         {
                             found_ip = Some((word, scan_at + width as u64));
                             break;
@@ -781,6 +819,7 @@ impl Windows<'_> {
                             stack_range: Some(range),
                             source_label: "kernel_stack_scan".into(),
                             mode_label: "kernel".into(),
+                            initial_is_return_addr: true,
                             ..Default::default()
                         };
                         let mut outcome = unwind_stack(
@@ -859,6 +898,7 @@ impl Windows<'_> {
         result: &mut Results,
         job: &Job,
     ) -> Result<HashMap<u64, container::ThreadContext>> {
+        job.check()?;
         let mut map = HashMap::new();
         let isf = self.vm.isf;
         if isf.offset("_KPRCB", "CurrentThread").is_err()
@@ -867,8 +907,12 @@ impl Windows<'_> {
         {
             return Ok(map);
         }
-        let Ok(roots) = self.processor_roots(result, job) else {
-            return Ok(map);
+        let roots = match self.processor_roots(result, job) {
+            Ok(roots) => roots,
+            Err(_) => {
+                job.check()?;
+                return Ok(map);
+            }
         };
         let min_len = match arch {
             Architecture::X86 => 204usize,
@@ -909,7 +953,11 @@ impl Windows<'_> {
         kstack_range: Option<(u64, u64)>,
     ) -> Option<(CpuState, &'static str)> {
         let isf = self.vm.isf;
-        let ret_off = isf.offset("_KSWITCH_FRAME", "Return").ok()?;
+        let (ret_field, ret_off) = ["Return", "RetAddr"].into_iter().find_map(|field| {
+            isf.offset("_KSWITCH_FRAME", field)
+                .ok()
+                .map(|off| (field, off))
+        })?;
         let ksp = self.number(thread, "_ETHREAD", "Tcb.KernelStack").ok()?;
         if !self.vm.kernel(ksp) {
             return None;
@@ -919,7 +967,7 @@ impl Windows<'_> {
         {
             return None;
         }
-        let ret_ip = self.vm.number(ksp, "_KSWITCH_FRAME", "Return").ok()?;
+        let ret_ip = self.vm.number(ksp, "_KSWITCH_FRAME", ret_field).ok()?;
         if !self.vm.kernel(ret_ip) {
             return None;
         }
@@ -993,6 +1041,23 @@ impl Windows<'_> {
                 if rip == 0 || rsp == 0 {
                     return Ok(None);
                 }
+                let seg_cs = self.number(trap, "_KTRAP_FRAME", "SegCs").ok();
+                let is_user = seg_cs.map_or(!self.vm.kernel(rip), |cs| cs & 3 == 3);
+                // WOW64 32-bit compatibility mode on x64 uses user code selector 0x23.
+                if is_user && seg_cs.is_some_and(|cs| (cs & 0xffff) == 0x23) {
+                    let Ok(eip) = u32::try_from(rip) else {
+                        return Ok(None);
+                    };
+                    let Ok(esp) = u32::try_from(rsp) else {
+                        return Ok(None);
+                    };
+                    let ebp = self
+                        .number(trap, "_KTRAP_FRAME", "Rbp")
+                        .ok()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v != 0);
+                    return Ok(Some((CpuState::X86(X86State::new(eip, esp, ebp)), true)));
+                }
                 let mut state = X64State::new(rip, rsp);
                 for (field, idx) in [
                     ("Rax", REG_RAX),
@@ -1011,9 +1076,6 @@ impl Windows<'_> {
                         state.set_reg(idx, val);
                     }
                 }
-                let is_user = self
-                    .number(trap, "_KTRAP_FRAME", "SegCs")
-                    .map_or(!self.vm.kernel(rip), |cs| cs & 3 == 3);
                 Ok(Some((CpuState::X64(Box::new(state)), is_user)))
             }
             Architecture::X86 => {
@@ -1028,17 +1090,26 @@ impl Windows<'_> {
                     .map_or(!self.vm.kernel(eip_u64), |cs| cs & 3 == 3);
                 let esp_u64 = if is_user {
                     self.number(trap, "_KTRAP_FRAME", "HardwareEsp")
-                        .or_else(|_| self.number(trap, "_KTRAP_FRAME", "TempEsp"))
+                        .ok()
+                        .filter(|&v| v != 0)
+                        .or_else(|| {
+                            self.number(trap, "_KTRAP_FRAME", "TempEsp")
+                                .ok()
+                                .filter(|&v| v != 0)
+                        })
                 } else {
                     self.number(trap, "_KTRAP_FRAME", "TempEsp")
-                        .or_else(|_| self.field(trap, "_KTRAP_FRAME", "HardwareEsp"))
+                        .ok()
+                        .filter(|&v| v != 0)
+                        .or_else(|| {
+                            self.field(trap, "_KTRAP_FRAME", "HardwareEsp")
+                                .ok()
+                                .filter(|&v| v != 0)
+                        })
                 };
-                let Ok(esp_u64) = esp_u64 else {
+                let Some(esp_u64) = esp_u64 else {
                     return Ok(None);
                 };
-                if esp_u64 == 0 {
-                    return Ok(None);
-                }
                 let eip = u32::try_from(eip_u64)?;
                 let esp = u32::try_from(esp_u64)?;
                 let ebp = self
@@ -1086,26 +1157,32 @@ impl Windows<'_> {
                 Ok(vm) => {
                     let mut mods = Vec::new();
                     let mut seen_bases = HashSet::new();
-                    if let Ok(dlls) = self.dlls_partial(process, job, Some(result)) {
-                        for (base, size, path, _) in dlls {
-                            if seen_bases.insert(base) {
-                                mods.push(ModuleInfo::new(base, size, path));
+                    match self.dlls_partial(process, job, Some(result)) {
+                        Ok(dlls) => {
+                            for (base, size, path, _) in dlls {
+                                if seen_bases.insert(base) {
+                                    mods.push(ModuleInfo::new(base, size, path));
+                                }
                             }
                         }
+                        Err(_) => job.check()?,
                     }
-                    if let Ok(vads) = self.vads_partial_order(process, job, Some(result), true) {
-                        for vad in vads {
-                            if vad.path.contains('\\')
-                                && vad.end > vad.start
-                                && seen_bases.insert(vad.start)
-                            {
-                                mods.push(ModuleInfo::new(
-                                    vad.start,
-                                    vad.end - vad.start,
-                                    vad.path,
-                                ));
+                    match self.vads_partial_order(process, job, Some(result), true) {
+                        Ok(vads) => {
+                            for vad in vads {
+                                if vad.path.contains('\\')
+                                    && vad.end > vad.start
+                                    && seen_bases.insert(vad.start)
+                                {
+                                    mods.push(ModuleInfo::new(
+                                        vad.start,
+                                        vad.end - vad.start,
+                                        vad.path,
+                                    ));
+                                }
                             }
                         }
+                        Err(_) => job.check()?,
                     }
                     Some((vm, ModuleTable::new(mods), UnwindCache::new()))
                 }
@@ -1951,5 +2028,631 @@ mod tests {
         assert!(r.rows[0][9].contains("mode=user"));
         assert_eq!(r.rows[1][7], "userapp.dll!UserCaller+0x20");
         assert_eq!(r.rows[1][8], "unwind_info");
+    }
+
+    #[test]
+    fn wow64_trap_frame_and_x86_kernel_trap_and_kswitch_retaddr() {
+        // 1. x64 image with a WOW64 user-mode _KTRAP_FRAME (SegCs = 0x23) must unwind as 32-bit x86 EBP chain.
+        let (mut b, mut isf) = fixture();
+        let ptr = |offset| json!({"offset": offset, "type": {"kind": "pointer"}});
+        isf.data["user_types"]["_EPROCESS"]["fields"]["ThreadListHead"] =
+            json!({"offset": 144, "type": {"kind": "struct", "name": "_LIST_ENTRY"}});
+        isf.data["user_types"]["_ETHREAD"] = json!({
+            "size": 96,
+            "fields": {
+                "ThreadListEntry": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                "Cid": {"offset": 16, "type": {"kind": "struct", "name": "_CLIENT_ID"}},
+                "Tcb": {"offset": 32, "type": {"kind": "struct", "name": "_KTHREAD"}}
+            }
+        });
+        isf.data["user_types"]["_CLIENT_ID"] =
+            json!({"size": 16, "fields": {"UniqueProcess": ptr(0), "UniqueThread": ptr(8)}});
+        isf.data["user_types"]["_KTHREAD"] = json!({
+            "size": 48,
+            "fields": { "State": ptr(0), "TrapFrame": ptr(8) }
+        });
+        isf.data["user_types"]["_KTRAP_FRAME"] = json!({
+            "size": 32,
+            "fields": { "Rip": ptr(0), "Rsp": ptr(8), "Rbp": ptr(16), "SegCs": ptr(24) }
+        });
+        isf.data["user_types"]["_PEB"] = json!({"size": 16, "fields": {"Ldr": ptr(0)}});
+        isf.data["user_types"]["_PEB_LDR_DATA"] = json!({
+            "size": 16,
+            "fields": { "InLoadOrderModuleList": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}} }
+        });
+        isf.data["user_types"]["_LDR_DATA_TABLE_ENTRY"] = json!({
+            "size": 48,
+            "fields": {
+                "InLoadOrderLinks": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                "DllBase": ptr(16),
+                "SizeOfImage": ptr(24),
+                "FullDllName": {"offset": 32, "type": {"kind": "struct", "name": "_UNICODE_STRING"}}
+            }
+        });
+        isf.data["user_types"]["_KLDR_DATA_TABLE_ENTRY"] = json!({
+            "size": 48,
+            "fields": {
+                "InLoadOrderLinks": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                "DllBase": ptr(16),
+                "SizeOfImage": ptr(24),
+                "BaseDllName": {"offset": 32, "type": {"kind": "struct", "name": "_UNICODE_STRING"}}
+            }
+        });
+
+        b.resize(0x20000, 0);
+        put(&mut b, 0x1000, 0x2003); // PML4[0]
+        // Map VA 0x10000..0x14000 -> phys 0x14000..0x18000 (32-bit wow32.dll)
+        for i in 0..4u64 {
+            put(
+                &mut b,
+                0x4000 + (0x10 + i as usize) * 8,
+                (0x14000 + i * 4096) | 3,
+            );
+        }
+        // Map VA 0x17000 -> phys 0x1a000 (32-bit WOW64 stack)
+        put(&mut b, 0x4000 + 0x17 * 8, 0x1a000 | 3);
+        // Map VA 0x18000 -> phys 0x1b000 (PEB/LDR)
+        put(&mut b, 0x4000 + 0x18 * 8, 0x1b000 | 3);
+
+        // 32-bit EBP chain at VA 0x17100: [ebp0] = 0x17120, [ebp0+4] = 0x11500; [0x17120] = 0, [0x17124] = 0
+        b[0x1a100..0x1a104].copy_from_slice(&0x17120u32.to_le_bytes());
+        b[0x1a104..0x1a108].copy_from_slice(&0x11500u32.to_le_bytes());
+        b[0x1a120..0x1a124].copy_from_slice(&0u32.to_le_bytes());
+        b[0x1a124..0x1a128].copy_from_slice(&0u32.to_le_bytes());
+
+        // PEB/LDR with 32-bit module wow32.dll @ 0x10000 (size 0x4000)
+        put(&mut b, 0xa068, 0x18000);
+        put(&mut b, 0x1b000, 0x18020);
+        put(&mut b, 0x1b020, 0x18040);
+        put(&mut b, 0x1b028, 0x18040);
+        put(&mut b, 0x1b040, 0x18020);
+        put(&mut b, 0x1b048, 0x18020);
+        put(&mut b, 0x1b050, 0x10000);
+        put(&mut b, 0x1b058, 0x4000);
+        let dll_name: Vec<u8> = "C:\\Windows\\SysWOW64\\wow32.dll"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        b[0x1b060..0x1b062].copy_from_slice(&(dll_name.len() as u16).to_le_bytes());
+        b[0x1b062..0x1b064].copy_from_slice(&(dll_name.len() as u16).to_le_bytes());
+        put(&mut b, 0x1b068, 0x18100);
+        b[0x1b100..0x1b100 + dll_name.len()].copy_from_slice(&dll_name);
+
+        // Thread TID 350 with WOW64 SegCs = 0x23
+        put(&mut b, 0xa090, K + 0x3000);
+        put(&mut b, 0xa098, K + 0x3000);
+        put(&mut b, 0xb000, K + 0x2090);
+        put(&mut b, 0xb008, K + 0x2090);
+        put(&mut b, 0xb010, 8);
+        put(&mut b, 0xb018, 350);
+        put(&mut b, 0xb020, 2);
+        put(&mut b, 0xb028, K + 0x7200);
+        put(&mut b, 0xf200, 0x11200); // Rip (32-bit EIP)
+        put(&mut b, 0xf208, 0x170e0); // Rsp (32-bit ESP)
+        put(&mut b, 0xf210, 0x17100); // Rbp (32-bit EBP)
+        put(&mut b, 0xf218, 0x23); // SegCs = WOW64 32-bit user mode!
+
+        let img = image(&b);
+        let engine = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let r = engine
+            .callstack(
+                &Options {
+                    pid: Some(8),
+                    tid: Some(350),
+                    ..Default::default()
+                },
+                None,
+                &Job::default(),
+            )
+            .unwrap();
+        assert_eq!(r.rows.len(), 2, "{:?} {:?}", r.rows, r.diagnostics);
+        assert_eq!(r.rows[0][7], "wow32.dll+0x1200");
+        assert_eq!(r.rows[0][8], "context");
+        assert_eq!(r.rows[1][7], "wow32.dll+0x1500");
+        assert_eq!(r.rows[1][8], "frame_pointer");
+
+        // 2. x86 RAW image:
+        //    - Thread 201: _KSWITCH_FRAME uses "RetAddr" (real x86 symbol name, NOT "Return").
+        //    - Thread 202: x86 kernel _KTRAP_FRAME with TempEsp == 0 falls back to &HardwareEsp.
+        let k32 = 0x8000_0000u64;
+        let put32 = |buf: &mut [u8], off: usize, val: u32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let p32 = |offset| json!({"offset": offset, "type": {"kind": "pointer"}});
+        let u32_t = |offset| json!({"offset": offset, "type": {"kind": "base", "name": "u32"}});
+        let isf32_data = json!({
+            "metadata": {"windows": {"pdb": {"database": "ntkrnlpa.pdb", "GUID": "00112233445566778899AABBCCDDEEFF", "age": 1, "machine_type": 0x14c}}},
+            "base_types": {"pointer": {"size": 4}, "u32": {"size": 4}, "u16": {"size": 2}},
+            "symbols": {
+                "PsInitialSystemProcess": {"address": 0x380},
+                "PsActiveProcessHead": {"address": 0x400},
+                "NtBuildNumber": {"address": 0x200},
+                "PsLoadedModuleList": {"address": 0x700},
+                "KiSwapContext": {"address": 0x1000},
+                "KiTrap0E": {"address": 0x1200},
+                "NtCaller32": {"address": 0x1400}
+            },
+            "user_types": {
+                "_EPROCESS": {"size": 0x100, "fields": {
+                    "ActiveProcessLinks": {"offset": 16, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                    "UniqueProcessId": p32(24),
+                    "InheritedFromUniqueProcessId": p32(28),
+                    "ImageFileName": {"offset": 32, "type": {"kind": "array", "count": 16}},
+                    "ActiveThreads": u32_t(48),
+                    "CreateTime": u32_t(52),
+                    "ExitTime": u32_t(56),
+                    "Peb": p32(60),
+                    "Pcb": {"offset": 64, "type": {"kind": "struct", "name": "_KPROCESS"}},
+                    "ThreadListHead": {"offset": 72, "type": {"kind": "struct", "name": "_LIST_ENTRY"}}
+                }},
+                "_KPROCESS": {"size": 4, "fields": {"DirectoryTableBase": u32_t(0)}},
+                "_LIST_ENTRY": {"size": 8, "fields": {"Flink": p32(0), "Blink": p32(4)}},
+                "_UNICODE_STRING": {"size": 8, "fields": {
+                    "Length": {"offset": 0, "type": {"kind": "base", "name": "u16"}},
+                    "MaximumLength": {"offset": 2, "type": {"kind": "base", "name": "u16"}},
+                    "Buffer": p32(4)
+                }},
+                "_KLDR_DATA_TABLE_ENTRY": {"size": 32, "fields": {
+                    "InLoadOrderLinks": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                    "DllBase": p32(8),
+                    "SizeOfImage": p32(12),
+                    "BaseDllName": {"offset": 16, "type": {"kind": "struct", "name": "_UNICODE_STRING"}}
+                }},
+                "_ETHREAD": {"size": 64, "fields": {
+                    "ThreadListEntry": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                    "Cid": {"offset": 8, "type": {"kind": "struct", "name": "_CLIENT_ID"}},
+                    "Tcb": {"offset": 16, "type": {"kind": "struct", "name": "_KTHREAD"}}
+                }},
+                "_CLIENT_ID": {"size": 8, "fields": {"UniqueProcess": p32(0), "UniqueThread": p32(4)}},
+                "_KTHREAD": {"size": 32, "fields": {
+                    "State": u32_t(0),
+                    "KernelStack": p32(4),
+                    "StackLimit": p32(8),
+                    "StackBase": p32(12),
+                    "TrapFrame": p32(16)
+                }},
+                "_KSWITCH_FRAME": {"size": 16, "fields": {
+                    "Ebp": p32(0),
+                    "ExceptionList": p32(4),
+                    "ApcBypassDisable": u32_t(8),
+                    "RetAddr": p32(12)
+                }},
+                "_KTRAP_FRAME": {"size": 24, "fields": {
+                    "Ebp": p32(0),
+                    "Eip": p32(4),
+                    "SegCs": u32_t(8),
+                    "TempEsp": p32(12),
+                    "HardwareEsp": p32(16)
+                }}
+            }
+        });
+        let isf32 =
+            Isf::parse(&serde_json::to_vec(&isf32_data).unwrap(), "x86.json".into()).unwrap();
+        let mut raw32 = vec![0u8; 0x30000];
+        // x86 32-bit paging: PD @ 0x1000, PD[512] (0x1800) -> PT @ 0x2003, map 32 pages 0x8000_0000.. -> 0x8000..
+        put32(&mut raw32, 0x1800, 0x2003);
+        for i in 0..32u32 {
+            put32(&mut raw32, 0x2000 + (i as usize) * 4, 0x8003 + i * 4096);
+        }
+        // Minimal PE32 header for ntoskrnl at phys 0x8000 (size 0x8000)
+        raw32[0x8000..0x8002].copy_from_slice(b"MZ");
+        put32(&mut raw32, 0x803c, 0x80);
+        raw32[0x8080..0x8084].copy_from_slice(b"PE\0\0");
+        raw32[0x8084..0x8086].copy_from_slice(&0x14cu16.to_le_bytes());
+        raw32[0x8094..0x8096].copy_from_slice(&224u16.to_le_bytes());
+        raw32[0x8098..0x809a].copy_from_slice(&0x10bu16.to_le_bytes());
+        put32(&mut raw32, 0x8098 + 56, 0x8000);
+        // ActiveProcessList with single System process (PID 4) at k32 + 0x2000 (phys 0xa000)
+        put32(&mut raw32, 0x8380, (k32 + 0x2000) as u32);
+        put32(&mut raw32, 0x8400, (k32 + 0x2010) as u32);
+        put32(&mut raw32, 0x8404, (k32 + 0x2010) as u32);
+        put32(&mut raw32, 0x8700, (k32 + 0x700) as u32);
+        put32(&mut raw32, 0x8704, (k32 + 0x700) as u32);
+        put32(&mut raw32, 0xa010, (k32 + 0x400) as u32);
+        put32(&mut raw32, 0xa014, (k32 + 0x400) as u32);
+        put32(&mut raw32, 0xa018, 4); // PID
+        raw32[0xa020..0xa026].copy_from_slice(b"System");
+        put32(&mut raw32, 0xa030, 2); // ActiveThreads
+        put32(&mut raw32, 0xa040, 0x1000); // DTB
+        // ThreadListHead at 0xa048 -> Thread 201 (k32+0x3000, phys 0xb000) <-> Thread 202 (k32+0x3100, phys 0xb100)
+        put32(&mut raw32, 0xa048, (k32 + 0x3000) as u32);
+        put32(&mut raw32, 0xa04c, (k32 + 0x3100) as u32);
+        // Thread 201: _KSWITCH_FRAME with RetAddr at k32 + 0x7080 (phys 0xf080), stack [0x7000..0x7200)
+        put32(&mut raw32, 0xb000, (k32 + 0x3100) as u32);
+        put32(&mut raw32, 0xb004, (k32 + 0x2048) as u32);
+        put32(&mut raw32, 0xb008, 4);
+        put32(&mut raw32, 0xb00c, 201);
+        put32(&mut raw32, 0xb010, 5); // Waiting
+        put32(&mut raw32, 0xb014, (k32 + 0x7080) as u32); // KernelStack
+        put32(&mut raw32, 0xb018, (k32 + 0x7000) as u32); // StackLimit
+        put32(&mut raw32, 0xb01c, (k32 + 0x7200) as u32); // StackBase
+        put32(&mut raw32, 0xb020, 0); // TrapFrame
+        // _KSWITCH_FRAME @ 0xf080: Ebp = k32+0x70c0, RetAddr = KiSwapContext+0x20
+        put32(&mut raw32, 0xf080, (k32 + 0x70c0) as u32);
+        put32(&mut raw32, 0xf08c, (k32 + 0x1020) as u32);
+        // EBP frame at k32+0x70c0: saved_ebp = k32+0x7100, ret = NtCaller32+0x14; [0x7100] = (0, 0) clean end
+        put32(&mut raw32, 0xf0c0, (k32 + 0x7100) as u32);
+        put32(&mut raw32, 0xf0c4, (k32 + 0x1414) as u32);
+        put32(&mut raw32, 0xf100, 0);
+        put32(&mut raw32, 0xf104, 0);
+        // Thread 202: kernel _KTRAP_FRAME @ k32 + 0x7200 (phys 0xf200) with TempEsp == 0!
+        // &HardwareEsp is k32 + 0x7210; Ebp = k32 + 0x7240 (> &HardwareEsp) chains to NtCaller32+0x28!
+        put32(&mut raw32, 0xb100, (k32 + 0x2048) as u32);
+        put32(&mut raw32, 0xb104, (k32 + 0x3000) as u32);
+        put32(&mut raw32, 0xb108, 4);
+        put32(&mut raw32, 0xb10c, 202);
+        put32(&mut raw32, 0xb110, 2); // Running
+        put32(&mut raw32, 0xb114, 0); // KernelStack
+        put32(&mut raw32, 0xb118, (k32 + 0x7200) as u32);
+        put32(&mut raw32, 0xb11c, (k32 + 0x7400) as u32);
+        put32(&mut raw32, 0xb120, (k32 + 0x7200) as u32); // TrapFrame
+        put32(&mut raw32, 0xf200, (k32 + 0x7240) as u32); // Ebp
+        put32(&mut raw32, 0xf204, (k32 + 0x1210) as u32); // Eip = KiTrap0E+0x10
+        put32(&mut raw32, 0xf208, 0x08); // SegCs = kernel (ring 0)
+        put32(&mut raw32, 0xf20c, 0); // TempEsp == 0 -> must fall back to &HardwareEsp!
+        put32(&mut raw32, 0xf240, (k32 + 0x7280) as u32); // saved_ebp -> clean terminating frame
+        put32(&mut raw32, 0xf244, (k32 + 0x1428) as u32); // ret = NtCaller32+0x28
+        put32(&mut raw32, 0xf280, 0);
+        put32(&mut raw32, 0xf284, 0);
+
+        let img32 = image(&raw32);
+        let eng32 = Windows {
+            vm: Memory::new(&img32, 0x1000, &isf32, None),
+            base: k32,
+            pdb: PdbIdentity::from_isf(&isf32).unwrap(),
+        };
+        let r32 = eng32
+            .callstack(&Options::default(), None, &Job::default())
+            .unwrap();
+        // Thread 201 (2 frames via _KSWITCH_FRAME.RetAddr) + Thread 202 (2 frames via &HardwareEsp)
+        assert_eq!(r32.rows.len(), 4, "{:?} {:?}", r32.rows, r32.diagnostics);
+        assert_eq!(r32.rows[0][2], "201");
+        assert_eq!(r32.rows[0][7], "ntoskrnl.exe!KiSwapContext+0x20");
+        assert!(r32.rows[0][9].contains("kswitch_frame"));
+        assert_eq!(r32.rows[1][2], "201");
+        assert_eq!(r32.rows[1][7], "ntoskrnl.exe!NtCaller32+0x14");
+        assert_eq!(r32.rows[2][2], "202");
+        assert_eq!(r32.rows[2][5], hex(k32 + 0x7210)); // &HardwareEsp!
+        assert_eq!(r32.rows[2][7], "ntoskrnl.exe!KiTrap0E+0x10");
+        assert_eq!(r32.rows[3][2], "202");
+        assert_eq!(r32.rows[3][7], "ntoskrnl.exe!NtCaller32+0x28");
+    }
+
+    #[test]
+    fn kprcb_user_skips_stale_trap_cancellation_container_filters_and_kernel_scan_pdata() {
+        use std::sync::atomic::Ordering;
+
+        let (mut b, mut isf) = fixture();
+        let ptr = |offset| json!({"offset": offset, "type": {"kind": "pointer"}});
+        isf.data["symbols"]["KeNumberProcessors"] =
+            json!({"address": 0x260, "type": {"kind": "base", "name": "u16"}});
+        isf.data["symbols"]["KiProcessorBlock"] = json!({"address": 0x270});
+        isf.data["symbols"]["FuncA"] = json!({"address": 0x1000});
+        isf.data["symbols"]["FuncB"] = json!({"address": 0x1100});
+        isf.data["symbols"]["FuncCaller"] = json!({"address": 0x1200});
+        isf.data["user_types"]["_EPROCESS"]["fields"]["ThreadListHead"] =
+            json!({"offset": 144, "type": {"kind": "struct", "name": "_LIST_ENTRY"}});
+        isf.data["user_types"]["_ETHREAD"] = json!({
+            "size": 128,
+            "fields": {
+                "ThreadListEntry": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                "Cid": {"offset": 16, "type": {"kind": "struct", "name": "_CLIENT_ID"}},
+                "Tcb": {"offset": 32, "type": {"kind": "struct", "name": "_KTHREAD"}}
+            }
+        });
+        isf.data["user_types"]["_CLIENT_ID"] =
+            json!({"size": 16, "fields": {"UniqueProcess": ptr(0), "UniqueThread": ptr(8)}});
+        isf.data["user_types"]["_KTHREAD"] = json!({
+            "size": 64,
+            "fields": {
+                "State": ptr(0),
+                "KernelStack": ptr(8),
+                "StackLimit": ptr(16),
+                "StackBase": ptr(24),
+                "TrapFrame": ptr(32)
+            }
+        });
+        isf.data["user_types"]["_KTRAP_FRAME"] = json!({
+            "size": 32,
+            "fields": { "Rip": ptr(0), "Rsp": ptr(8), "Rbp": ptr(16), "SegCs": ptr(24) }
+        });
+        isf.data["user_types"]["_KPRCB"] = json!({
+            "size": 0x200,
+            "fields": {
+                "CurrentThread": ptr(0),
+                "ProcessorState": {"offset": 16, "type": {"kind": "struct", "name": "_KPROCESSOR_STATE"}}
+            }
+        });
+        isf.data["user_types"]["_KPROCESSOR_STATE"] = json!({
+            "size": 0x180,
+            "fields": { "ContextFrame": {"offset": 0, "type": {"kind": "base", "name": "u64"}} }
+        });
+        isf.data["user_types"]["_PEB"] = json!({"size": 16, "fields": {"Ldr": ptr(0)}});
+        isf.data["user_types"]["_PEB_LDR_DATA"] = json!({
+            "size": 16,
+            "fields": { "InLoadOrderModuleList": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}} }
+        });
+        isf.data["user_types"]["_LDR_DATA_TABLE_ENTRY"] = json!({
+            "size": 48,
+            "fields": {
+                "InLoadOrderLinks": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                "DllBase": ptr(16),
+                "SizeOfImage": ptr(24),
+                "FullDllName": {"offset": 32, "type": {"kind": "struct", "name": "_UNICODE_STRING"}}
+            }
+        });
+        isf.data["user_types"]["_KLDR_DATA_TABLE_ENTRY"] = json!({
+            "size": 48,
+            "fields": {
+                "InLoadOrderLinks": {"offset": 0, "type": {"kind": "struct", "name": "_LIST_ENTRY"}},
+                "DllBase": ptr(16),
+                "SizeOfImage": ptr(24),
+                "BaseDllName": {"offset": 32, "type": {"kind": "struct", "name": "_UNICODE_STRING"}}
+            }
+        });
+
+        // Kernel PE .pdata at RVA 0x6000 (phys 0xe000): FuncA [0x1000..0x1100), FuncB [0x1100..0x1200), FuncCaller [0x1200..0x1300)
+        b[0x8098 + 56..0x8098 + 60].copy_from_slice(&0x8000u32.to_le_bytes());
+        b[0x8108 - 4..0x8108].copy_from_slice(&16u32.to_le_bytes());
+        b[0x8108 + 24..0x8108 + 28].copy_from_slice(&0x6000u32.to_le_bytes());
+        b[0x8108 + 28..0x8108 + 32].copy_from_slice(&36u32.to_le_bytes());
+        b[0xe000..0xe004].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[0xe004..0xe008].copy_from_slice(&0x1100u32.to_le_bytes());
+        b[0xe008..0xe00c].copy_from_slice(&0x6100u32.to_le_bytes());
+        b[0xe00c..0xe010].copy_from_slice(&0x1100u32.to_le_bytes());
+        b[0xe010..0xe014].copy_from_slice(&0x1200u32.to_le_bytes());
+        b[0xe014..0xe018].copy_from_slice(&0x6120u32.to_le_bytes());
+        b[0xe018..0xe01c].copy_from_slice(&0x1200u32.to_le_bytes());
+        b[0xe01c..0xe020].copy_from_slice(&0x1300u32.to_le_bytes());
+        b[0xe020..0xe024].copy_from_slice(&0x6120u32.to_le_bytes());
+        b[0xe100..0xe106].copy_from_slice(&[1, 8, 1, 0, 4, (2 | (1 << 4))]); // ALLOC_SMALL(0x10)
+        b[0xe120..0xe126].copy_from_slice(&[1, 8, 1, 0, 4, (2 | (1 << 4))]); // ALLOC_SMALL(0x10)
+
+        // Expand image for user PE + user stack + PEB/LDR + KPRCB
+        b.resize(0x20000, 0);
+        put(&mut b, 0x1000, 0x2003);
+        for i in 0..6u64 {
+            put(
+                &mut b,
+                0x4000 + (0x10 + i as usize) * 8,
+                (0x14000 + i * 4096) | 3,
+            );
+        }
+        put(&mut b, 0x4000 + 0x17 * 8, 0x1a000 | 3);
+        put(&mut b, 0x4000 + 0x18 * 8, 0x1b000 | 3);
+        let user_pe = build_x64_pe_with_two_funcs(
+            0x6000,
+            ("LiveKprcbUser", 0x1000, 0x1100),
+            ("StaleTrapUser", 0x1200, 0x1300),
+        );
+        b[0x14000..0x1a000].copy_from_slice(&user_pe);
+        // Live user stack @ 0x17100: ALLOC_SMALL(0x20) -> ret 0 (clean end)
+        put(&mut b, 0x1a120, 0);
+        // Stale trap stack @ 0x17200: ALLOC_SMALL(0x10) -> ret 0
+        put(&mut b, 0x1a210, 0);
+
+        // PEB/LDR for PID 8
+        put(&mut b, 0xa068, 0x18000);
+        put(&mut b, 0x1b000, 0x18020);
+        put(&mut b, 0x1b020, 0x18040);
+        put(&mut b, 0x1b028, 0x18040);
+        put(&mut b, 0x1b040, 0x18020);
+        put(&mut b, 0x1b048, 0x18020);
+        put(&mut b, 0x1b050, 0x10000);
+        put(&mut b, 0x1b058, 0x6000);
+        let dll_name: Vec<u8> = "C:\\Windows\\liveapp.dll"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        b[0x1b060..0x1b062].copy_from_slice(&(dll_name.len() as u16).to_le_bytes());
+        b[0x1b062..0x1b064].copy_from_slice(&(dll_name.len() as u16).to_le_bytes());
+        put(&mut b, 0x1b068, 0x18100);
+        b[0x1b100..0x1b100 + dll_name.len()].copy_from_slice(&dll_name);
+
+        // KeNumberProcessors = 1, KiProcessorBlock[0] = K + 0x5000 (phys 0xd000)
+        b[0x8260..0x8262].copy_from_slice(&1u16.to_le_bytes());
+        put(&mut b, 0x8270, K + 0x5000);
+        // KPRCB @ K + 0x5000: CurrentThread = K + 0x3000 (TID 401), ContextFrame = live user RIP 0x11020
+        put(&mut b, 0xd000, K + 0x3000);
+        write_x64_context(&mut b, 0xd010, 0x11020, 0x17100, 0);
+
+        // Link TID 401 (K+0x3000, phys 0xb000) and TID 402 (K+0x3100, phys 0xb100) on PID 8
+        put(&mut b, 0xa090, K + 0x3000);
+        put(&mut b, 0xa098, K + 0x3100);
+        // TID 401: running in user mode (KPRCB) AND has an old stale user TrapFrame -> must NOT unwind TrapFrame!
+        put(&mut b, 0xb000, K + 0x3100);
+        put(&mut b, 0xb008, K + 0x2090);
+        put(&mut b, 0xb010, 8);
+        put(&mut b, 0xb018, 401);
+        put(&mut b, 0xb020, 2);
+        put(&mut b, 0xb028, 0);
+        put(&mut b, 0xb030, K + 0x7000);
+        put(&mut b, 0xb038, K + 0x7800);
+        put(&mut b, 0xb040, K + 0x7200); // stale TrapFrame!
+        put(&mut b, 0xf200, 0x11220); // StaleTrapUser+0x20
+        put(&mut b, 0xf208, 0x17200);
+        put(&mut b, 0xf210, 0);
+        put(&mut b, 0xf218, 0x33); // user SegCs
+
+        // TID 402: NO _KSWITCH_FRAME in ISF, NO TrapFrame -> bounded kernel stack scan @ K+0x7400 (phys 0xf400)
+        put(&mut b, 0xb100, K + 0x2090);
+        put(&mut b, 0xb108, K + 0x3000);
+        put(&mut b, 0xb110, 8);
+        put(&mut b, 0xb118, 402);
+        put(&mut b, 0xb120, 5);
+        put(&mut b, 0xb128, K + 0x7400); // KernelStack
+        put(&mut b, 0xb130, K + 0x7000); // StackLimit
+        put(&mut b, 0xb138, K + 0x7800); // StackBase
+        put(&mut b, 0xb140, 0); // TrapFrame = 0
+        // Decoys on kernel stack that MUST be filtered out:
+        put(&mut b, 0xf400, K); // RVA 0 (PE header) -> skip!
+        put(&mut b, 0xf408, K + 0x0800); // RVA < 0x1000 (PE header) -> skip!
+        put(&mut b, 0xf410, K + 0x5000); // inside module .data, NOT in .pdata -> skip!
+        // Real noreturn return address right at end of FuncA [0x1000..0x1100) / entry of FuncB [0x1100..0x1200):
+        put(&mut b, 0xf418, K + 0x1100);
+        // After ALLOC_SMALL(0x10) from sp = K + 0x7420 -> ret @ K + 0x7430 = K + 0x1220 (FuncCaller+0x20)
+        put(&mut b, 0xf430, K + 0x1220);
+        put(&mut b, 0xf448, 0); // clean end for FuncCaller
+
+        let img = image(&b);
+        let engine = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+
+        // 1. TID 401: only KPRCB live user stack, NO duplicate stale TrapFrame!
+        let r_401 = engine
+            .callstack(
+                &Options {
+                    pid: Some(8),
+                    tid: Some(401),
+                    ..Default::default()
+                },
+                None,
+                &Job::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            r_401.rows.len(),
+            1,
+            "{:?} {:?}",
+            r_401.rows,
+            r_401.diagnostics
+        );
+        assert_eq!(r_401.rows[0][7], "liveapp.dll!LiveKprcbUser+0x20");
+        assert!(r_401.rows[0][9].contains("kprcb_context"));
+
+        // 2. TID 402: kernel stack scan skips PE header + non-.pdata data, picks K+0x1100,
+        //    marks initial_is_return_addr=true so ip-1 resolves to FuncA+0x100 (NOT FuncB)!
+        let r_402 = engine
+            .callstack(
+                &Options {
+                    pid: Some(8),
+                    tid: Some(402),
+                    ..Default::default()
+                },
+                None,
+                &Job::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            r_402.rows.len(),
+            2,
+            "{:?} {:?}",
+            r_402.rows,
+            r_402.diagnostics
+        );
+        assert_eq!(r_402.rows[0][7], "ntoskrnl.exe!FuncA+0x100");
+        assert_eq!(r_402.rows[0][8], "stack_scan");
+        assert_eq!(r_402.rows[1][7], "ntoskrnl.exe!FuncCaller+0x20");
+        assert_eq!(r_402.rows[1][8], "unwind_info");
+
+        // 3. Cancellation propagation in collect_kprcb_contexts and crashinfo_callstack_summary.
+        let cancelled = Job::default();
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        let mut dummy_res = engine.result(Plugin::WinCallstack);
+        assert!(
+            engine
+                .collect_kprcb_contexts(Architecture::X64, &mut dummy_res, &cancelled)
+                .is_err()
+        );
+
+        // 4. Summary-only --pid rejection, summary-only/triage unmatched --tid diagnostics,
+        //    and crashinfo_callstack_summary cancellation propagation.
+        let mut sum = vec![0u8; 8192];
+        sum[..8].copy_from_slice(b"PAGEDU64");
+        sum[48..52].copy_from_slice(&0x8664u32.to_le_bytes());
+        sum[3992..3996].copy_from_slice(&3u32.to_le_bytes());
+        write_x64_context(&mut sum, 0x348, K + 0x1020, K + 0x9000, 0);
+        let sum_img = image(&sum);
+        let sum_meta = sum_img.windows_container.as_ref().unwrap();
+        assert!(crashinfo_callstack_summary(&sum_img, sum_meta, &cancelled).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let req = Request {
+            image: Path::new("sum.dmp"),
+            symbols: dir.path(),
+            choice: None,
+            plugin: Plugin::WinCallstack,
+            cache: dir.path(),
+            use_cache: false,
+            network: false,
+        };
+        // Summary-only rejects --pid != 0
+        assert!(
+            container::analyze(
+                &sum_img,
+                &req,
+                None,
+                &Options {
+                    pid: Some(4),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .is_err()
+        );
+        // Summary-only unmatched --tid reports explicit diagnostic
+        let sum_miss = container::analyze(
+            &sum_img,
+            &req,
+            None,
+            &Options {
+                tid: Some(9999),
+                ..Default::default()
+            },
+            &Job::default(),
+        )
+        .unwrap();
+        assert!(!sum_miss.complete);
+        assert!(sum_miss.rows.is_empty());
+        assert!(
+            sum_miss.diagnostics.iter().any(|d| d.contains("9999")),
+            "{:?}",
+            sum_miss.diagnostics
+        );
+
+        // Triage unmatched --tid reports explicit diagnostic
+        let header = 4096usize;
+        let mut tri = vec![0u8; header + 0x600];
+        tri[..8].copy_from_slice(b"PAGEDUMP");
+        tri[32..36].copy_from_slice(&0x14cu32.to_le_bytes());
+        tri[3976..3980].copy_from_slice(&4u32.to_le_bytes());
+        let tri_len = tri.len() as u32;
+        tri[header + 4..header + 8].copy_from_slice(&tri_len.to_le_bytes());
+        let ctx_off = (header + 0x200) as u32;
+        tri[header + 12..header + 16].copy_from_slice(&ctx_off.to_le_bytes());
+        tri[ctx_off as usize..ctx_off as usize + 4].copy_from_slice(&0x10003u32.to_le_bytes());
+        tri[ctx_off as usize + 184..ctx_off as usize + 188]
+            .copy_from_slice(&0x8040_1000u32.to_le_bytes());
+        tri[ctx_off as usize + 196..ctx_off as usize + 200]
+            .copy_from_slice(&0x8200_0020u32.to_le_bytes());
+        let tail = 72 + 4 + 8 + 4;
+        tri[header + tail + 8..header + tail + 12]
+            .copy_from_slice(&((header + 0x100) as u32).to_le_bytes());
+        let tri_img = image(&tri);
+        let tri_miss = container::analyze(
+            &tri_img,
+            &req,
+            None,
+            &Options {
+                tid: Some(9999),
+                ..Default::default()
+            },
+            &Job::default(),
+        )
+        .unwrap();
+        assert!(!tri_miss.complete);
+        assert!(tri_miss.rows.is_empty());
+        assert!(
+            tri_miss.diagnostics.iter().any(|d| d.contains("9999")),
+            "{:?}",
+            tri_miss.diagnostics
+        );
     }
 }
