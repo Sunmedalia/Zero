@@ -525,6 +525,7 @@ impl Kdump {
             vcpus: Vec::new(),
             companion_path: None,
             vmcoreinfo,
+            gnu_build_ids: Vec::new(),
             notes,
         };
 

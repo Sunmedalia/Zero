@@ -487,6 +487,7 @@ impl Aff4 {
             vcpus: Vec::new(),
             companion_path: None,
             vmcoreinfo: None,
+            gnu_build_ids: Vec::new(),
             notes,
         };
 

@@ -39,8 +39,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-// Add YARA rule metadata/tags/external vars, VMA/VAD multi-PID pre-filtering, and parallel physical scan.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
+// Integrate x86_64 ORC callstack unwinding with fallback diagnostics and LA57 5-level paging support.
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-136");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

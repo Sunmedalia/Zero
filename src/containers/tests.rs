@@ -237,6 +237,63 @@ fn qemu_elf64_core_dump_reads_segments_and_notes() -> anyhow::Result<()> {
 }
 
 #[test]
+fn elf64_core_extracts_gnu_build_id_from_pt_note() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+
+    let seg = vec![0u8; 4096];
+    let build_id: [u8; 20] = [
+        0xde, 0xad, 0xbe, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0,
+        0xc0, 0xd0, 0xe0, 0xf0, 0x01,
+    ];
+    let mut note = Vec::new();
+    note.extend_from_slice(&4u32.to_le_bytes());
+    note.extend_from_slice(&(build_id.len() as u32).to_le_bytes());
+    note.extend_from_slice(&3u32.to_le_bytes());
+    note.extend_from_slice(b"GNU\0");
+    note.extend_from_slice(&build_id);
+
+    let phoff = 64u64;
+    let data_start = phoff + 2 * 56;
+    let mut out = vec![0u8; data_start as usize];
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    out[16..18].copy_from_slice(&4u16.to_le_bytes());
+    out[18..20].copy_from_slice(&62u16.to_le_bytes());
+    out[32..40].copy_from_slice(&phoff.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[54..56].copy_from_slice(&56u16.to_le_bytes());
+    out[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let note_off = out.len() as u64;
+    out.extend_from_slice(&note);
+    let seg_off = out.len() as u64;
+    out.extend_from_slice(&seg);
+    // PH 0: PT_NOTE
+    out[64..68].copy_from_slice(&4u32.to_le_bytes());
+    out[72..80].copy_from_slice(&note_off.to_le_bytes());
+    out[96..104].copy_from_slice(&(note.len() as u64).to_le_bytes());
+    out[104..112].copy_from_slice(&(note.len() as u64).to_le_bytes());
+    // PH 1: PT_LOAD
+    out[120..124].copy_from_slice(&1u32.to_le_bytes());
+    out[128..136].copy_from_slice(&seg_off.to_le_bytes());
+    out[152..160].copy_from_slice(&(seg.len() as u64).to_le_bytes());
+    out[160..168].copy_from_slice(&(seg.len() as u64).to_le_bytes());
+
+    let path = dir.path().join("buildid.elf");
+    fs::write(&path, &out)?;
+    let img = Image::open(&path, &cache, &Job::default())?;
+    let meta = img.vm_metadata.as_ref().expect("vm_metadata");
+    assert_eq!(
+        meta.gnu_build_ids,
+        vec!["deadbeef102030405060708090a0b0c0d0e0f001"]
+    );
+    Ok(())
+}
+
+#[test]
 fn vmware_vmem_and_vmsn_companion_and_embedded_snapshots() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let cache = dir.path().join("cache");

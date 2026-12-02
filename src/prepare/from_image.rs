@@ -13,7 +13,7 @@
 //! so, so plugins needing such a type fail explicitly instead of guessing.
 mod artifact;
 
-use super::{btf, image_kallsyms, vmcoreinfo};
+use super::{btf, build_id, image_kallsyms, vmcoreinfo};
 use crate::{Job, bytes::JsonKey as _, image::Image, store, symbols::Isf};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
@@ -321,6 +321,46 @@ fn kaslr(
         .iter()
         .filter_map(|(n, _)| n.kernel_offset)
         .collect();
+    let mut build_id_evidence = Vec::new();
+    for (note, _) in &agreeing {
+        if let Some(id) = &note.build_id {
+            let source = match note.source {
+                vmcoreinfo::Source::Physical(physical) => {
+                    build_id::BuildIdSource::VmcoreinfoPhysical { physical }
+                }
+                vmcoreinfo::Source::ElfPtNote => build_id::BuildIdSource::VmcoreinfoElfNote,
+            };
+            build_id_evidence.push(build_id::BuildIdEvidence {
+                build_id: id.clone(),
+                source,
+            });
+        }
+    }
+    if let Some(meta) = &image.vm_metadata {
+        for raw in &meta.gnu_build_ids {
+            if let Ok(id) = build_id::normalize_build_id(raw) {
+                build_id_evidence.push(build_id::BuildIdEvidence {
+                    build_id: id,
+                    source: build_id::BuildIdSource::ElfPtNote,
+                });
+            }
+        }
+    }
+    if let (Some(start), Some(stop)) = (
+        unique(&located.tables, "__start_notes").filter(|s| s.relocated),
+        unique(&located.tables, "__stop_notes").filter(|s| s.relocated),
+    ) {
+        let start_phys = start.runtime.wrapping_sub(located.delta);
+        let stop_phys = stop.runtime.wrapping_sub(located.delta);
+        build_id_evidence.extend(build_id::extract_from_kernel_notes(
+            image,
+            start_phys,
+            stop_phys,
+            Some(start.runtime),
+            job,
+        )?);
+    }
+    let build_id_report = build_id::resolve_evidence(build_id_evidence);
     let summary = json!({
         "notes": notes.len(),
         "agreeing": agreeing.len(),
@@ -331,6 +371,8 @@ fn kaslr(
         }).collect::<Vec<_>>(),
         "elf_pt_note": agreeing.iter().any(|(note, _)| note.source == vmcoreinfo::Source::ElfPtNote),
         "compared_symbols": agreeing.iter().map(|(_, c)| *c).max().unwrap_or(0),
+        "build_id": build_id_report.build_id,
+        "build_id_cross_checked": build_id_report.cross_checked,
     });
     let l5 = agreeing
         .iter()

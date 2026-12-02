@@ -1809,6 +1809,7 @@ pub struct VirtualMemory<'a> {
     pub root: u64,
     pages: std::sync::Mutex<PageCache>,
     linux32: Option<crate::intel_scan::Kind>,
+    x86_la57: bool,
     /// One Linux32/PAE mapper per address space, so its table cache survives
     /// between reads; the image is read-only, so cached tables stay exact.
     mapper_tables: std::sync::Mutex<Option<crate::intel_scan::Tables>>,
@@ -1824,8 +1825,18 @@ impl<'a> VirtualMemory<'a> {
                 last: None,
             }),
             linux32: None,
+            x86_la57: false,
             mapper_tables: std::sync::Mutex::new(None),
         }
+    }
+    /// x86_64 5-level paging (LA57, 57-bit virtual addresses).
+    pub(crate) fn new_x86_64_la57(image: &'a Image, root: u64) -> Self {
+        let mut vm = Self::new(image, root);
+        vm.x86_la57 = true;
+        vm
+    }
+    pub(crate) fn is_x86_la57(&self) -> bool {
+        self.x86_la57
     }
     pub(crate) fn new_linux32(image: &'a Image, root: u64, pae: bool) -> Self {
         let mut vm = Self::new(image, root);
@@ -1860,11 +1871,16 @@ impl<'a> VirtualMemory<'a> {
         value
     }
     pub(crate) fn linux_intel_kind(&self) -> crate::intel_scan::Kind {
-        self.linux32.unwrap_or(crate::intel_scan::Kind::Linux64)
+        self.linux32.unwrap_or(if self.x86_la57 {
+            crate::intel_scan::Kind::Linux64La57
+        } else {
+            crate::intel_scan::Kind::Linux64
+        })
     }
     pub(crate) fn with_root(&self, root: u64) -> VirtualMemory<'a> {
         let mut vm = Self::new(self.image, root);
         vm.set_linux32(self.linux32);
+        vm.x86_la57 = self.x86_la57;
         vm
     }
     fn cached_page(&self, va: u64, bits: u8) -> Option<u64> {
@@ -1905,11 +1921,12 @@ impl<'a> VirtualMemory<'a> {
             .image
             .arm64_va_bits
             .load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(base) = self.cached_page(va, bits) {
+        let cache_tag = if bits == 0 && self.x86_la57 { 57 } else { bits };
+        if let Some(base) = self.cached_page(va, cache_tag) {
             return Ok(base | (va & 4095));
         }
         let (pa, _, _) = self.translate_walk(va, bits)?;
-        self.store_page(va, pa, bits);
+        self.store_page(va, pa, cache_tag);
         Ok(pa)
     }
     pub(crate) fn dirty_page(&self, va: u64) -> Result<(bool, u64)> {
@@ -1962,6 +1979,34 @@ impl<'a> VirtualMemory<'a> {
                 table = base;
             }
             bail!("ARM64 页表缺少叶节点");
+        }
+        if self.x86_la57 {
+            ensure!(
+                va >> 56 == 0 || va >> 56 == 0xff,
+                "非五级页表(LA57) canonical 地址 {va:#x}"
+            );
+            let mut table = self.root & 0x000f_ffff_ffff_f000;
+            for shift in [48, 39, 30, 21, 12] {
+                let entry = self
+                    .image
+                    .u64(table + ((va >> shift) & 511) * 8)
+                    .with_context(|| format!("LA57 页表读取失败 VA {va:#x}, level {shift}"))?;
+                ensure!(entry & 1 != 0, "LA57 缺页 VA {va:#x}, level {shift}");
+                if entry & 128 != 0 && shift != 12 {
+                    ensure!(shift == 30 || shift == 21, "LA57 非法大页 level {shift}");
+                    let mask = (1u64 << shift) - 1;
+                    return Ok((
+                        (entry & 0x000f_ffff_ffff_f000 & !mask) | (va & mask),
+                        mask + 1,
+                        entry,
+                    ));
+                }
+                table = entry & 0x000f_ffff_ffff_f000;
+                if shift == 12 {
+                    return Ok((table | (va & 4095), 4096, entry));
+                }
+            }
+            bail!("x86_64 LA57 页表缺少叶节点");
         }
         ensure!(
             va >> 47 == 0 || va >> 47 == 0x1ffff,

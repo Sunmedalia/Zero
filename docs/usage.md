@@ -367,8 +367,12 @@ zero symbols-generate --image images/memory.raw --auto --candidate 1
 zero symbols-generate --image images/memory.raw --auto --refresh
 # 保留固定 Kali 6.8.11 ARM64 的兼容入口
 zero symbols-generate --image images/kali.raw --kali
-# 其他内核显式提供调试 ELF、内核 config 与 dwarf2json
+# 其他内核显式提供调试 ELF、内核 config 与 dwarf2json（默认后端）
 zero symbols-generate --image sample.raw --elf vmlinux --config kernel.config --tool /path/to/dwarf2json --offline
+# 通过内核 GNU Build ID 与显式 HTTPS debuginfod 服务器拉取精确调试符号（或设置 DEBUGINFOD_URLS）
+zero symbols-generate --image sample.raw --debuginfod --debuginfod-url https://debuginfod.debian.net
+# 试验性纯 Rust 原生 DWARF -> ISF 后端（与默认 dwarf2json 并存，不需外部 git/go/dwarf2json）
+zero --offline symbols-generate --image sample.raw --elf vmlinux --converter native-dwarf
 ```
 
 - 索引缓存 `.zero/rust/symbols/banners_plain.json`：在线模式每 24 小时更新，断网时使用有效的旧索引。
@@ -387,6 +391,8 @@ zero symbols-generate --image sample.raw --elf vmlinux --config kernel.config --
 - deb／ddeb 支持 XZ、gzip、Zstandard 数据成员。调试包下载上限 8 GiB，仅提取所需普通文件；不执行包脚本。首次生成需要 `git`、Go，或 CLI 使用 `--tool` 指定已有转换工具。
 - `--offline` 不发起网络请求，可复用本地成品，或使用已缓存的官方索引、软件包和工具生成。清理符号／构建缓存只清理 `.zero/rust` 内的副本，不删除本地符号库成品。
 - 生成必须使用对应构建的完整调试内核，普通内核、headers、System.map 或同版本源码不能替代 DWARF 类型信息。生成后仍需通过完整 banner 校验；能生成符号不代表所有新内核插件都兼容。
+- `--debuginfod` 按内核 GNU Build ID（从 VMCOREINFO `BUILD-ID=`、ELF `PT_NOTE` 及内核只读段提取并交叉校验，或由 `--build-id` 显式指定）通过 `GET /buildid/<hex>/debuginfo` 拉取多发行版精确调试符号并缓存于 `.zero/rust/symbols/build/debuginfod/<build_id>/`。仅在显式提供 `--debuginfod-url` 或配置 `DEBUGINFOD_URLS` 环境变量白名单时发起请求，严格执行 rustls HTTPS-only（拒绝回环/链路本地 IP 与 `%`/`\` 路径转义）、大小上限、任务取消与 `--offline` 门控，并在入库前核验下载 ELF 的 `.note.gnu.build-id` 与镜像完整 `linux_banner`；通过 MCP 调用 `zero_symbols_generate` 时，`debuginfod_urls` 仅允许官方 HTTPS debuginfod 白名单（自定义镜像请通过宿主 `DEBUGINFOD_URLS` 或 CLI `--debuginfod-url` 配置）。
+- `--converter native-dwarf` 为显式可选的试验性纯 Rust（`object` + `gimli`）DWARF → ISF 转换后端，与默认 `dwarf2json` 路径并存；默认仍使用 `dwarf2json` 与 `git`/`go` 工作流，在多发行版实机验收完成前不移除原有外部工具回退能力。
 
 ### 6.4 内存检查器（`inspect`）
 
@@ -975,15 +981,17 @@ zero --offline analyze --image images/linux-sample-1.bin --symbols /path/to/exac
   --plugin linux.pscallstack --pids 2,3874 --unresolved --output callstack.json
 ```
 
-别名为 `linux.pscallstack`。`--pid` / `--pids` 对主任务 PID 先筛选，再枚举其线程，二者取并集。
+别名为 `linux.pscallstack`、`linux.callstack`。`--pid` / `--pids` 对主任务 PID 先筛选，再枚举其线程，二者取并集。
 输出 TID 是线程标识；TUI 提供 PID 列表及 unresolved 开关，MCP 使用相同参数。
 参数参与缓存身份，不会把隐藏未解析值的结果复用于包含未解析值的请求。
 
-该插件按固定 Volatility 参考算法，从保存的 SP 起，以 8 字节步长扫描至 stack + 16 KiB。
+在启用了 ORC 展开表的现代 Linux x86_64 内核（内核导出 `__start_orc_unwind` / `__start_orc_unwind_ip` 且 ISF 包含 `orc_entry` 与 `inactive_task_frame` 布局，兼容 Linux 4.14–6.3 ORC v1 与 6.4+ ORC v2）上，该插件优先使用有界 ORC 展开器从 `inactive_task_frame` 精确展开无 Frame Pointer 的内核调用栈，并在 `kernel_identity.pscallstack.unwind_method` 与各任务报告中显式标注 `orc`。当内核缺少 ORC 表/符号、为 ARM64 架构或单个任务在首帧无法通过 ORC 展开时，自动回退至固定 Volatility 参考算法（逐字栈扫描）并显式记录展开方式与回退诊断（单任务回退标记为部分结果，避免将启发式扫描伪装为完整展开）。
+
+回退栈扫描按固定 Volatility 参考算法，从保存的 SP 起，以 8 字节步长扫描至 stack + 16 KiB。
 原始零值不输出，Position 仍包含零值所在位置；最后一个未对齐栈字可跨过窗口末端，
-但必须完整可读。它报告候选栈值，不是帧指针、ORC 或 DWARF 展开，
+但必须完整可读。栈扫描模式报告候选栈值，不是帧指针、ORC 或 DWARF 展开，
 不能将每一行当成已确认的调用/返回关系。16 KiB 是参考窗口假设，未从内核配置证明实际
-THREAD_SIZE；结果完整性只针对捕获的固定窗口。当前仅支持 64 位小端内核。
+THREAD_SIZE；结果完整性只针对捕获的固定窗口。当前仅支持 64 位小端内核（支持 x86_64 4 级与 LA57 5 级页表）。
 
 使用运行时 core / module / BPF / ftrace 符号，按该顺序查询；相同起点的 core 别名使用首项，
 重叠 ELF 符号保留原表顺序。核心查询限定于 text/inittext；模块查询遵循固定参考的
