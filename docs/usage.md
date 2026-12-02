@@ -96,6 +96,21 @@ flowchart TD
 
 ![资源库](assets/assets.svg)
 
+### 支持的镜像与容器格式
+
+Zero 自动按文件魔数与头部识别只读内存镜像格式（不依赖扩展名，文件浏览器默认显示以下常见后缀）：
+
+| 格式 | 常见扩展名 | 说明 |
+| --- | --- | --- |
+| RAW / LiME | `.raw` `.bin` `.mem` `.img` `.lime` | 线性物理镜像与 LiME v1 分段镜像；空洞显式报错，不静默补零 |
+| AVML | `.avml` | Snappy 压缩的 AVML v2（含混合 LiME v1 段），按块按需解压并校验 CRC-32C |
+| ELF Core (QEMU/KVM) | `.elf` `.core` | `PT_LOAD` 物理段、`QEMU` vCPU 寄存器状态与 `VMCOREINFO` 注释 |
+| VMware Snapshot | `.vmem` `.vmsn` `.vmss` `.vmsst` | 独立内嵌快照或 `.vmem` + 同名 `.vmsn/.vmss/.vmsst` 伴随元数据 |
+| Linux `makedumpfile` / kdump | `.kdump` `.vmcore` `vmcore` | `KDUMP   ` v1–v6 压缩转储（无压缩 / zlib / LZO / Snappy / Zstd）；区分 1st/2nd bitmap 物理存在页、纯零页过滤与被排除页/空洞，按需解压并带 16 MiB 有界 LRU 页缓存，自动提取 `offset_vmcoreinfo` / `offset_note` 供 `--from-image` 符号生成联动 |
+| AFF4 | `.aff4` | 标准 AFF4 / Rekall ZIP/ZIP64 容器，解析 `information.turtle` RDF、`aff4:Map`（含稀疏零区/符号流与不可读空洞）与 `aff4:ImageStream` bevy 分段（Stored / Zlib / Deflate / Snappy / Zstd），按需随机读取，不整包解压落盘 |
+| Windows Crash / Minidump / 休眠 | `.dmp` `.dump` | 完整/内核/位图/小型转储、用户态 `MDMP` 与受支持的休眠镜像 |
+| 外层压缩封装 | `.gz` `.zst` `.xz` | 支持上述任意镜像格式的外层流式解压缓存 |
+
 ### 资源库
 
 资源库管理镜像、本地符号（JSON／JSON.XZ／ZIP）和远程符号索引。上方“镜像／本地库／远程索引”标签各占一页（Tab／Shift+Tab 循环），筛选条件与选中位置分别保留。

@@ -3553,3 +3553,238 @@ fn kernel_module_cli_and_mcp_validate_selectors_before_image_access() -> Result<
     assert!(!dir.path().join("evidence").exists());
     Ok(())
 }
+
+#[test]
+fn kdump_and_aff4_containers_run_full_linux_discovery_and_plugins() -> Result<()> {
+    let (raw, mut isf) = discoverable();
+    assert!(raw.len().is_multiple_of(4096));
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+    let job = Job::default();
+
+    // 1. Pack synthetic Linux RAM into a kdump v6 compressed dump with filtered zero pages,
+    //    mixed zlib/zstd/raw pages, and VMCOREINFO in kdump_sub_header.
+    let block_size = 4096usize;
+    let total_pages = raw.len() / block_size;
+    let max_mapnr = (total_pages + 4) as u64;
+    let single_bm = (max_mapnr as usize).div_ceil(8).div_ceil(block_size) * block_size;
+    let bitmap_blocks = ((single_bm * 2) / block_size) as u32;
+
+    let mut hdr = vec![0u8; block_size];
+    hdr[0..8].copy_from_slice(zero_tui::containers::kdump::KDUMP_SIGNATURE);
+    hdr[8..12].copy_from_slice(&6u32.to_le_bytes());
+    hdr[272..278].copy_from_slice(b"x86_64");
+    hdr[424..428]
+        .copy_from_slice(&zero_tui::containers::kdump::DUMP_DH_COMPRESSED_ZSTD.to_le_bytes());
+    hdr[428..432].copy_from_slice(&(block_size as u32).to_le_bytes());
+    hdr[432..436].copy_from_slice(&1u32.to_le_bytes()); // sub_hdr_size
+    hdr[436..440].copy_from_slice(&bitmap_blocks.to_le_bytes());
+    hdr[440..444].copy_from_slice(&(max_mapnr as u32).to_le_bytes());
+
+    let vmcore_text = "OSRELEASE=synthetic\nPAGESIZE=4096\nKERNELOFFSET=0\n";
+    let mut sub = vec![0u8; block_size];
+    sub[8..12].copy_from_slice(&zero_tui::containers::kdump::DL_EXCLUDE_ZERO.to_le_bytes());
+    let vmcore_off = (block_size + 256) as u64;
+    sub[32..40].copy_from_slice(&vmcore_off.to_le_bytes());
+    sub[40..48].copy_from_slice(&(vmcore_text.len() as u64).to_le_bytes());
+    sub[96..104].copy_from_slice(&max_mapnr.to_le_bytes());
+    sub[256..256 + vmcore_text.len()].copy_from_slice(vmcore_text.as_bytes());
+
+    let mut bm1 = vec![0u8; single_bm];
+    let mut bm2 = vec![0u8; single_bm];
+    let mut dumped: Vec<(u32, Vec<u8>)> = Vec::new();
+    for pfn in 0..total_pages {
+        let page = &raw[pfn * block_size..(pfn + 1) * block_size];
+        bm1[pfn >> 3] |= 1u8 << (pfn & 7);
+        if page.iter().all(|&b| b == 0) {
+            // Filtered zero page (bitmap1=1, bitmap2=0 with DL_EXCLUDE_ZERO)
+            continue;
+        }
+        bm2[pfn >> 3] |= 1u8 << (pfn & 7);
+        let (flags, payload) = match pfn % 3 {
+            0 => {
+                let mut enc =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(page)?;
+                (
+                    zero_tui::containers::kdump::DUMP_DH_COMPRESSED_ZLIB,
+                    enc.finish()?,
+                )
+            }
+            1 => {
+                let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+                enc.write_all(page)?;
+                (
+                    zero_tui::containers::kdump::DUMP_DH_COMPRESSED_ZSTD,
+                    enc.finish()?,
+                )
+            }
+            _ => (0, page.to_vec()),
+        };
+        dumped.push((flags, payload));
+    }
+
+    let desc_off = block_size * (1 + 1 + bitmap_blocks as usize);
+    let data_base = desc_off + dumped.len() * 24;
+    let mut descs = Vec::with_capacity(dumped.len() * 24);
+    let mut data_buf = Vec::new();
+    for (flags, payload) in dumped {
+        let off = (data_base + data_buf.len()) as u64;
+        data_buf.extend_from_slice(&payload);
+        descs.extend_from_slice(&off.to_le_bytes());
+        descs.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        descs.extend_from_slice(&flags.to_le_bytes());
+        descs.extend_from_slice(&0u64.to_le_bytes());
+    }
+    let mut kdump_bytes = Vec::new();
+    kdump_bytes.extend_from_slice(&hdr);
+    kdump_bytes.extend_from_slice(&sub);
+    kdump_bytes.extend_from_slice(&bm1);
+    kdump_bytes.extend_from_slice(&bm2);
+    kdump_bytes.extend_from_slice(&descs);
+    kdump_bytes.extend_from_slice(&data_buf);
+
+    let kdump_path = dir.path().join("kernel.kdump");
+    fs::write(&kdump_path, &kdump_bytes)?;
+
+    // 2. Pack the same synthetic Linux RAM into a standard AFF4 ZIP container using
+    //    `aff4:Map` (mapping non-zero pages to Zstd bevy chunks and zero pages to `aff4:Zero`).
+    let vol = "aff4://deadbeef-0000-4000-8000-000000000001";
+    let mut bevy_data = Vec::new();
+    let mut bevy_idx = Vec::new();
+    let mut map_bin = Vec::new();
+    let mut stream_chunks = 0u64;
+    for pfn in 0..total_pages {
+        let phys = (pfn * block_size) as u64;
+        let page = &raw[pfn * block_size..(pfn + 1) * block_size];
+        if page.iter().all(|&b| b == 0) {
+            map_bin.extend_from_slice(&phys.to_le_bytes());
+            map_bin.extend_from_slice(&(block_size as u64).to_le_bytes());
+            map_bin.extend_from_slice(&0u64.to_le_bytes());
+            map_bin.extend_from_slice(&1u32.to_le_bytes()); // target 1 = aff4:Zero
+        } else {
+            let chunk_off = bevy_data.len() as u64;
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+            enc.write_all(page)?;
+            let comp = enc.finish()?;
+            let stored = if comp.len() < block_size {
+                comp
+            } else {
+                page.to_vec()
+            };
+            bevy_idx.extend_from_slice(&chunk_off.to_le_bytes());
+            bevy_idx.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            bevy_data.extend_from_slice(&stored);
+            let target_off = stream_chunks * block_size as u64;
+            stream_chunks += 1;
+            map_bin.extend_from_slice(&phys.to_le_bytes());
+            map_bin.extend_from_slice(&(block_size as u64).to_le_bytes());
+            map_bin.extend_from_slice(&target_off.to_le_bytes());
+            map_bin.extend_from_slice(&0u32.to_le_bytes()); // target 0 = PhysicalMemory/data
+        }
+    }
+    let stream_size = stream_chunks * block_size as u64;
+    let turtle = format!(
+        r#"
+@prefix aff4: <http://aff4.org/Schema#> .
+<{vol}> a aff4:ZipVolume .
+<{vol}/PhysicalMemory>
+    a aff4:Map, aff4:Image ;
+    aff4:category aff4:memory/physical ;
+    aff4:size {} .
+<{vol}/PhysicalMemory/data>
+    a aff4:ImageStream ;
+    aff4:chunkSize {block_size} ;
+    aff4:chunksPerSegment 256 ;
+    aff4:compressionMethod <https://facebook.github.io/zstd/> ;
+    aff4:size {stream_size} .
+"#,
+        raw.len()
+    );
+    let idx_text = format!("{vol}/PhysicalMemory/data\nhttp://aff4.org/Schema#Zero\n");
+    let aff4_path = dir.path().join("capture.aff4");
+    {
+        let mut writer = zip::ZipWriter::new(fs::File::create(&aff4_path)?);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes, opts) in [
+            ("container.description", vol.as_bytes(), stored),
+            ("information.turtle", turtle.as_bytes(), deflated),
+            ("PhysicalMemory/idx", idx_text.as_bytes(), deflated),
+            ("PhysicalMemory/map", map_bin.as_slice(), deflated),
+            ("PhysicalMemory/data/00000000", bevy_data.as_slice(), stored),
+            (
+                "PhysicalMemory/data/00000000.index",
+                bevy_idx.as_slice(),
+                stored,
+            ),
+        ] {
+            writer.start_file(name, opts)?;
+            writer.write_all(bytes)?;
+        }
+        writer.finish()?;
+    }
+
+    // 3. Verify BOTH containers end-to-end through Image::open, linux::discover, Pslist, Lsmod, Systeminfo!
+    for (path, expected_format) in [(&kdump_path, "Linux kdump"), (&aff4_path, "AFF4")] {
+        let img = Image::open(path, &cache, &job)?;
+        assert_eq!(img.format, expected_format);
+        let banners = img.banners(&job)?;
+        assert_eq!(banners.len(), 1, "{expected_format}");
+        isf.locations = banners.iter().map(|(addr, _)| *addr).collect();
+
+        let root = zero_tui::linux::discover(&img, &isf, &job)?;
+        assert_eq!(root, 0x1000, "{expected_format}");
+
+        let engine = Linux {
+            vm: VirtualMemory::new(&img, root),
+            isf: &isf,
+        };
+        let pslist = engine.run(Plugin::Pslist, &job)?;
+        assert!(
+            pslist.complete,
+            "{expected_format}: {:?}",
+            pslist.diagnostics
+        );
+        assert_eq!(pslist.rows.len(), 2, "{expected_format}");
+
+        let lsmod = engine.run(Plugin::Lsmod, &job)?;
+        assert!(lsmod.complete, "{expected_format}: {:?}", lsmod.diagnostics);
+        assert_eq!(lsmod.rows.len(), 1, "{expected_format}");
+        assert_eq!(lsmod.rows[0][1], "test");
+
+        let sysinfo = engine.run(Plugin::Systeminfo, &job)?;
+        assert!(sysinfo.complete);
+        assert!(
+            sysinfo
+                .rows
+                .iter()
+                .any(|r| r[0] == "ImageFormat" && r[1] == expected_format),
+            "{expected_format}: {:?}",
+            sysinfo.rows
+        );
+    }
+
+    // 4. Verify workspace format label classification for new extensions
+    for (name, expected) in [
+        ("capture.aff4", "AFF4"),
+        ("crash.kdump", "Linux kdump"),
+        ("kernel.vmcore", "Linux kdump"),
+        ("vmcore", "Linux kdump"),
+    ] {
+        let asset = zero_tui::workspace::Asset {
+            path: dir.path().join(name),
+            kind: zero_tui::workspace::Kind::Image,
+            bytes: 0,
+            available: true,
+            directory: false,
+            stamp: None,
+            origin: "test",
+        };
+        assert_eq!(asset.format(), expected, "{name}");
+    }
+    Ok(())
+}
