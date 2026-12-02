@@ -413,12 +413,19 @@ impl Session {
                 ) =>
                 {
                     format!(
-                        "{}:types={:?}:find={:?}",
+                        "{}:types={:?}:find={:?}:tmpfs={}:archive={}",
                         request.plugin.name(),
                         options.file_types,
-                        options.find
+                        options.find,
+                        options.tmpfs_only,
+                        options.archive
                     )
                 }
+                None if request.plugin == Plugin::LinuxTimeliner => format!(
+                    "{}:filter={:?}",
+                    request.plugin.name(),
+                    options.plugin_filter
+                ),
                 None if matches!(
                     request.plugin,
                     Plugin::LinuxCapabilities
@@ -427,6 +434,7 @@ impl Session {
                         | Plugin::LinuxBash
                         | Plugin::LinuxElfs
                         | Plugin::LinuxLibraryList
+                        | Plugin::ProcessSpoofing
                 ) =>
                 {
                     format!(
@@ -504,7 +512,7 @@ impl Session {
         } else if request.plugin == Plugin::LinuxPslist {
             engine.process_details_with_options(options, dump, job)?
         } else if request.plugin == Plugin::LinuxTimeliner {
-            engine.linux_timeliner(dump, job)?
+            engine.linux_timeliner(options, dump, job)?
         } else if request.plugin == Plugin::LinuxPagecacheInodePages {
             engine.linux_pagecache_inode_pages(options, dump, job)?
         } else if request.plugin == Plugin::LinuxPagecacheRecoverFs {
@@ -521,6 +529,8 @@ impl Session {
                 options,
                 job,
             )?
+        } else if request.plugin == Plugin::ProcessSpoofing {
+            engine.process_spoofing_with_options(options, job)?
         } else if request.plugin == Plugin::Kallsyms {
             engine.kallsyms(options.kallsyms, job)?
         } else if request.plugin == Plugin::Modxview {

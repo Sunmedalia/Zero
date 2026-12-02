@@ -53,11 +53,6 @@ impl App {
             self.windows_parameters();
             return;
         }
-        if self.plugin == Plugin::WinPrintkey && self.analysis_options.hive.is_none() {
-            self.windows_parameters();
-            self.status = "printkey 必须填写 hive 地址".into();
-            return;
-        }
         if self.image.is_some() && self.job.is_none() {
             if self.assets_may_be_stale() {
                 self.refresh_assets();

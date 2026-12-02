@@ -915,18 +915,22 @@ impl Windows<'_> {
             mask: if self.vm.pointer_size() == 4 { !7 } else { !15 },
         }
     }
-    fn vad_path(&self, address: u64, layout: &VadLayout) -> Result<String> {
+    pub(super) fn vad_control_and_file(
+        &self,
+        address: u64,
+        layout: &VadLayout,
+    ) -> Result<(u64, u64)> {
         let control = if layout.direct_control {
             self.number(address, "_MMVAD", "ControlArea")?
         } else {
             let subsection = self.number(address, "_MMVAD", "Subsection")?;
             if subsection == 0 {
-                return Ok(String::new());
+                return Ok((0, 0));
             }
             self.number(subsection, "_SUBSECTION", "ControlArea")?
         };
         if control == 0 {
-            return Ok(String::new());
+            return Ok((0, 0));
         }
         ensure!(self.vm.kernel(control), "无效 VAD ControlArea");
         let file_ref = self.field(control, "_CONTROL_AREA", "FilePointer")?;
@@ -935,10 +939,16 @@ impl Windows<'_> {
         } else {
             self.vm.pointer(file_ref)?
         };
+        if file != 0 {
+            ensure!(self.vm.kernel(file), "无效 VAD 文件指针");
+        }
+        Ok((control, file))
+    }
+    fn vad_path(&self, address: u64, layout: &VadLayout) -> Result<String> {
+        let (_, file) = self.vad_control_and_file(address, layout)?;
         if file == 0 {
             return Ok(String::new());
         }
-        ensure!(self.vm.kernel(file), "无效 VAD 文件指针");
         self.vm
             .unicode(self.field(file, "_FILE_OBJECT", "FileName")?)
     }
@@ -1019,6 +1029,7 @@ impl Windows<'_> {
         // Every row repeats the same PID and name, and protection only has 32
         // possible spellings; build them once instead of per row.
         let pid = p.pid.to_string();
+        let mut skipped_empty = 0u64;
         let mut protections: std::collections::HashMap<u64, String> =
             std::collections::HashMap::new();
         for v in self.vads_partial(p, job, Some(r))? {
@@ -1051,101 +1062,233 @@ impl Windows<'_> {
                 ]);
                 continue;
             }
-            let executable = matches!(v.protection & 7, 2 | 3 | 6 | 7);
-            let writable = matches!(v.protection & 7, 4..=7);
-            if !executable || (!writable && !v.private) {
+            let base_prot = v.protection & 7;
+            let executable = matches!(base_prot, 2 | 3 | 6 | 7);
+            if !executable {
                 continue;
             }
-            let len = usize::try_from((v.end.saturating_sub(v.start)).min(64)).unwrap_or(64);
-            let mut preview = vec![0u8; len];
-            match vm.read(v.start, &mut preview) {
-                Ok(()) => {
-                    let disasm = disassemble_windows_malfind(v.start, &preview, arch);
-                    let file_output = if let Some(dump_opts) = dump {
-                        let size = v.end.saturating_sub(v.start);
-                        if total_dumped
-                            .checked_add(size)
-                            .is_some_and(|n| n <= crate::dump::MAX_DUMP_BYTES)
-                        {
-                            let written = (|| -> Result<String> {
-                                crate::dump::directory(&dump_opts.directory)?;
-                                let mut tmp =
-                                    tempfile::NamedTempFile::new_in(&dump_opts.directory)?;
-                                let mut offset = 0u64;
-                                let mut buf = vec![0u8; 65536];
-                                let mut missing = 0u64;
-                                while offset < size {
-                                    job.check()?;
-                                    let chunk = usize::try_from((size - offset).min(4096))?;
-                                    if vm.read(v.start + offset, buf.at_mut(..chunk)?).is_err() {
-                                        buf.at_mut(..chunk)?.fill(0);
-                                        missing += 1;
-                                    }
-                                    tmp.write_all(buf.at(..chunk)?)?;
-                                    offset += chunk as u64;
-                                }
-                                if missing > 0 {
-                                    Self::issue(
-                                        r,
-                                        format!("PID {} malfind VAD {:#x}", p.pid, v.start),
-                                        format!("{missing} 页不可读，导出已补零"),
-                                    );
-                                }
-                                tmp.as_file().sync_all()?;
-                                let filename =
-                                    format!("pid.{}.vad.{:#x}-{:#x}.dmp", p.pid, v.start, v.end);
-                                let target = dump_opts.directory.join(&filename);
-                                tmp.persist_noclobber(&target).map_err(|e| e.error)?;
-                                *total_dumped += size;
-                                Ok(filename)
-                            })();
-                            match written {
-                                Ok(name) => name,
-                                Err(e) => {
-                                    Self::issue(
-                                        r,
-                                        format!("PID {} malfind 导出 {:#x}", p.pid, v.start),
-                                        e,
-                                    );
-                                    "Error outputting file".into()
-                                }
+            // Normal file-backed DLL/EXE mappings use PAGE_EXECUTE_WRITECOPY (7);
+            // skip them just like Volatility 3 to avoid flooding every process with clean images.
+            if !v.private && base_prot == 7 {
+                continue;
+            }
+            let writable = matches!(base_prot, 6 | 7);
+            let dirty_page = if !writable {
+                vad_first_dirty_page(&vm, v.start, v.end, job)?
+            } else {
+                None
+            };
+            if !writable && !v.private && dirty_page.is_none() {
+                continue;
+            }
+            let Some((preview_addr, preview)) =
+                malfind_preview(&vm, v.start, v.end, dirty_page, job)?
+            else {
+                skipped_empty += 1;
+                continue;
+            };
+            let disasm_arch = if arch == Architecture::X64 && p.wow64 {
+                Architecture::X86
+            } else {
+                arch
+            };
+            let disasm = disassemble_windows_malfind(preview_addr, &preview, disasm_arch);
+            let file_output = if let Some(dump_opts) = dump {
+                let size = v.end.saturating_sub(v.start);
+                if total_dumped
+                    .checked_add(size)
+                    .is_some_and(|n| n <= crate::dump::MAX_DUMP_BYTES)
+                {
+                    let written = (|| -> Result<String> {
+                        crate::dump::directory(&dump_opts.directory)?;
+                        let mut tmp = tempfile::NamedTempFile::new_in(&dump_opts.directory)?;
+                        let mut offset = 0u64;
+                        let mut buf = vec![0u8; 65536];
+                        let mut missing = 0u64;
+                        while offset < size {
+                            job.check()?;
+                            let chunk = usize::try_from((size - offset).min(4096))?;
+                            if vm.read(v.start + offset, buf.at_mut(..chunk)?).is_err() {
+                                buf.at_mut(..chunk)?.fill(0);
+                                missing += 1;
                             }
-                        } else {
+                            tmp.write_all(buf.at(..chunk)?)?;
+                            offset += chunk as u64;
+                        }
+                        if missing > 0 {
                             Self::issue(
                                 r,
-                                format!("PID {} malfind 导出 {:#x}", p.pid, v.start),
-                                "超过 256 MiB 累计导出上限，已跳过",
+                                format!("PID {} malfind VAD {:#x}", p.pid, v.start),
+                                format!("{missing} 页不可读，导出已补零"),
                             );
+                        }
+                        tmp.as_file().sync_all()?;
+                        let filename = format!("pid.{}.vad.{:#x}-{:#x}.dmp", p.pid, v.start, v.end);
+                        let target = dump_opts.directory.join(&filename);
+                        tmp.persist_noclobber(&target).map_err(|e| e.error)?;
+                        *total_dumped += size;
+                        Ok(filename)
+                    })();
+                    match written {
+                        Ok(name) => name,
+                        Err(e) => {
+                            Self::issue(r, format!("PID {} malfind 导出 {:#x}", p.pid, v.start), e);
                             "Error outputting file".into()
                         }
-                    } else {
-                        "Disabled".into()
-                    };
-                    r.rows.push(vec![
-                        pid.clone(),
-                        p.name.clone(),
-                        hex(v.start),
-                        hex(v.end),
-                        protection,
-                        if writable {
-                            "Writable executable region"
-                        } else {
-                            "Private executable region"
-                        }
-                        .into(),
-                        preview
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        disasm,
-                        file_output,
-                    ]);
+                    }
+                } else {
+                    Self::issue(
+                        r,
+                        format!("PID {} malfind 导出 {:#x}", p.pid, v.start),
+                        "超过 256 MiB 累计导出上限，已跳过",
+                    );
+                    "Error outputting file".into()
                 }
-                Err(e) => Self::issue(r, format!("PID {} VAD {:#x}", p.pid, v.start), e),
+            } else {
+                "Disabled".into()
+            };
+            let mut reason = if writable {
+                "Writable executable region".to_string()
+            } else if let Some(dp) = dirty_page {
+                if v.private {
+                    format!("Private executable region; Dirty RX page @ {dp:#x}")
+                } else {
+                    format!("Dirty RX page @ {dp:#x}")
+                }
+            } else {
+                "Private executable region".to_string()
+            };
+            if let Some(note) = malfind_header_note(&preview) {
+                reason.push_str("; ");
+                reason.push_str(note);
             }
+            r.rows.push(vec![
+                pid.clone(),
+                p.name.clone(),
+                hex(v.start),
+                hex(v.end),
+                protection,
+                reason,
+                preview
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                disasm,
+                file_output,
+            ]);
+        }
+        if skipped_empty > 0
+            && let Some(obj) = r.kernel_identity.as_object_mut()
+        {
+            let prev = obj
+                .get("malfind")
+                .and_then(|v| v.get("skipped_empty_vads"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            obj.insert(
+                "malfind".into(),
+                serde_json::json!({"skipped_empty_vads": prev + skipped_empty}),
+            );
         }
         Ok(())
+    }
+}
+
+/// 单个 VAD 在 malfind 中最多扫描的驻留页数，防止超大保留区拖慢。
+const MAX_MALFIND_SCAN_PAGES: usize = 4096;
+
+/// 在可执行但不可写的 VAD 中查找首张硬件 Dirty 位为 1 的页。
+fn vad_first_dirty_page(vm: &Memory<'_>, start: u64, end: u64, job: &Job) -> Result<Option<u64>> {
+    let mut va = start & !4095;
+    let mut checked = 0usize;
+    while va < end && checked < MAX_MALFIND_SCAN_PAGES {
+        job.check()?;
+        if let Some(skip_to) = vm.absent_end(va, end) {
+            va = skip_to.max(va.saturating_add(4096));
+            continue;
+        }
+        checked += 1;
+        match vm.is_dirty_span(va) {
+            Ok((true, _)) => return Ok(Some(va)),
+            Ok((false, span)) => {
+                let step = span.max(4096);
+                let Some(next) = va.checked_add(step) else {
+                    break;
+                };
+                va = next;
+            }
+            Err(_) => {
+                let Some(next) = va.checked_add(4096) else {
+                    break;
+                };
+                va = next;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// 查找 VAD 中首段非全零可读预览（64 字节）；若全零或全部缺页则返回 `None`。
+fn malfind_preview(
+    vm: &Memory<'_>,
+    start: u64,
+    end: u64,
+    dirty_page: Option<u64>,
+    job: &Job,
+) -> Result<Option<(u64, Vec<u8>)>> {
+    let read_head = |addr: u64| -> Option<Vec<u8>> {
+        let len = usize::try_from(end.saturating_sub(addr).min(64)).unwrap_or(64);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        vm.read(addr, &mut buf).ok()?;
+        buf.iter().any(|&b| b != 0).then_some(buf)
+    };
+    if let Some(preview) = read_head(start) {
+        return Ok(Some((start, preview)));
+    }
+    if let Some(dp) = dirty_page
+        && dp >= start
+        && dp < end
+        && dp != start
+        && let Some(preview) = read_head(dp)
+    {
+        return Ok(Some((dp, preview)));
+    }
+    let mut va = start & !4095;
+    let mut checked = 0usize;
+    let mut page = [0u8; 4096];
+    while va < end && checked < MAX_MALFIND_SCAN_PAGES {
+        job.check()?;
+        if let Some(skip_to) = vm.absent_end(va, end) {
+            va = skip_to.max(va.saturating_add(4096));
+            continue;
+        }
+        checked += 1;
+        let page_end = va.saturating_add(4096).min(end);
+        let len = usize::try_from(page_end.saturating_sub(va)).unwrap_or(4096);
+        if let Ok(slice) = page.at_mut(..len)
+            && vm.read(va, slice).is_ok()
+            && slice.iter().any(|&b| b != 0)
+        {
+            let head_len = len.min(64);
+            return Ok(Some((va, slice.at(..head_len)?.to_vec())));
+        }
+        let Some(next) = va.checked_add(4096) else {
+            break;
+        };
+        va = next;
+    }
+    Ok(None)
+}
+
+fn malfind_header_note(preview: &[u8]) -> Option<&'static str> {
+    match preview.get(..2) {
+        Some(b"MZ") => Some("MZ header"),
+        Some([0x55, 0x8b]) | Some([0x55, 0x48]) | Some([0x55, 0x89]) => Some("Function prologue"),
+        _ => None,
     }
 }
 
@@ -1484,5 +1627,110 @@ mod control_area_tests {
             };
             assert_eq!(w.vad_path(K + 0x3000, &w.vad_layout()).unwrap(), "test");
         }
+    }
+
+    #[test]
+    fn malfind_detects_dirty_rx_skips_empty_and_wcx_and_disassembles_wow64_32bit() {
+        let (mut b, mut isf) = fixture();
+        let ptr = |offset| json!({"offset":offset,"type":{"kind":"pointer"}});
+        let u64f = |offset| json!({"offset":offset,"type":{"kind":"base","name":"u64"}});
+        isf.data["user_types"]["_EPROCESS"]["fields"]["VadRoot"] = ptr(120);
+        isf.data["user_types"]["_EPROCESS"]["fields"]["Wow64Process"] = ptr(128);
+        isf.data["user_types"]["_RTL_BALANCED_NODE"] = json!({
+            "size": 24,
+            "fields": {"LeftChild": ptr(0), "RightChild": ptr(8), "ParentValue": ptr(16)}
+        });
+        isf.data["user_types"]["_MMVAD_SHORT"] = json!({
+            "size": 56,
+            "fields": {
+                "VadNode": {"offset": 0, "type": {"kind": "struct", "name": "_RTL_BALANCED_NODE"}},
+                "StartingVpn": u64f(24),
+                "EndingVpn": u64f(32),
+                "u": {"offset": 40, "type": {"kind": "struct", "name": "_MMVAD_FLAGS"}}
+            }
+        });
+        isf.data["user_types"]["_MMVAD"] = json!({
+            "size": 64,
+            "fields": {"Subsection": ptr(56)}
+        });
+        isf.data["user_types"]["_MMVAD_FLAGS"] = json!({
+            "size": 16,
+            "fields": {"Protection": u64f(0), "PrivateMemory": u64f(8)}
+        });
+        isf.invalidate_layouts();
+
+        // 进程 DTB = 0x1000（复用 fixture PML4[0] -> 0x2000 -> 0x3000 -> 0x4000）。
+        put(&mut b, 0x1000, 0x2003);
+        // PTE[0x10] (VA 0x10000): 物理 0x16000, Present + Dirty (bit 6 = 0x40) — 非私有 RX 脏页注入。
+        put(&mut b, 0x4000 + 0x10 * 8, 0x16043);
+        b[0x16000..0x16004].copy_from_slice(&[0x55, 0x8b, 0xec, 0xc3]); // push ebp; mov ebp, esp; ret
+        // PTE[0x11] (VA 0x11000): 物理 0x17000, Present + Clean (无 bit 6) — 非私有 RX 干净页（应跳过）。
+        put(&mut b, 0x4000 + 0x11 * 8, 0x17003);
+        b[0x17000..0x17002].copy_from_slice(b"MZ");
+        // PTE[0x12] (VA 0x12000): 物理 0x18000, Present + Clean, 全零 — 私有 RWX 全零空 VAD（应跳过并计数）。
+        put(&mut b, 0x4000 + 0x12 * 8, 0x18003);
+        b[0x18000..0x19000].fill(0);
+        // PTE[0x13] (VA 0x13000): 物理 0x19000, Present + Dirty — 非私有 PAGE_EXECUTE_WRITECOPY（正常 DLL，应跳过）。
+        put(&mut b, 0x4000 + 0x13 * 8, 0x19043);
+        b[0x19000..0x19002].copy_from_slice(b"MZ");
+        // PTE[0x14] (VA 0x14000): Transition PTE 带 bit 6（软件保护位），不能误判为硬件 Dirty。
+        put(&mut b, 0x4000 + 0x14 * 8, 0x1a000 | (1 << 11) | (1 << 6));
+
+        // 4 个 VAD 节点串成右斜树：0x26000(RX dirty) -> 0x26040(RX clean) -> 0x26080(RWX zero) -> 0x260c0(WCX non-private)。
+        let write_vad = |buf: &mut [u8],
+                         off: usize,
+                         right: u64,
+                         parent: u64,
+                         vpn: u64,
+                         prot: u64,
+                         priv_m: u64| {
+            put(buf, off + 8, right);
+            put(buf, off + 16, parent);
+            put(buf, off + 24, vpn);
+            put(buf, off + 32, vpn);
+            put(buf, off + 40, prot);
+            put(buf, off + 48, priv_m);
+        };
+        write_vad(&mut b, 0x26000, K + 0x1e040, K + 0x1e000, 0x10, 3, 0); // PAGE_EXECUTE_READ, non-private, dirty
+        write_vad(&mut b, 0x26040, K + 0x1e080, K + 0x1e000, 0x11, 3, 0); // PAGE_EXECUTE_READ, non-private, clean
+        write_vad(&mut b, 0x26080, K + 0x1e0c0, K + 0x1e040, 0x12, 6, 1); // PAGE_EXECUTE_READWRITE, private, all-zero
+        write_vad(&mut b, 0x260c0, 0, K + 0x1e080, 0x13, 7, 0); // PAGE_EXECUTE_WRITECOPY, non-private
+        put(&mut b, 0xa000 + 120, K + 0x1e000); // child VadRoot
+        put(&mut b, 0xa000 + 128, 0x7ffdf000); // child Wow64Process != 0
+
+        let img = image(&b);
+        let w = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        assert!(w.vm.is_dirty(0x10000).unwrap());
+        assert!(!w.vm.is_dirty(0x11000).unwrap());
+        assert!(!w.vm.is_dirty(0x14000).unwrap());
+
+        let r = w
+            .run(Plugin::WinMalfind, &Options::default(), &Job::default())
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 1, "rows={:?}", r.rows);
+        assert_eq!(r.rows[0][0], "8");
+        assert_eq!(r.rows[0][2], hex(0x10000));
+        assert_eq!(r.rows[0][4], "PAGE_EXECUTE_READ");
+        assert!(
+            r.rows[0][5].contains("Dirty RX page @ 0x10000")
+                && r.rows[0][5].contains("Function prologue"),
+            "reason={}",
+            r.rows[0][5]
+        );
+        // WOW64 进程按 32 位反汇编：`55 8b ec` -> `push ebp` / `mov ebp, esp`。
+        assert!(
+            r.rows[0][7].contains("push ebp") && r.rows[0][7].contains("mov ebp, esp"),
+            "disasm={}",
+            r.rows[0][7]
+        );
+        assert_eq!(
+            r.kernel_identity["malfind"]["skipped_empty_vads"].as_u64(),
+            Some(1)
+        );
     }
 }

@@ -143,6 +143,9 @@ struct Cli {
     /// Address to inspect or query (repeatable for plugin analysis).
     #[arg(help_heading = "PE symbol plugins", long = "address", global = true, value_parser = zero_tui::dump::parse_address)]
     addresses: Vec<u64>,
+    /// Physical address of a _FILE_OBJECT to dump in windows.dumpfiles (repeatable).
+    #[arg(help_heading = "Scan plugins", long = "physaddr", global = true, value_parser = zero_tui::dump::parse_address)]
+    phys_addresses: Vec<u64>,
     /// Include user threads in linux.pslist.full / linux.pstree.full.
     #[arg(help_heading = "Linux plugins", long = "threads", global = true)]
     include_threads: bool,
@@ -182,6 +185,23 @@ struct Cli {
     /// Filter linux.pagecache.files by path substring.
     #[arg(help_heading = "Linux plugins", long, global = true)]
     find: Option<String>,
+    /// Limit linux.pagecache.files / recover_fs to tmpfs superblocks only.
+    #[arg(help_heading = "Linux plugins", long = "tmpfs-only", global = true)]
+    tmpfs_only: bool,
+    /// Package recovered files from linux.pagecache.recover_fs into a single .tar.gz archive.
+    #[arg(help_heading = "Linux plugins", long, global = true)]
+    archive: bool,
+    /// Filter source plugins run by windows.timeliner / linux.timeliner (comma-separated or repeated).
+    #[arg(
+        help_heading = "Scan plugins",
+        long = "plugin-filter",
+        global = true,
+        value_delimiter = ','
+    )]
+    plugin_filter: Vec<String>,
+    /// Retain partially corrupt network candidates in windows.netscan / windows.netstat.
+    #[arg(help_heading = "Scan plugins", long = "include-corrupt", global = true)]
+    include_corrupt: bool,
     /// Render module taints as compact characters in linux.modxview.
     #[arg(help_heading = "Linux plugins", long, global = true)]
     plain_taints: bool,
@@ -1029,6 +1049,7 @@ fn main() -> Result<()> {
                     plugin,
                     Plugin::ModuleExtract
                         | Plugin::WinModdump
+                        | Plugin::WinDumpfiles
                         | Plugin::Fbdev
                         | Plugin::Lsmod
                         | Plugin::CheckModules
@@ -1065,7 +1086,10 @@ fn main() -> Result<()> {
         } else {
             pid
         };
-        if matches!(plugin, Plugin::LinuxMaps | Plugin::WinVadinfo) {
+        if matches!(
+            plugin,
+            Plugin::LinuxMaps | Plugin::WinVadinfo | Plugin::WinDumpfiles
+        ) {
             options.vma_addresses = std::mem::take(&mut options.pe.addresses);
         }
         match zero_tui::analysis::analyze_with_export(
@@ -1166,12 +1190,17 @@ impl Cli {
             files_only: self.files_only,
             netns: self.netns,
             vma_addresses: Vec::new(),
+            phys_addresses: self.phys_addresses.clone(),
             hexdump_size: self.hexdump_size,
             show_all_dirty_pages: self.show_all_dirty_pages,
             mntns: self.mntns,
             mount_format: self.mount_format,
             file_types: self.file_types.clone(),
             find: self.find.clone(),
+            tmpfs_only: self.tmpfs_only,
+            archive: self.archive,
+            plugin_filter: self.plugin_filter.clone(),
+            include_corrupt: self.include_corrupt,
             kallsyms: zero_tui::analysis::KallsymsOptions {
                 core: self.core,
                 modules: self.modules,

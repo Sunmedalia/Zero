@@ -16,8 +16,31 @@ fn mismatch(executable: Option<&str>, argv: Option<&str>, comm: &str) -> (bool, 
 }
 impl Linux<'_> {
     pub(super) fn process_spoofing(&self, job: &Job) -> Result<Results> {
+        self.process_spoofing_with_options(&crate::analysis::Options::default(), job)
+    }
+    pub(super) fn process_spoofing_with_options(
+        &self,
+        options: &crate::analysis::Options,
+        job: &Job,
+    ) -> Result<Results> {
         let (mut result, tasks) = self.tasks(Plugin::ProcessSpoofing, job)?;
-        for task in tasks {
+        let pid_filter: Option<HashSet<String>> =
+            if options.pid.is_none() && options.pids.is_empty() {
+                None
+            } else {
+                let mut set = HashSet::new();
+                if let Some(pid) = options.pid {
+                    set.insert(pid.to_string());
+                }
+                for &pid in &options.pids {
+                    set.insert(pid.to_string());
+                }
+                Some(set)
+            };
+        for task in tasks
+            .into_iter()
+            .filter(|t| pid_filter.as_ref().is_none_or(|set| set.contains(&t.pid)))
+        {
             job.check()?;
             let parent = (|| -> Result<String> {
                 let parent = self.number(task.address, "task_struct", "real_parent")?;

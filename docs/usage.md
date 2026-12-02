@@ -458,7 +458,7 @@ TUI 插件菜单只列分析插件，转储统一在 `D` 中。这些都是本�
 | linux.kmsg | facility、level、timestamp、caller、line；兼容 `prb`（5.10+）、`printk_log`/`log`（3.5–5.9）与旧 `log_buf`（<3.5）三代 printk 缓冲区 |
 | linux.malfind.full | PID、Process、Start、End、Path、Protection、Hexdump、Disasm、File output；支持 PID 列表、`--hexdump-size`、`--show-all-dirty-pages`、`--maxsize`、`--dump-dir` |
 | linux.mountinfo.full | MNT_NS_ID、MOUNT_ID、PARENT_ID、MAJOR:MINOR、ROOT、MOUNT_POINT、MOUNT_OPTIONS、FIELDS、FSTYPE、MOUNT_SRC、SB_OPTIONS；默认按命名空间去重；指定 PID 列表时逐进程输出并增加 PID 列；`--mntns` 筛选命名空间；`--mount-format` 输出简表 |
-| linux.pagecache.files | SuperblockAddr、MountPoint、Device、InodeNum、InodeAddr、FileType、InodePages、CachedPages、FileMode、AccessTime、ModificationTime、ChangeTime、FilePath、InodeSize；支持 `--file-type`、`--find` |
+| linux.pagecache.files | SuperblockAddr、MountPoint、Device、InodeNum、InodeAddr、FileType、InodePages、CachedPages、FileMode、AccessTime、ModificationTime、ChangeTime、FilePath、InodeSize；支持 `--file-type`、`--find`、`--tmpfs-only` |
 | linux.bash.full | PID、Process、CommandTime、Command；支持 PID 列表 |
 | linux.elfs.full | PID、Process、Start、End、File Path、File Output；支持 ELF32/ELF64、PID 列表与 `--dump-dir` |
 | linux.library_list.full | Name、Pid、LoadAddress、Path；支持 PID 列表 |
@@ -491,7 +491,7 @@ TUI 插件菜单只列分析插件，转储统一在 `D` 中。这些都是本�
 | tracepoints | Tracepoint、Handler、Symbol、Owner、Reason |
 | ftrace | Ops、Handler、Symbol、Owner、Reason |
 | ebpf | ID、Name、Type、Address、Function |
-| perf_events | PID、Name、Event、Type、Config、Handler、Symbol、Owner、Reason |
+| perf_events | PID、Name、Event、Type、Config、Handler、Symbol、Owner、Reason、PMU、ProgName、ProgAddress |
 | vmayarascan | PID、Name、Rule、Component、Address、Start、Permissions、Path、Context |
 | linux.yarascan / windows.yarascan | Physical、Rule、Component、Context |
 | boottime | Key、Value（Unix 秒、UTC、纳秒） |
@@ -519,12 +519,12 @@ TUI 插件菜单只列分析插件，转储统一在 `D` 中。这些都是本�
 | `vmcoreinfo` | linux.vmcoreinfo | 读取 `vmcoreinfo_data`（4.15 起为指针）中的 KEY=VALUE |
 | `ip_addr` | linux.ip.addr.full | 遍历 `net_namespace_list`（旧内核只有 `init_net`）中每个网卡的 IPv4／IPv6 地址 |
 | `ip_link` | linux.ip.link.full | 每个网卡的 MAC、operstate、MTU 与接口标志 |
-| `check_afinfo` | linux.malware.check_afinfo | 检查 `tcp/udp/udplite` 的 `seq_fops` 与 `seq_ops.show`；4.18 起无该结构，明确报告不支持 |
+| `check_afinfo` | linux.malware.check_afinfo | 4.18 以前检查 `tcp/udp/udplite/raw` 的 `seq_fops` 与 `seq_ops.{start,next,stop,show}`；4.18 起检查 12 个 `*_seq_ops` 全局表 |
 | `kthreads` | linux.kthreads | 列出 PF_KTHREAD 任务；布局含 `kthread.threadfn` 时归属线程函数，否则标为 ThreadFnNotInLayout |
-| `netfilter` | linux.malware.netfilter | 旧内核遍历全局 `nf_hooks`；4.13 起遍历各命名空间的 `nf_hook_entries` |
+| `netfilter` | linux.malware.netfilter | 兼容 `<=4.2 nf_hooks`、`4.3–4.16 netns_nf.hooks`、`>=4.16 per-proto hooks_*`（含 `hooks_decnet`）及 `4.9–4.14` 链式 `nf_hook_entry`，并枚举每张网卡的 `NETDEV INGRESS/EGRESS` 钩子 |
 | `tracepoints` | linux.tracing.tracepoints | 遍历内建 `__tracepoints_ptrs` 的已挂接探针；模块自带 tracepoint 未覆盖 |
 | `ftrace` | linux.tracing.ftrace | 遍历 `ftrace_ops_list` 至 `ftrace_list_end` |
-| `perf_events` | linux.tracing.perf_events | 遍历每个进程的 `perf_event_list` |
+| `perf_events` | linux.tracing.perf_events | 遍历各进程及工作线程的 `perf_event_list`，附加 PMU 名称及关联 eBPF 程序名与地址 |
 | `vmayarascan` | linux.vmayarascan | 使用内置纯 Rust `yara-x` 引擎在可读 VMA 中执行 `--yara-file` / `--yara-rules` 或 `--pattern` 扫描，见 [8.3](#83-内存模式搜索) |
 | `linux.yarascan` | yarascan.YaraScan | 无需内核符号，使用内置纯 Rust `yara-x` 引擎扫描物理内存全盘区段，见 [8.3](#83-内存模式搜索) |
 | `ebpf` | linux.ebpf | 遍历 `prog_idr`，输出程序 ID、名称、类型与 JIT 入口 |
@@ -1334,3 +1334,16 @@ DriverIrp／DriverModule 的驱动候选与参考共享池约束恢复；DriverS
 有八个可读字节，即使是 x86 指针。值为零或严格大于内核门槛才保留。
 不可读的雕刻候选会被拒绝并计入覆盖元数据；名称和处理函数的缺页诊断
 仍独立保留。
+
+### 深度取证增强选项与扩展列
+
+- `windows.handles`：Key 句柄沿 `_CM_KEY_BODY -> _CM_KEY_CONTROL_BLOCK -> ParentKcb` 还原完整注册表键路径（支持 UTF-16 与 Win10 14393+ `KEY_HIVE_ENTRY` 节点跳过）；File 句柄补全 `\Device\<DeviceName>` 前缀；Process / Thread 句柄输出 `{name} Pid {pid}` / `Tid {tid} Pid {tpid}`。
+- `windows.dumpfiles`：支持 `SharedCacheMap`（`InitialVacbs` 及单级／多级递归 `Vacbs` 树，导出 `.vacb`）、`--physaddr` 直接提取物理偏移处的孤立 `_FILE_OBJECT`、`--address`/`--start` 虚拟地址提取，以及 `--name` / `--ignore-case` 名称筛选（`pid == 0` 时可跨全进程提取）。
+- `windows.malfind`：排除正常非私有 `PAGE_EXECUTE_WRITECOPY` 映射与全零／全未映射空 VAD（跳过计数记入 `kernel_identity.malfind.skipped_empty_vads`），检测硬件脏页 RX 注入（`Dirty RX page @ 0x...`），为 WOW64 进程自动切换 32 位 Capstone 反汇编，并标注 `MZ header` 与函数序言。
+- `windows.etwpatch` / `windows.processghosting` / `windows.suspicious_threads`：`etwpatch` 扩展至 `ntdll.dll` 与 `advapi32.dll` 共 9 个 ETW/Trace 函数（覆盖 WOW64 副本及 `int3`/NOP sled/常见补丁序列）；`processghosting` 新增 VAD 级 `_CONTROL_AREA.DeleteOnClose` 与 `_FILE_OBJECT.DeletePending` 检测；`suspicious_threads` 检测起始于次级 `.exe` VAD 的线程（`SecondaryExecutableMapping`）。
+- `windows.pstree` / `windows.printkey` / `windows.consoles`：`pstree` 追加 `Audit`、`Cmd`、`Path` 三列（共 13 列），并在 `--pid`/`--pids` 筛选时保留完整祖先与子孙血缘；`printkey` 允许省略 `--hive` 自动遍历全部已验证 hive；`consoles` 追加 `ScreenText` 第 7 列还原屏幕缓冲文本，并尽力参考注册表 `Console` 键放宽历史缓冲扫描上界。
+- `windows.netscan` / `windows.netstat`：支持 `--include-corrupt`（MCP `include_corrupt`）保留部分损坏的池／分区表端点并附加明确诊断（标记为 partial）。
+- `windows.timeliner` / `linux.timeliner`：`windows.timeliner` 纳入 `psscan`、`thrdscan`、`dlllist`、`sessions`、`netstat`、`shimcachemem` 及 MFT `$FN` 时间戳；双平台均支持 `--plugin-filter`（MCP `plugin_filter`）按源插件筛选时间线。
+- `linux.pagecache.files` / `linux.pagecache.recover_fs`：支持 `--tmpfs-only`（仅限 `tmpfs` 超级块）与 `--archive`（原子流式打包导出 `recovered_fs.tar.gz` / `recovered_tmpfs.tar.gz`，并在 `kernel_identity.recovered_archive` 记录 SHA256 与文件数）。
+- `linux.check_syscall`：64 位 x86 内核同时检查 `ia32_sys_call_table`，并在 ISF 缺失数组长度时提供相邻符号间距与有界 Capstone 反汇编回退（附明确 partial 诊断）。
+- 多 PID 批量筛选：`--pids`（与 `--pid` 取并集）现已覆盖 22 个 Windows 进程插件及 `linux.process_spoofing`、`linux.vmayarascan`。

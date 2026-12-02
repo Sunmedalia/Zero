@@ -128,10 +128,6 @@ impl App {
                             .parse::<i64>()
                             .context("maxsize 无效")?;
                     }
-                    anyhow::ensure!(
-                        self.plugin != Plugin::WinPrintkey || hive.is_some(),
-                        "printkey 必须填写 hive 地址"
-                    );
                     let strings_file = if self.plugin == Plugin::WinStrings {
                         anyhow::ensure!(
                             !fields.at(21)?.trim().is_empty(),
@@ -250,6 +246,7 @@ impl App {
                         } else {
                             Vec::new()
                         },
+                        phys_addresses: Vec::new(),
                         hexdump_size: if self.plugin == Plugin::LinuxMalfind
                             && !fields.at(26)?.trim().is_empty()
                         {
@@ -306,6 +303,23 @@ impl App {
                         } else {
                             None
                         },
+                        tmpfs_only: self.analysis_options.tmpfs_only
+                            && matches!(
+                                self.plugin,
+                                Plugin::LinuxPagecacheFiles | Plugin::LinuxPagecacheRecoverFs
+                            ),
+                        archive: self.analysis_options.archive
+                            && self.plugin == Plugin::LinuxPagecacheRecoverFs,
+                        plugin_filter: if matches!(
+                            self.plugin,
+                            Plugin::WinTimeliner | Plugin::LinuxTimeliner
+                        ) {
+                            self.analysis_options.plugin_filter.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        include_corrupt: self.analysis_options.include_corrupt
+                            && matches!(self.plugin, Plugin::WinNetscan | Plugin::WinNetstat),
                         kallsyms: if self.plugin == Plugin::Kallsyms {
                             let flags = fields
                                 .at(11..15)?
@@ -640,6 +654,7 @@ impl App {
                         || matches!(
                             *mode,
                             Plugin::WinModdump
+                                | Plugin::WinDumpfiles
                                 | Plugin::ModuleExtract
                                 | Plugin::Fbdev
                                 | Plugin::Lsmod

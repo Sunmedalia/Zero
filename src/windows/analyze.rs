@@ -116,9 +116,6 @@ pub(crate) fn validate_request(
             || (options.hive.is_none() && options.key.is_empty()),
         "hive/key 仅用于 windows.printkey"
     );
-    if request.plugin == Plugin::WinPrintkey {
-        ensure!(options.hive.is_some(), "windows.printkey 需要 --hive 地址");
-    }
     ensure!(
         !request.plugin.is_yara_scan() || precompiled_yara.is_some(),
         "YARA 扫描缺少预编译的规则或字节模式"
@@ -180,7 +177,7 @@ pub(crate) fn analyze_resolved(
             &image.digest,
             &isf.digest,
             &format!(
-                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:maxsize={:?}",
+                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:maxsize={:?}:filter={:?}:corrupt={}",
                 request.plugin.name(),
                 options.pid,
                 options.hive,
@@ -195,7 +192,9 @@ pub(crate) fn analyze_resolved(
                 options.pattern.as_deref().unwrap_or_default(),
                 yara_cache_id,
                 options.pids,
-                options.maxsize
+                options.maxsize,
+                options.plugin_filter,
+                options.include_corrupt
             ),
         )
     };
@@ -254,7 +253,13 @@ pub(crate) fn analyze_resolved(
         return Ok(Outcome::Ready(r));
     }
     let mut result = if let Some(dump) = dump {
-        engine.run_dump(request.plugin, dump, options, job)?
+        engine.run_dump_with_resources(
+            request.plugin,
+            dump,
+            options,
+            Some((request.cache, request.network)),
+            job,
+        )?
     } else if request.plugin == Plugin::WinDebugRegisters {
         engine.debug_registers(Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinSuspendedThreads {
@@ -268,9 +273,11 @@ pub(crate) fn analyze_resolved(
     } else if request.plugin == Plugin::WinDriverIrp {
         engine.driver_irp_with_symbols(job, Some((request.cache, request.network)))?
     } else if request.plugin == Plugin::WinNetscan {
-        engine.netscan(job, Some((request.cache, request.network)))?
+        engine.netscan_with_options(options, job, Some((request.cache, request.network)))?
     } else if request.plugin == Plugin::WinNetstat {
-        engine.netstat(job, Some((request.cache, request.network)))?
+        engine.netstat_with_options(options, job, Some((request.cache, request.network)))?
+    } else if request.plugin == Plugin::WinTimeliner {
+        engine.timeliner_with_options(options, None, Some((request.cache, request.network)), job)?
     } else {
         engine.run_with_yara(request.plugin, options, yara_spec, job)?
     };
