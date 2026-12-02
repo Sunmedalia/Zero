@@ -2681,10 +2681,12 @@
       "Owner",
       "Reason"
     ],
-    "count": 312,
-    "rows_sha256": "95b2d6d16be563f427bcd57add6695ad8487049f304d1c3e2ddf079775363b8d",
-    "complete": true,
-    "diagnostics": []
+    "count": 661,
+    "rows_sha256": "229d2dfa6f6e71c0ce57345e45a1149650279a64fca945627bdd060a792dcae6",
+    "complete": false,
+    "diagnostics": [
+      "ia32_sys_call_table: ISF 缺少 ia32_sys_call_table 精确长度，按下一符号 ia32_syscall_end 间距推断 349 项"
+    ]
   },
   "linux.psstate": {
     "columns": [

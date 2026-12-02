@@ -1,8 +1,9 @@
 //! Bounded user-memory scans. Layout facts: Volatility 3 v2.28 service/conhost ISFs.
 //! These are independent Rust parsers, not runtime Python plugins.
-use super::user_layout::{self, ServiceLayout};
+use super::user_layout::{self, ConsoleLayout, ServiceLayout};
 use super::*;
-use crate::bytes::MapAt as _;
+use crate::bytes::{MapAt as _, Row as _};
+use std::collections::BTreeSet;
 fn layout_tag_offset(layout: &ServiceLayout) -> Result<u64> {
     layout
         .fields
@@ -11,6 +12,186 @@ fn layout_tag_offset(layout: &ServiceLayout) -> Result<u64> {
         .context("服务记录缺少 Tag 偏移")
 }
 const SCAN_LIMIT: u64 = 128 * 1024 * 1024;
+const MAX_CONSOLE_SCREENS: usize = 8;
+const MAX_CONSOLE_ROWS: usize = 4096;
+const MAX_CONSOLE_ROW_LEN: usize = 2048;
+const MAX_CONSOLE_SCREEN_CHARS: usize = 65536;
+
+/// 校验 `_CHAR_ROW_CELL.DbcsAttribute`（保留中文等非 Latin-1 UTF-16 字符，不再要求高字节为 0）。
+fn valid_dbcs(dbcs_attr: u8) -> bool {
+    matches!(
+        dbcs_attr,
+        0x00 | 0x01
+            | 0x02
+            | 0x08
+            | 0x10
+            | 0x18
+            | 0x20
+            | 0x28
+            | 0x30
+            | 0x48
+            | 0x50
+            | 0x58
+            | 0x60
+            | 0x68
+            | 0x70
+            | 0x78
+            | 0x80
+            | 0x88
+            | 0x98
+            | 0xa0
+            | 0xa8
+            | 0xb8
+            | 0xc0
+            | 0xc8
+            | 0xd8
+            | 0xe0
+            | 0xe8
+            | 0xf0
+            | 0xf8
+    )
+}
+
+fn read_signed_i16(vm: &Memory<'_>, address: u64) -> Result<i16> {
+    let raw = u16::try_from(vm.uint(address, 2)?)?;
+    Ok(i16::from_le_bytes(raw.to_le_bytes()))
+}
+
+fn read_screen_buffer(
+    vm: &Memory<'_>,
+    screen: u64,
+    layout: &ConsoleLayout,
+    remaining_chars: &mut usize,
+    job: &Job,
+) -> Result<Vec<String>> {
+    let tbi = vm.pointer(add(screen, layout.text_buffer_info)?)?;
+    ensure!(user(vm, tbi), "TextBufferInfo 地址无效");
+    let capacity_raw = read_signed_i16(vm, add(tbi, layout.buffer_capacity)?)?;
+    ensure!(
+        capacity_raw > 0 && capacity_raw <= i16::try_from(MAX_CONSOLE_ROWS)?,
+        "屏幕缓冲容量无效"
+    );
+    let capacity = usize::try_from(capacity_raw)?;
+    let start_raw = read_signed_i16(vm, add(tbi, layout.buffer_start)?)?;
+    ensure!(start_raw >= 0, "屏幕缓冲起始索引无效");
+    let start = usize::try_from(start_raw)?;
+    let buffer_rows = vm.pointer(add(tbi, layout.buffer_rows)?)?;
+    ensure!(user(vm, buffer_rows), "BufferRows 地址无效");
+
+    let mut rows = Vec::new();
+    for i in 0..capacity {
+        job.check()?;
+        if *remaining_chars == 0 {
+            break;
+        }
+        let index = (start + i) % capacity;
+        let row_addr = if layout.row_inline {
+            let delta = u64::try_from(index)?
+                .checked_mul(layout.row_size)
+                .context("内联行偏移溢出")?;
+            add(buffer_rows, delta)?
+        } else {
+            let delta = u64::try_from(index)?
+                .checked_mul(8)
+                .context("行指针表偏移溢出")?;
+            match vm.pointer(add(buffer_rows, delta)?) {
+                Ok(ptr) => ptr,
+                Err(_) => break,
+            }
+        };
+        if !user(vm, row_addr) {
+            break;
+        }
+        let Ok(len_addr) = user_layout::signed_add(row_addr, layout.row_length) else {
+            break;
+        };
+        let Ok(row_len_raw) = read_signed_i16(vm, len_addr) else {
+            break;
+        };
+        if row_len_raw == 0 {
+            rows.push(String::new());
+            continue;
+        }
+        let Ok(row_len) = usize::try_from(row_len_raw) else {
+            break;
+        };
+        if row_len > MAX_CONSOLE_ROW_LEN {
+            break;
+        }
+        let Ok(chars_ptr) = vm.pointer(add(row_addr, layout.char_row)?) else {
+            break;
+        };
+        if !user(vm, chars_ptr) {
+            break;
+        }
+        let mut raw = vec![0u8; row_len * 3];
+        if vm.read(chars_ptr, &mut raw).is_err() {
+            break;
+        }
+        let mut units = Vec::with_capacity(row_len);
+        for cell in raw.chunks_exact(3) {
+            let (lo, hi, dbcs) = (*cell.at(0)?, *cell.at(1)?, *cell.at(2)?);
+            let unit = u16::from_le_bytes([lo, hi]);
+            if unit != 0 && valid_dbcs(dbcs) {
+                units.push(unit);
+            }
+        }
+        let mut line = String::from_utf16_lossy(&units);
+        let trimmed_len = line.trim_end().len();
+        line.truncate(trimmed_len);
+        let char_count = line.chars().count();
+        if char_count > *remaining_chars {
+            line = line.chars().take(*remaining_chars).collect();
+            *remaining_chars = 0;
+        } else {
+            *remaining_chars -= char_count;
+        }
+        rows.push(line);
+    }
+
+    while rows.last().is_some_and(|line| line.trim_end().is_empty()) {
+        rows.pop();
+    }
+    Ok(rows)
+}
+
+fn read_screen_text(
+    vm: &Memory<'_>,
+    candidate: u64,
+    layout: &ConsoleLayout,
+    job: &Job,
+) -> Result<String> {
+    let mut roots = Vec::new();
+    for field in [layout.current_screen_buffer, layout.get_screen_buffer] {
+        if let Ok(ptr) = add(candidate, field).and_then(|addr| vm.pointer(addr))
+            && user(vm, ptr)
+            && !roots.contains(&ptr)
+        {
+            roots.push(ptr);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut remaining_chars = MAX_CONSOLE_SCREEN_CHARS;
+    let mut blocks = Vec::new();
+    for root in roots {
+        let mut current = root;
+        while user(vm, current) && seen.len() < MAX_CONSOLE_SCREENS && seen.insert(current) {
+            job.check()?;
+            if remaining_chars == 0 {
+                break;
+            }
+            if let Ok(lines) = read_screen_buffer(vm, current, layout, &mut remaining_chars, job)
+                && !lines.is_empty()
+            {
+                blocks.push(lines.join("\n"));
+            }
+            current = add(current, layout.screen_next)
+                .and_then(|addr| vm.pointer(addr))
+                .unwrap_or_default();
+        }
+    }
+    Ok(blocks.join("\n---\n"))
+}
 fn user(vm: &Memory<'_>, address: u64) -> bool {
     address >= 0x10000 && !vm.kernel(address) && vm.paging().is_ok_and(|p| p.canonical(address))
 }
@@ -52,6 +233,54 @@ fn command(vm: &Memory<'_>, address: u64) -> Result<String> {
     .context("命令 UTF-16 无效")
 }
 impl Windows<'_> {
+    /// 尽力从用户注册表 hive 的 `Console` 键读取历史缓冲配置，放宽扫描上界并记录到元数据。
+    fn console_registry_settings(&self, job: &Job) -> Result<(u16, u16, Vec<u32>, Vec<u32>)> {
+        let mut history_sizes = BTreeSet::new();
+        let mut buffer_counts = BTreeSet::new();
+        let query = Options {
+            key: "Console".into(),
+            ..Options::default()
+        };
+        if let Ok(reg) = self.registry_plugin(Plugin::WinPrintkey, &query, job) {
+            for row in &reg.rows {
+                if row.cell(2) != "Value" {
+                    continue;
+                }
+                let name = row.cell(3);
+                let parsed = row
+                    .cell(5)
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| row.cell(5).trim().strip_prefix("0X"))
+                    .and_then(|hex_str| u32::from_str_radix(hex_str, 16).ok())
+                    .or_else(|| row.cell(5).trim().parse::<u32>().ok());
+                let Some(value) = parsed else {
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("HistoryBufferSize") && value > 0 {
+                    history_sizes.insert(value);
+                } else if name.eq_ignore_ascii_case("NumberOfHistoryBuffers") && value > 0 {
+                    buffer_counts.insert(value);
+                }
+            }
+        }
+        job.check()?;
+        let max_history = history_sizes.iter().copied().max().map_or(4096u16, |v| {
+            u16::try_from(v.clamp(4096, 16384)).unwrap_or(16384)
+        });
+        let max_buffers = buffer_counts
+            .iter()
+            .copied()
+            .max()
+            .map_or(64u16, |v| u16::try_from(v.clamp(64, 256)).unwrap_or(256));
+        Ok((
+            max_history,
+            max_buffers,
+            history_sizes.into_iter().collect(),
+            buffer_counts.into_iter().collect(),
+        ))
+    }
+
     pub(super) fn user_artifacts(
         &self,
         plugin: Plugin,
@@ -62,6 +291,20 @@ impl Windows<'_> {
         let (processes, diagnostics) = self.processes_partial(job)?;
         result.complete = diagnostics.is_empty();
         result.diagnostics = diagnostics;
+        let (max_history_limit, max_buffers_limit) = if plugin == Plugin::WinConsoles {
+            let (max_h, max_b, reg_h, reg_b) = self.console_registry_settings(job)?;
+            if !reg_h.is_empty() || !reg_b.is_empty() {
+                *result
+                    .kernel_identity
+                    .key_mut("console_registry_settings")? = serde_json::json!({
+                    "history_buffer_sizes": reg_h,
+                    "number_of_history_buffers": reg_b,
+                });
+            }
+            (max_h, max_b)
+        } else {
+            (4096u16, 64u16)
+        };
         for p in processes
             .into_iter()
             .filter(|p| options.pid.is_none_or(|pid| p.pid == u64::from(pid)))
@@ -235,8 +478,8 @@ impl Windows<'_> {
                                             .at(at + size_offset + 4..at + size_offset + 6)?
                                             .try_into()?,
                                     );
-                                    if !(1..=4096).contains(&maximum)
-                                        || !(1..=64).contains(&buffers)
+                                    if !(1..=max_history_limit).contains(&maximum)
+                                        || !(1..=max_buffers_limit).contains(&buffers)
                                     {
                                         continue;
                                     }
@@ -271,6 +514,8 @@ impl Windows<'_> {
                                             vm.pointer(add(candidate, layout.title)?)?,
                                         )?;
                                         ensure!(!title.is_empty(), "console 标题为空");
+                                        let screen_text =
+                                            read_screen_text(&vm, candidate, layout, job)?;
                                         Ok(vec![
                                             p.pid.to_string(),
                                             p.name.clone(),
@@ -278,6 +523,7 @@ impl Windows<'_> {
                                             title,
                                             maximum.to_string(),
                                             count.to_string(),
+                                            screen_text,
                                         ])
                                     })();
                                     if let Ok(row) = read
@@ -538,6 +784,112 @@ mod tests {
         assert_eq!(r.rows.len(), 1);
         assert!(r.rows[0][7].is_empty());
         assert!(!r.complete);
+    }
+    #[test]
+    fn console_screen_buffer_recovers_pointer_array_and_inline_rows_with_wrap() {
+        let write_cells = |b: &mut [u8], at: usize, text: &str, bad_tail: bool| {
+            let mut off = at;
+            for ch in text.encode_utf16() {
+                b[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+                b[off + 2] = 0x00;
+                off += 3;
+            }
+            if bad_tail {
+                b[off..off + 2].copy_from_slice(&(b'X' as u16).to_le_bytes());
+                b[off + 2] = 0x05; // 非法 DbcsAttribute，应被过滤
+            }
+        };
+
+        // 1) Win10 19041: RowInline = false (pointer array to _ROW) + ring wrap (start = 1, cap = 3)
+        let (mut b, isf) = fixture();
+        put(&mut b, 0x1000, 0x2003);
+        let layout_19041 = user_layout::console(Architecture::X64, [10, 0, 19041, 0]).unwrap();
+        // VA 0x13000 -> PA 0x1b000; VA 0x14000 -> PA 0x1c000; VA 0x15000 -> PA 0x1d000
+        let console_va = 0x13000u64;
+        let screen_va = 0x14000u64;
+        let tbi_va = 0x14100u64;
+        let ptrs_va = 0x14200u64;
+        let row0_va = 0x14300u64;
+        let row1_va = 0x14400u64;
+        let row2_va = 0x14500u64;
+        let cells0_va = 0x15000u64;
+        let cells1_va = 0x15100u64;
+        let cells2_va = 0x15200u64;
+        let pa = |va: u64| -> usize { (va + 0x8000) as usize };
+
+        put(
+            &mut b,
+            pa(console_va + layout_19041.current_screen_buffer),
+            screen_va,
+        );
+        put(
+            &mut b,
+            pa(screen_va + layout_19041.text_buffer_info),
+            tbi_va,
+        );
+        put(&mut b, pa(tbi_va + layout_19041.buffer_rows), ptrs_va);
+        b[pa(tbi_va + layout_19041.buffer_capacity)..pa(tbi_va + layout_19041.buffer_capacity) + 2]
+            .copy_from_slice(&3i16.to_le_bytes());
+        b[pa(tbi_va + layout_19041.buffer_start)..pa(tbi_va + layout_19041.buffer_start) + 2]
+            .copy_from_slice(&1i16.to_le_bytes());
+        // Logical order with start=1, cap=3: idx 1 -> idx 2 -> idx 0 (trailing empty)
+        put(&mut b, pa(ptrs_va), row0_va);
+        put(&mut b, pa(ptrs_va + 8), row1_va);
+        put(&mut b, pa(ptrs_va + 16), row2_va);
+        for (row_va, cells_va, len) in [
+            (row0_va, cells0_va, 3i16),
+            (row1_va, cells1_va, 7i16),
+            (row2_va, cells2_va, 8i16),
+        ] {
+            put(&mut b, pa(row_va + layout_19041.char_row), cells_va);
+            let len_pa = pa(user_layout::signed_add(row_va, layout_19041.row_length).unwrap());
+            b[len_pa..len_pa + 2].copy_from_slice(&len.to_le_bytes());
+        }
+        write_cells(&mut b, pa(cells0_va), "   ", false);
+        write_cells(&mut b, pa(cells1_va), "C:\\>id", true); // 6 valid chars + 1 bad DBCS
+        write_cells(&mut b, pa(cells2_va), "你好admin ", false);
+
+        let img = image(&b);
+        let vm = Memory::new(&img, 0x1000, &isf, None);
+        let text = read_screen_text(&vm, console_va, &layout_19041, &Job::default()).unwrap();
+        assert_eq!(text, "C:\\>id\n你好admin");
+
+        // 2) Win11 22000: RowInline = true (stride 480, negative RowLength = -18, CharRow = 0)
+        let (mut b2, isf2) = fixture();
+        put(&mut b2, 0x1000, 0x2003);
+        let layout_22000 = user_layout::console(Architecture::X64, [10, 0, 22000, 0]).unwrap();
+        let rows_base_va = 0x14200u64;
+        put(
+            &mut b2,
+            pa(console_va + layout_22000.current_screen_buffer),
+            screen_va,
+        );
+        put(
+            &mut b2,
+            pa(screen_va + layout_22000.text_buffer_info),
+            tbi_va,
+        );
+        put(&mut b2, pa(tbi_va + layout_22000.buffer_rows), rows_base_va);
+        b2[pa(tbi_va + layout_22000.buffer_capacity)
+            ..pa(tbi_va + layout_22000.buffer_capacity) + 2]
+            .copy_from_slice(&2i16.to_le_bytes());
+        b2[pa(tbi_va + layout_22000.buffer_start)..pa(tbi_va + layout_22000.buffer_start) + 2]
+            .copy_from_slice(&1i16.to_le_bytes());
+        let r0 = rows_base_va;
+        let r1 = rows_base_va + layout_22000.row_size;
+        put(&mut b2, pa(r0 + layout_22000.char_row), cells0_va);
+        let r0_len = pa(user_layout::signed_add(r0, layout_22000.row_length).unwrap());
+        b2[r0_len..r0_len + 2].copy_from_slice(&4i16.to_le_bytes());
+        put(&mut b2, pa(r1 + layout_22000.char_row), cells1_va);
+        let r1_len = pa(user_layout::signed_add(r1, layout_22000.row_length).unwrap());
+        b2[r1_len..r1_len + 2].copy_from_slice(&5i16.to_le_bytes());
+        write_cells(&mut b2, pa(cells1_va), "first", false);
+        write_cells(&mut b2, pa(cells0_va), "done", false);
+
+        let img2 = image(&b2);
+        let vm2 = Memory::new(&img2, 0x1000, &isf2, None);
+        let text2 = read_screen_text(&vm2, console_va, &layout_22000, &Job::default()).unwrap();
+        assert_eq!(text2, "first\ndone");
     }
 }
 

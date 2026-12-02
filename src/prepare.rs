@@ -1,13 +1,16 @@
 //! Exact Linux symbols from local debug files or official distribution packages,
 //! or derived from the image's own BTF and kallsyms.
-mod btf;
+pub mod btf;
+pub mod build_id;
+pub mod debuginfod;
 pub mod from_image;
 mod image_kallsyms;
 mod indexes;
+pub mod native_dwarf;
 mod packages;
 mod service;
 mod stages;
-mod vmcoreinfo;
+pub(crate) mod vmcoreinfo;
 use crate::bytes::JsonKey as _;
 use crate::{
     Job,
@@ -140,6 +143,37 @@ fn run_limited(command: &mut Command, job: &Job, output: Option<&File>) -> Resul
     ensure!(status.success(), "符号准备工具失败: {detail}");
     Ok(())
 }
+/// Debug-ELF to ISF converter backend.
+///
+/// `Dwarf2json` remains the default production backend until the native Rust
+/// backend is accepted across multi-distro real kernel samples.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum IsfConverter {
+    #[default]
+    Dwarf2json,
+    NativeDwarf,
+}
+
+impl IsfConverter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dwarf2json => "dwarf2json",
+            Self::NativeDwarf => "native-dwarf",
+        }
+    }
+}
+
 pub fn generate(
     elf: &Path,
     config: &Path,
@@ -171,6 +205,110 @@ pub fn generate(
         serde_json::Value::Null,
     )
 }
+
+/// Generate a verified ISF from a local debug ELF using the explicitly requested backend.
+///
+/// For `IsfConverter::Dwarf2json` (the default), `tool` must point to `dwarf2json`.
+/// For `IsfConverter::NativeDwarf`, no external `dwarf2json` / `git` / `go` tool is used.
+pub fn generate_with_converter(
+    elf: &Path,
+    config: Option<&Path>,
+    tool: Option<&Path>,
+    converter: IsfConverter,
+    image: &Image,
+    cache: &Path,
+    job: &Job,
+) -> Result<PathBuf> {
+    job.check()?;
+    let _cache_lock = crate::cache::lock(cache, false)?;
+    use sha2::{Digest, Sha256};
+    let key = serde_json::to_vec(&(
+        converter.as_str(),
+        elf.canonicalize()?,
+        config.map(Path::canonicalize).transpose()?,
+        tool.map(Path::canonicalize).transpose()?,
+    ))?;
+    let _build_lock = stages::artifact_lock(
+        &cache
+            .join("symbols/build/manual")
+            .join(format!("{:x}.lock", Sha256::digest(key))),
+        "相同调试输入正在生成",
+        job,
+    )?;
+    generate_verified_backend(
+        elf,
+        config,
+        tool,
+        converter,
+        image,
+        cache,
+        job,
+        serde_json::Value::Null,
+        None,
+    )
+}
+
+/// Fetch exact kernel debuginfo by GNU Build ID via `debuginfod` and generate a verified ISF.
+///
+/// Strictly honors `network` (`--offline`), HTTPS-only URL policy, Build ID verification,
+/// and exact image `linux_banner` validation. Defaults to `dwarf2json` unless `NativeDwarf`
+/// is explicitly selected.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_debuginfod(
+    explicit_build_id: Option<&str>,
+    debuginfod_urls: &[String],
+    config: Option<&Path>,
+    tool: Option<&Path>,
+    converter: IsfConverter,
+    image: &Image,
+    cache: &Path,
+    network: bool,
+    job: &Job,
+) -> Result<PathBuf> {
+    job.check()?;
+    let (target_build_id, image_report) = match explicit_build_id {
+        Some(raw) => (build_id::normalize_build_id(raw)?, None),
+        None => {
+            job.report("提取并交叉校验镜像中的内核 GNU Build ID");
+            let report = build_id::extract_from_image(image, job)?;
+            let id = report.require_unique()?.to_owned();
+            (id, Some(report))
+        }
+    };
+    let servers = debuginfod::configured_servers(debuginfod_urls)?;
+    let artifact = debuginfod::fetch_debuginfo(&target_build_id, &servers, cache, network, job)?;
+    let resolved_tool = match converter {
+        IsfConverter::Dwarf2json => Some(match tool {
+            Some(path) => {
+                ensure!(path.is_file(), "转换工具文件不存在");
+                path.to_path_buf()
+            }
+            None => ensure_tool(cache, network, job)?,
+        }),
+        IsfConverter::NativeDwarf => None,
+    };
+    let provenance = json!({
+        "debuginfod": {
+            "build_id": artifact.build_id,
+            "url": artifact.url,
+            "cached": artifact.cached,
+            "debuginfo_sha256": artifact.sha256,
+            "image_build_id": image_report,
+        }
+    });
+    generate_verified_backend(
+        &artifact.path,
+        config,
+        resolved_tool.as_deref(),
+        converter,
+        image,
+        cache,
+        job,
+        provenance,
+        None,
+    )
+}
+
 fn generate_with_provenance(
     inputs: (&Path, &Path, &Path),
     image: &Image,
@@ -195,48 +333,89 @@ fn generate_verified(
     verified: Option<&InputDigests>,
 ) -> Result<PathBuf> {
     let (elf, config, tool) = inputs;
+    generate_verified_backend(
+        elf,
+        Some(config),
+        Some(tool),
+        IsfConverter::Dwarf2json,
+        image,
+        cache,
+        job,
+        provenance,
+        verified,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_verified_backend(
+    elf: &Path,
+    config: Option<&Path>,
+    tool: Option<&Path>,
+    converter: IsfConverter,
+    image: &Image,
+    cache: &Path,
+    job: &Job,
+    provenance: serde_json::Value,
+    verified: Option<&InputDigests>,
+) -> Result<PathBuf> {
     let _lock = crate::cache::lock(cache, false)?;
     let (machine, sizes) = elf_metadata(elf)?;
-    let text = fs::read_to_string(config)?;
+    let elf_build_id = build_id::extract_from_elf_file(elf).ok().flatten();
+    let config_text = config.map(fs::read_to_string).transpose()?;
     let setting = |name: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(&format!("{name}=")))
-            .map(|s| s.trim_matches('"'))
+        config_text.as_deref().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                .map(|s| s.trim_matches('"'))
+        })
     };
+    let x86_5level_capable = machine != 183 && setting("CONFIG_X86_5LEVEL") == Some("y");
     let bits = if machine == 183 {
-        setting("CONFIG_ARM64_VA_BITS")
+        ensure!(
+            config.is_some(),
+            "ARM64 调试 ELF 生成符号需要提供匹配的内核 --config（用于核对 PAGE_SIZE 与 VA_BITS）"
+        );
+        let bits = setting("CONFIG_ARM64_VA_BITS")
             .context("内核配置缺少 CONFIG_ARM64_VA_BITS")?
-            .parse::<u8>()?
-    } else {
-        48
-    };
-    if machine == 183 {
+            .parse::<u8>()?;
         ensure!(
             setting("CONFIG_ARM64_4K_PAGES") == Some("y") && matches!(bits, 39 | 48),
             "目前仅支持 ARM64 4 KiB、39／48-bit VA 配置"
         );
-    }
-    ensure!(
-        tool.is_file(),
-        "缺少 dwarf2json；指定 --tool，或将固定版本 {REVISION} 编译到 {}",
-        tool.display()
-    );
-    let output = tempfile::NamedTempFile::new()?;
-    job.report("从调试 ELF 生成 ISF（可取消）");
-    run_limited(
-        Command::new(tool)
-            .arg("linux")
-            .arg("--elf")
-            .arg(elf)
-            .stdout(output.reopen()?),
-        job,
-        Some(output.as_file()),
-    )?;
-    ensure!(
-        output.as_file().metadata()?.len() <= 256 * 1024 * 1024,
-        "生成 ISF 超过 256 MiB"
-    );
-    let mut data: serde_json::Value = serde_json::from_reader(output.reopen()?)?;
+        bits
+    } else {
+        48
+    };
+    let mut data: serde_json::Value = match converter {
+        IsfConverter::Dwarf2json => {
+            let tool = tool.context("dwarf2json 后端需要指定转换工具路径")?;
+            ensure!(
+                tool.is_file(),
+                "缺少 dwarf2json；指定 --tool，或将固定版本 {REVISION} 编译到 {}",
+                tool.display()
+            );
+            let output = tempfile::NamedTempFile::new()?;
+            job.report("从调试 ELF 生成 ISF（可取消）");
+            run_limited(
+                Command::new(tool)
+                    .arg("linux")
+                    .arg("--elf")
+                    .arg(elf)
+                    .stdout(output.reopen()?),
+                job,
+                Some(output.as_file()),
+            )?;
+            ensure!(
+                output.as_file().metadata()?.len() <= 256 * 1024 * 1024,
+                "生成 ISF 超过 256 MiB"
+            );
+            serde_json::from_reader(output.reopen()?)?
+        }
+        IsfConverter::NativeDwarf => {
+            job.report("使用试验性纯 Rust 原生 DWARF 后端生成 ISF（可取消）");
+            native_dwarf::convert_elf_file(elf, job)?
+        }
+    };
     ensure!(
         data.is_object() && (data.key("metadata").is_object() || data.key("metadata").is_null()),
         "生成的 ISF 结构无效"
@@ -247,16 +426,47 @@ fn generate_verified(
             .is_some_and(|types| !types.is_empty()),
         "调试 ELF 未生成内核类型信息；需要包含 DWARF 的完整调试文件"
     );
-    let digests = match verified {
-        Some(hashes) => hashes.clone(),
-        None => InputDigests {
-            elf: digest_reader(File::open(elf)?, job)?,
-            config: digest_reader(File::open(config)?, job)?,
-            tool: digest_reader(File::open(tool)?, job)?,
-        },
+    let elf_sha256 = match verified {
+        Some(hashes) => hashes.elf.clone(),
+        None => digest_reader(File::open(elf)?, job)?,
     };
-    *data.key_mut("metadata")?.key_mut("zero")? = json!({"architecture":if machine==183{"aarch64"}else{"x86_64"},"page_shift":12,"va_bits":bits,"symbol_sizes":sizes,
-        "elf_sha256":digests.elf,"config_sha256":digests.config,"dwarf2json_tool_sha256":digests.tool});
+    let config_sha256 = match (verified, config) {
+        (Some(hashes), _) => Some(hashes.config.clone()),
+        (None, Some(path)) => Some(digest_reader(File::open(path)?, job)?),
+        (None, None) => None,
+    };
+    let tool_sha256 = match (converter, verified, tool) {
+        (IsfConverter::Dwarf2json, Some(hashes), _) => Some(hashes.tool.clone()),
+        (IsfConverter::Dwarf2json, None, Some(path)) => {
+            Some(digest_reader(File::open(path)?, job)?)
+        }
+        _ => None,
+    };
+    let mut zero_meta = serde_json::Map::new();
+    zero_meta.insert(
+        "architecture".into(),
+        json!(if machine == 183 { "aarch64" } else { "x86_64" }),
+    );
+    zero_meta.insert("page_shift".into(), json!(12));
+    zero_meta.insert("va_bits".into(), json!(bits));
+    if x86_5level_capable {
+        zero_meta.insert("x86_5level_capable".into(), json!(true));
+    }
+    zero_meta.insert("symbol_sizes".into(), sizes);
+    zero_meta.insert("elf_sha256".into(), json!(elf_sha256));
+    if let Some(config_sha256) = config_sha256 {
+        zero_meta.insert("config_sha256".into(), json!(config_sha256));
+    }
+    if let Some(tool_sha256) = tool_sha256 {
+        zero_meta.insert("dwarf2json_tool_sha256".into(), json!(tool_sha256));
+    }
+    if converter == IsfConverter::NativeDwarf {
+        zero_meta.insert("converter".into(), json!("native-dwarf"));
+    }
+    if let Some(build_id) = elf_build_id {
+        zero_meta.insert("build_id".into(), json!(build_id));
+    }
+    *data.key_mut("metadata")?.key_mut("zero")? = serde_json::Value::Object(zero_meta);
     let bytes = serde_json::to_vec(&data)?;
     let isf = Isf::parse(&bytes, "generated".into())?;
     ensure!(
@@ -281,7 +491,7 @@ fn generate_verified(
     store::atomic_write(
         &source,
         &serde_json::to_vec_pretty(
-            &json!({"elf":elf,"config":config,"banner":String::from_utf8_lossy(&isf.banner).trim_end_matches(['\0','\n']),"metadata":*data.key("metadata"),
+            &json!({"elf":elf,"config":config,"converter":converter.as_str(),"banner":String::from_utf8_lossy(&isf.banner).trim_end_matches(['\0','\n']),"metadata":*data.key("metadata"),
                 "url":provenance.key("kernel_package").key("debug_url"),
                 "package_sha256":provenance.key("debug_package_sha256"),"provenance":provenance}),
         )?,

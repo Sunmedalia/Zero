@@ -111,7 +111,7 @@ impl App {
                 regions.rect(0),
                 &self.query,
                 InputKind::Search,
-                "内容搜索 · / 编辑 · Enter 确认 · Esc 撤销",
+                "内容搜索 · 多词 / !反选 / 列:值 / 列:=精确 · Enter 确认 · Esc 撤销",
             );
             main = regions.rect(1);
         }
@@ -240,8 +240,14 @@ impl App {
                             .min(row_count.saturating_sub(1)),
                     ),
                 );
+                let active_col = self.selected_column.filter(|&c| c < columns.len());
                 if scroll == 0 && total <= viewport_width {
                     let widths: Vec<_> = natural.iter().copied().map(Constraint::Length).collect();
+                    let header_cells: Vec<_> = columns
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, text)| header_cell(text, active_col == Some(idx)))
+                        .collect();
                     let table = Table::new(
                         rows.sample(page_start, page_size)
                             .enumerate()
@@ -259,7 +265,7 @@ impl App {
                         widths,
                     )
                     .header(
-                        Row::new(columns).style(
+                        Row::new(header_cells).style(
                             Style::default()
                                 .fg(color_accent())
                                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -282,8 +288,15 @@ impl App {
                         .copied()
                         .map(Constraint::Length)
                         .collect();
-                    let visible_headers: Vec<_> =
-                        columns.get(range.clone()).unwrap_or(&[]).to_vec();
+                    let visible_headers: Vec<_> = columns
+                        .get(range.clone())
+                        .unwrap_or(&[])
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, text)| {
+                            header_cell(text.clone(), active_col == Some(first_col + offset))
+                        })
+                        .collect();
                     let window_origin = first_start.saturating_sub(highlight_width);
                     let local_scroll = scroll.saturating_sub(window_origin);
                     let local_scroll_u16 = u16::try_from(local_scroll).unwrap_or(u16::MAX);
@@ -782,6 +795,98 @@ impl App {
             self.horizontal.min(table_total_width(widths))
         }
     }
+    /// Column targeted by VisiData-style frequency analysis (`F`): explicitly
+    /// selected column, else sorted column, else leftmost visible column.
+    pub(super) fn active_frequency_column(&self) -> Option<usize> {
+        let result = self.result()?;
+        if result.columns.is_empty() {
+            return None;
+        }
+        let col_count = result.columns.len();
+        if let Some(col) = self.selected_column.filter(|&c| c < col_count) {
+            return Some(col);
+        }
+        if let Some(col) = self.sort.filter(|&c| c < col_count) {
+            return Some(col);
+        }
+        let rows = self.visible();
+        let widths = self.resolved_column_widths_for(result, &rows);
+        let scroll = self.clamped_horizontal_for(&widths);
+        leftmost_visible_column(&widths, scroll, !rows.index.visible.is_empty()).or(Some(0))
+    }
+    /// Move the active result column left or right and keep it horizontally in view.
+    pub(super) fn step_selected_column(&mut self, delta: isize) {
+        let (next, status_msg, new_horizontal) = {
+            let Some(result) = self.result() else {
+                return;
+            };
+            let count = result.columns.len();
+            if count == 0 {
+                return;
+            }
+            let current = self.active_frequency_column().unwrap_or(0);
+            let next = if delta < 0 {
+                current.saturating_sub(delta.unsigned_abs())
+            } else {
+                current
+                    .saturating_add(delta.unsigned_abs())
+                    .min(count.saturating_sub(1))
+            };
+            let status_msg = result.columns.get(next).map(|col_name| {
+                format!(
+                    "选中列 [{}/{}] {} · F 频次统计 · ←/→ 切列",
+                    next + 1,
+                    count,
+                    escaped(col_name)
+                )
+            });
+            let rows = self.visible();
+            let widths = self.resolved_column_widths_for(result, &rows);
+            let area = self.current_result_area();
+            let mut new_horizontal = None;
+            if area.width > 2 {
+                let inner = usize::from(area.width.saturating_sub(2));
+                let highlight: usize = if rows.index.visible.is_empty() { 0 } else { 2 };
+                let mut col_start: usize = highlight;
+                for (idx, &w) in widths.iter().enumerate() {
+                    let col_end = col_start.saturating_add(usize::from(w));
+                    if idx == next {
+                        let max_off = max_horizontal_offset_for(&widths, area);
+                        let cur_scroll = self.horizontal.min(max_off);
+                        if col_start < cur_scroll {
+                            new_horizontal = Some(col_start.min(max_off));
+                        } else if col_end > cur_scroll.saturating_add(inner) {
+                            new_horizontal = Some(col_end.saturating_sub(inner).min(max_off));
+                        }
+                        break;
+                    }
+                    col_start = col_end.saturating_add(1);
+                }
+            }
+            (next, status_msg, new_horizontal)
+        };
+        self.selected_column = Some(next);
+        if let Some(msg) = status_msg {
+            self.status = msg;
+        }
+        if let Some(h) = new_horizontal {
+            self.horizontal = h;
+        }
+    }
+}
+
+fn header_cell(text: String, selected: bool) -> ratatui::widgets::Cell<'static> {
+    let style = if selected {
+        Style::default()
+            .fg(color_focus())
+            .bg(color_selected_bg())
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .fg(color_accent())
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    };
+    ratatui::widgets::Cell::from(text).style(style)
 }
 
 fn cells_to_line_range(

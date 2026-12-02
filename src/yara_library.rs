@@ -445,16 +445,27 @@ pub(crate) fn compile(
     persist_baseline: bool,
     job: &Job,
 ) -> Result<(YaraSpec, Vec<String>)> {
-    let (spec, diagnostics, _) = compile_with_manifest(cache, selection, persist_baseline, job)?;
+    let (spec, diagnostics, _) = compile_with_manifest(
+        cache,
+        selection,
+        &BTreeMap::new(),
+        &[],
+        persist_baseline,
+        job,
+    )?;
     Ok((spec, diagnostics))
 }
 
 pub(crate) fn compile_with_manifest(
     cache: &Path,
     selection: &YaraLibrarySelection,
+    vars: &BTreeMap<String, crate::yara::YaraVar>,
+    tags: &[String],
     persist_baseline: bool,
     job: &Job,
 ) -> Result<(YaraSpec, Vec<String>, SourceManifest)> {
+    crate::yara::validate_yara_vars(vars)?;
+    let normalized_tags = crate::yara::normalize_yara_tags(tags)?;
     let registry = Registry::load(cache)?;
     let sets = resolve_selection(&registry, selection)?;
     let mut diagnostics = Vec::new();
@@ -500,7 +511,8 @@ pub(crate) fn compile_with_manifest(
         }
         sources.push(source);
     }
-    let compiled = crate::yara::compile_library_sources(&sources, job)?;
+    let compiled = crate::yara::compile_library_sources_with_vars(&sources, vars, job)?;
+    let spec = compiled.spec.with_tag_filter(&normalized_tags)?;
     if !observations.is_empty()
         && let Err(error) = Registry::update(cache, job, |current| {
             for (set, previous, fingerprint) in observations {
@@ -528,7 +540,7 @@ pub(crate) fn compile_with_manifest(
     job.check()?;
     diagnostics.extend(compiled.warnings);
     Ok((
-        compiled.spec,
+        spec,
         diagnostics,
         SourceManifest {
             sets: manifest_sets,

@@ -40,7 +40,7 @@ use std::sync::{
 };
 
 // Add pure-Rust Windows cross-architecture stack unwinder (windows.callstack) and DUMP_HEADER fault context extraction.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-138");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

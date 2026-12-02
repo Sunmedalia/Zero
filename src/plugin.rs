@@ -1,7 +1,7 @@
 //! Plugin identities, display metadata and categories shared by every platform.
 use clap::ValueEnum;
 
-#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Hash)]
 pub enum Plugin {
     #[value(
         name = "linux.boottime.full",
@@ -238,6 +238,7 @@ pub enum Plugin {
     #[value(
         name = "linux.pscallstack",
         alias = "linux.pscallstack.PsCallStack",
+        alias = "linux.callstack",
         alias = "pscallstack"
     )]
     PsCallStack,
@@ -654,9 +655,33 @@ impl Plugin {
                 self,
                 Self::PsCallStack
                     | Self::WinCallstack
+                    | Self::ProcessSpoofing
+                    | Self::Vmayarascan
                     | Self::WinVadWalk
                     | Self::WinPebMasquerade
                     | Self::WinStrings
+                    | Self::WinPslist
+                    | Self::WinPstree
+                    | Self::WinPsscan
+                    | Self::WinCmdline
+                    | Self::WinDlllist
+                    | Self::WinVadinfo
+                    | Self::WinHandles
+                    | Self::WinMalfind
+                    | Self::WinEnvars
+                    | Self::WinGetsids
+                    | Self::WinPrivileges
+                    | Self::WinSessions
+                    | Self::WinIat
+                    | Self::WinVerinfo
+                    | Self::WinEtwpatch
+                    | Self::WinLdrmodules
+                    | Self::WinHollowprocesses
+                    | Self::WinSuspiciousThreads
+                    | Self::WinVadyarascan
+                    | Self::WinThreads
+                    | Self::WinProcessghosting
+                    | Self::WinJoblinks
                     | Self::LinuxCapabilities
                     | Self::LinuxEnvars
                     | Self::LinuxPsaux

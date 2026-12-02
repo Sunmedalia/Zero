@@ -77,8 +77,16 @@ struct Member {
 }
 enum Extra {
     None,
-    Int { encoding: u8, offset: u8, bits: u8 },
-    Array { elem: u32, nelems: u32 },
+    Int {
+        encoding: u8,
+        offset: u8,
+        bits: u8,
+    },
+    Array {
+        elem: u32,
+        index_type: u32,
+        nelems: u32,
+    },
     Members(Vec<Member>),
     Enum(Vec<(u32, i128)>),
     Datasec(Vec<(u32, u32, u32)>),
@@ -92,174 +100,51 @@ struct Type {
     extra: Extra,
 }
 
-/// Parsed, bounds-checked BTF. Type id 0 is `void` and has no entry.
-pub(super) struct Btf {
+/// Parsed, bounds-checked base BTF (`vmlinux`). Type id 0 is `void` and has no entry.
+pub struct Btf {
     strings: Vec<u8>,
     types: Vec<Type>,
 }
 
-fn word(bytes: &[u8], at: usize) -> Result<u32> {
-    le_u32(bytes, at).context("BTF 数据被截断")
+/// Parsed, bounds-checked Split BTF (kernel module BTF layered on top of a base `Btf`).
+///
+/// Per Linux / `libbpf` Split BTF rules:
+/// - Type IDs `1..=base.len()` resolve in `base`; IDs `base.len() + 1..` resolve in `split`.
+/// - String offsets `< base.strings.len()` resolve in `base`; offsets `>= base.strings.len()`
+///   resolve in `split` (whose string section may be empty or start without a leading NUL).
+pub struct SplitBtf<'a> {
+    base: &'a Btf,
+    strings: Vec<u8>,
+    types: Vec<Type>,
 }
 
-impl Btf {
-    pub(super) fn parse(data: &[u8], job: &crate::Job) -> Result<Self> {
-        job.check()?;
-        ensure!(
-            le_u16(data, 0) == Some(MAGIC),
-            "BTF magic 无效（仅支持小端）"
-        );
-        ensure!(data.get(2) == Some(&1), "BTF 版本不受支持");
-        let header = usize::try_from(word(data, 4)?)?;
-        ensure!(header >= HEADER, "BTF 头长度无效");
-        let section = |offset: usize, length: usize| -> Result<&[u8]> {
-            let start = usize::try_from(word(data, offset)?)?
-                .checked_add(header)
-                .context("BTF 偏移溢出")?;
-            let len = usize::try_from(word(data, length)?)?;
-            data.get(start..start.checked_add(len).context("BTF 长度溢出")?)
-                .context("BTF 段越界")
-        };
-        let types = section(8, 12)?;
-        let strings = section(16, 20)?.to_vec();
-        ensure!(strings.first() == Some(&0), "BTF 字符串表无效");
-        let mut out = Vec::new();
-        let mut at = 0usize;
-        while at < types.len() {
-            if out.len() % 4096 == 0 {
-                job.check()?;
-                job.report(format!("BTF 解析: {} 个类型", out.len()));
-            }
-            ensure!(out.len() < MAX_TYPES, "BTF 类型数量过多");
-            let name = word(types, at)?;
-            let info = word(types, at + 4)?;
-            let size_or_type = word(types, at + 8)?;
-            at += 12;
-            let kind = Kind::from_raw((info >> 24) & 0x1f)?;
-            let vlen = usize::try_from(info & 0xffff)?;
-            let kind_flag = info >> 31 == 1;
-            let extra = match kind {
-                Kind::Int => {
-                    let value = word(types, at)?;
-                    at += 4;
-                    let [bits, _, offset, encoding] = value.to_le_bytes();
-                    Extra::Int {
-                        encoding: encoding & 0x0f,
-                        offset,
-                        bits,
-                    }
-                }
-                Kind::Array => {
-                    let elem = word(types, at)?;
-                    let nelems = word(types, at + 8)?;
-                    at += 12;
-                    Extra::Array { elem, nelems }
-                }
-                Kind::Struct | Kind::Union => {
-                    let mut members = Vec::with_capacity(vlen);
-                    for i in 0..vlen {
-                        if i % 4096 == 0 {
-                            job.check()?;
-                        }
-                        members.push(Member {
-                            name: word(types, at)?,
-                            ty: word(types, at + 4)?,
-                            offset: word(types, at + 8)?,
-                        });
-                        at += 12;
-                    }
-                    Extra::Members(members)
-                }
-                Kind::Enum => {
-                    let mut values = Vec::with_capacity(vlen);
-                    for i in 0..vlen {
-                        if i % 4096 == 0 {
-                            job.check()?;
-                        }
-                        let raw = word(types, at + 4)?;
-                        let value = if kind_flag {
-                            i128::from(i32::from_le_bytes(raw.to_le_bytes()))
-                        } else {
-                            i128::from(raw)
-                        };
-                        values.push((word(types, at)?, value));
-                        at += 8;
-                    }
-                    Extra::Enum(values)
-                }
-                Kind::Enum64 => {
-                    let mut values = Vec::with_capacity(vlen);
-                    for i in 0..vlen {
-                        if i % 4096 == 0 {
-                            job.check()?;
-                        }
-                        let raw = u64::from(word(types, at + 4)?)
-                            | (u64::from(word(types, at + 8)?) << 32);
-                        let value = if kind_flag {
-                            i128::from(i64::from_le_bytes(raw.to_le_bytes()))
-                        } else {
-                            i128::from(raw)
-                        };
-                        values.push((word(types, at)?, value));
-                        at += 12;
-                    }
-                    Extra::Enum(values)
-                }
-                Kind::FuncProto => {
-                    at = at
-                        .checked_add(vlen.checked_mul(8).context("BTF 长度溢出")?)
-                        .context("BTF 长度溢出")?;
-                    Extra::None
-                }
-                Kind::Var | Kind::DeclTag => {
-                    at += 4;
-                    Extra::None
-                }
-                Kind::Datasec => {
-                    let mut vars = Vec::with_capacity(vlen);
-                    for i in 0..vlen {
-                        if i % 4096 == 0 {
-                            job.check()?;
-                        }
-                        vars.push((word(types, at)?, word(types, at + 4)?, word(types, at + 8)?));
-                        at += 12;
-                    }
-                    Extra::Datasec(vars)
-                }
-                Kind::Ptr
-                | Kind::Fwd
-                | Kind::Typedef
-                | Kind::Volatile
-                | Kind::Const
-                | Kind::Restrict
-                | Kind::Func
-                | Kind::Float
-                | Kind::TypeTag => Extra::None,
-            };
-            ensure!(at <= types.len(), "BTF 类型段被截断");
-            out.push(Type {
-                kind,
-                name,
-                kind_flag,
-                size_or_type,
-                extra,
-            });
+#[derive(Clone, Copy)]
+enum BtfView<'a> {
+    Base(&'a Btf),
+    Split(&'a SplitBtf<'a>),
+}
+
+impl<'a> BtfView<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Base(b) => b.types.len(),
+            Self::Split(s) => s.base.types.len() + s.types.len(),
         }
-        ensure!(!out.is_empty(), "BTF 不含类型");
-        job.check()?;
-        Ok(Self {
-            strings,
-            types: out,
-        })
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.types.len()
-    }
-
-    fn name(&self, offset: u32) -> Result<&str> {
+    fn name(self, offset: u32) -> Result<&'a str> {
         let start = usize::try_from(offset)?;
-        let tail = self.strings.at(start..)?;
+        let (table, local_start) = match self {
+            Self::Base(b) => (b.strings.as_slice(), start),
+            Self::Split(s) => {
+                if start < s.base.strings.len() {
+                    (s.base.strings.as_slice(), start)
+                } else {
+                    (s.strings.as_slice(), start - s.base.strings.len())
+                }
+            }
+        };
+        let tail = table.at(local_start..)?;
         let end = tail
             .iter()
             .position(|b| *b == 0)
@@ -267,17 +152,292 @@ impl Btf {
         std::str::from_utf8(tail.at(..end)?).context("BTF 字符串不是 UTF-8")
     }
 
-    fn get(&self, id: u32) -> Result<&Type> {
+    fn get(self, id: u32) -> Result<&'a Type> {
         let index = usize::try_from(id)?
             .checked_sub(1)
             .context("BTF void 没有类型记录")?;
-        self.types
-            .get(index)
-            .with_context(|| format!("BTF 类型 id 越界: {id}"))
+        match self {
+            Self::Base(b) => b
+                .types
+                .get(index)
+                .with_context(|| format!("BTF 类型 id 越界: {id}")),
+            Self::Split(s) => {
+                if index < s.base.types.len() {
+                    s.base
+                        .types
+                        .get(index)
+                        .with_context(|| format!("Split BTF 基础类型 id 越界: {id}"))
+                } else {
+                    s.types
+                        .get(index - s.base.types.len())
+                        .with_context(|| format!("Split BTF 模块类型 id 越界: {id}"))
+                }
+            }
+        }
+    }
+
+    /// Unwrap nested `BTF_KIND_ARRAY` dimensions (including through qualifiers and
+    /// non-aggregate typedefs) in outer-to-inner order, returning `(dimensions, leaf_elem_id)`.
+    fn array_dimensions(self, mut id: u32) -> Result<(Vec<u32>, u32)> {
+        let mut dims = Vec::new();
+        let mut total_elems = 1u64;
+        for _ in 0..MAX_DEPTH {
+            if id == 0 {
+                return Ok((dims, id));
+            }
+            let t = self.get(id)?;
+            match (t.kind, &t.extra) {
+                (
+                    Kind::Array,
+                    Extra::Array {
+                        elem,
+                        index_type,
+                        nelems,
+                    },
+                ) => {
+                    if *index_type != 0 {
+                        let _ = self.get(*index_type)?;
+                    }
+                    dims.push(*nelems);
+                    total_elems = total_elems
+                        .checked_mul(u64::from(*nelems))
+                        .context("BTF 多维数组元素总数溢出")?;
+                    id = *elem;
+                }
+                (Kind::Const | Kind::Volatile | Kind::Restrict | Kind::TypeTag, _) => {
+                    id = t.size_or_type;
+                }
+                (Kind::Typedef, _) if t.size_or_type != 0 => {
+                    let next = self.get(t.size_or_type)?;
+                    if matches!(
+                        next.kind,
+                        Kind::Array
+                            | Kind::Typedef
+                            | Kind::Const
+                            | Kind::Volatile
+                            | Kind::Restrict
+                            | Kind::TypeTag
+                    ) {
+                        id = t.size_or_type;
+                    } else {
+                        return Ok((dims, id));
+                    }
+                }
+                _ => return Ok((dims, id)),
+            }
+        }
+        bail!("BTF 多维数组嵌套过深或存在循环引用")
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> Result<u32> {
+    le_u32(bytes, at).context("BTF 数据被截断")
+}
+
+fn parse_raw_btf(
+    data: &[u8],
+    is_split: bool,
+    max_additional_types: usize,
+    job: &crate::Job,
+) -> Result<(Vec<Type>, Vec<u8>)> {
+    job.check()?;
+    ensure!(
+        le_u16(data, 0) == Some(MAGIC),
+        "BTF magic 无效（仅支持小端）"
+    );
+    ensure!(data.get(2) == Some(&1), "BTF 版本不受支持");
+    let header = usize::try_from(word(data, 4)?)?;
+    ensure!(header >= HEADER, "BTF 头长度无效");
+    let section = |offset: usize, length: usize| -> Result<&[u8]> {
+        let start = usize::try_from(word(data, offset)?)?
+            .checked_add(header)
+            .context("BTF 偏移溢出")?;
+        let len = usize::try_from(word(data, length)?)?;
+        data.get(start..start.checked_add(len).context("BTF 长度溢出")?)
+            .context("BTF 段越界")
+    };
+    let types = section(8, 12)?;
+    let strings = section(16, 20)?.to_vec();
+    if is_split {
+        ensure!(
+            strings.is_empty() || strings.last() == Some(&0),
+            "Split BTF 字符串表未以 NUL 终止"
+        );
+    } else {
+        ensure!(strings.first() == Some(&0), "BTF 字符串表无效");
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < types.len() {
+        if out.len() % 4096 == 0 {
+            job.check()?;
+            job.report(format!("BTF 解析: {} 个类型", out.len()));
+        }
+        ensure!(out.len() < max_additional_types, "BTF 类型数量过多");
+        let name = word(types, at)?;
+        let info = word(types, at + 4)?;
+        let size_or_type = word(types, at + 8)?;
+        at += 12;
+        let kind = Kind::from_raw((info >> 24) & 0x1f)?;
+        let vlen = usize::try_from(info & 0xffff)?;
+        let kind_flag = info >> 31 == 1;
+        let extra = match kind {
+            Kind::Int => {
+                let value = word(types, at)?;
+                at += 4;
+                let [bits, _, offset, encoding] = value.to_le_bytes();
+                Extra::Int {
+                    encoding: encoding & 0x0f,
+                    offset,
+                    bits,
+                }
+            }
+            Kind::Array => {
+                let elem = word(types, at)?;
+                let index_type = word(types, at + 4)?;
+                let nelems = word(types, at + 8)?;
+                at += 12;
+                Extra::Array {
+                    elem,
+                    index_type,
+                    nelems,
+                }
+            }
+            Kind::Struct | Kind::Union => {
+                let mut members = Vec::with_capacity(vlen);
+                for i in 0..vlen {
+                    if i % 4096 == 0 {
+                        job.check()?;
+                    }
+                    members.push(Member {
+                        name: word(types, at)?,
+                        ty: word(types, at + 4)?,
+                        offset: word(types, at + 8)?,
+                    });
+                    at += 12;
+                }
+                Extra::Members(members)
+            }
+            Kind::Enum => {
+                let mut values = Vec::with_capacity(vlen);
+                for i in 0..vlen {
+                    if i % 4096 == 0 {
+                        job.check()?;
+                    }
+                    let raw = word(types, at + 4)?;
+                    let value = if kind_flag {
+                        i128::from(i32::from_le_bytes(raw.to_le_bytes()))
+                    } else {
+                        i128::from(raw)
+                    };
+                    values.push((word(types, at)?, value));
+                    at += 8;
+                }
+                Extra::Enum(values)
+            }
+            Kind::Enum64 => {
+                let mut values = Vec::with_capacity(vlen);
+                for i in 0..vlen {
+                    if i % 4096 == 0 {
+                        job.check()?;
+                    }
+                    let raw =
+                        u64::from(word(types, at + 4)?) | (u64::from(word(types, at + 8)?) << 32);
+                    let value = if kind_flag {
+                        i128::from(i64::from_le_bytes(raw.to_le_bytes()))
+                    } else {
+                        i128::from(raw)
+                    };
+                    values.push((word(types, at)?, value));
+                    at += 12;
+                }
+                Extra::Enum(values)
+            }
+            Kind::FuncProto => {
+                at = at
+                    .checked_add(vlen.checked_mul(8).context("BTF 长度溢出")?)
+                    .context("BTF 长度溢出")?;
+                Extra::None
+            }
+            Kind::Var | Kind::DeclTag => {
+                at += 4;
+                Extra::None
+            }
+            Kind::Datasec => {
+                let mut vars = Vec::with_capacity(vlen);
+                for i in 0..vlen {
+                    if i % 4096 == 0 {
+                        job.check()?;
+                    }
+                    vars.push((word(types, at)?, word(types, at + 4)?, word(types, at + 8)?));
+                    at += 12;
+                }
+                Extra::Datasec(vars)
+            }
+            Kind::Ptr
+            | Kind::Fwd
+            | Kind::Typedef
+            | Kind::Volatile
+            | Kind::Const
+            | Kind::Restrict
+            | Kind::Func
+            | Kind::Float
+            | Kind::TypeTag => Extra::None,
+        };
+        ensure!(at <= types.len(), "BTF 类型段被截断");
+        out.push(Type {
+            kind,
+            name,
+            kind_flag,
+            size_or_type,
+            extra,
+        });
+    }
+    job.check()?;
+    Ok((out, strings))
+}
+
+impl Btf {
+    pub fn parse(data: &[u8], job: &crate::Job) -> Result<Self> {
+        let (types, strings) = parse_raw_btf(data, false, MAX_TYPES, job)?;
+        ensure!(!types.is_empty(), "BTF 不含类型");
+        Ok(Self { strings, types })
+    }
+
+    /// Parse a Split BTF blob (e.g. a kernel module's `.BTF` section) layered on `self`.
+    pub fn parse_split<'a>(&'a self, data: &[u8], job: &crate::Job) -> Result<SplitBtf<'a>> {
+        let remaining = MAX_TYPES.saturating_sub(self.types.len());
+        let (types, strings) = parse_raw_btf(data, true, remaining, job)?;
+        Ok(SplitBtf {
+            base: self,
+            strings,
+            types,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    fn name(&self, offset: u32) -> Result<&str> {
+        BtfView::Base(self).name(offset)
+    }
+
+    fn get(&self, id: u32) -> Result<&Type> {
+        BtfView::Base(self).get(id)
+    }
+
+    /// Return `(outer_to_inner_dimensions, leaf_element_type_id)` for a (possibly nested) array type.
+    pub fn array_dimensions(&self, id: u32) -> Result<(Vec<u32>, u32)> {
+        BtfView::Base(self).array_dimensions(id)
     }
 
     /// Whether `name` is a complete struct or union, i.e. the BTF describes kernel types.
-    pub(super) fn has_struct(&self, name: &str) -> bool {
+    pub fn has_struct(&self, name: &str) -> bool {
         self.types.iter().any(|t| {
             matches!(t.kind, Kind::Struct | Kind::Union) && self.name(t.name).ok() == Some(name)
         })
@@ -309,8 +469,48 @@ impl Btf {
     }
 }
 
+impl<'a> SplitBtf<'a> {
+    pub fn base_type_count(&self) -> usize {
+        self.base.len()
+    }
+
+    pub fn split_type_count(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn total_type_count(&self) -> usize {
+        self.base.len() + self.types.len()
+    }
+
+    pub fn has_split_struct(&self, name: &str) -> bool {
+        let view = BtfView::Split(self);
+        self.types.iter().any(|t| {
+            matches!(t.kind, Kind::Struct | Kind::Union) && view.name(t.name).ok() == Some(name)
+        })
+    }
+
+    pub fn has_struct(&self, name: &str) -> bool {
+        self.has_split_struct(name) || self.base.has_struct(name)
+    }
+
+    pub fn array_dimensions(&self, id: u32) -> Result<(Vec<u32>, u32)> {
+        BtfView::Split(self).array_dimensions(id)
+    }
+
+    /// Convert only the module-defined Split BTF types (resolving references into `base`)
+    /// into ISF sections, including base integer/float types needed by module fields/enums.
+    pub fn convert_module(&self, pointer_size: u64, job: &crate::Job) -> Result<Converted> {
+        convert_view(BtfView::Split(self), self.base.len() + 1, pointer_size, job)
+    }
+
+    /// Convert both base `vmlinux` BTF and this module's Split BTF into a merged ISF type set.
+    pub fn convert_merged(&self, pointer_size: u64, job: &crate::Job) -> Result<Converted> {
+        convert_view(BtfView::Split(self), 1, pointer_size, job)
+    }
+}
+
 /// ISF type sections plus the BTF-typed global variables.
-pub(super) struct Converted {
+pub struct Converted {
     pub base_types: Map<String, Value>,
     pub user_types: Map<String, Value>,
     pub enums: Map<String, Value>,
@@ -321,7 +521,7 @@ pub(super) struct Converted {
 }
 
 struct Converter<'a> {
-    btf: &'a Btf,
+    btf: BtfView<'a>,
     job: &'a crate::Job,
     names: HashMap<u32, String>,
 }
@@ -356,10 +556,13 @@ impl Converter<'_> {
                 json!({"kind":"pointer","subtype":self.descriptor(t.size_or_type, depth + 1)?})
             }
             Kind::Array => {
-                let Extra::Array { elem, nelems } = t.extra else {
-                    bail!("BTF 数组记录无效")
-                };
-                json!({"kind":"array","count":nelems,"subtype":self.descriptor(elem, depth + 1)?})
+                let (dims, leaf) = btf.array_dimensions(id)?;
+                ensure!(!dims.is_empty(), "BTF 数组记录无效");
+                let mut current = self.descriptor(leaf, depth + 1)?;
+                for &nelems in dims.iter().rev() {
+                    current = json!({"kind":"array","count":nelems,"subtype":current});
+                }
+                current
             }
             Kind::Struct | Kind::Union => {
                 json!({"kind":aggregate(t.kind),"name":self.aggregate_name(id, depth + 1)?})
@@ -537,10 +740,64 @@ fn hashed(canonical: &Value) -> String {
     name
 }
 
+fn record_base_type(
+    view: BtfView<'_>,
+    t: &Type,
+    pointer_size: u64,
+    base_types: &mut Map<String, Value>,
+) -> Result<()> {
+    match (t.kind, &t.extra) {
+        (Kind::Int, Extra::Int { encoding, .. }) => {
+            let name = view.name(t.name)?;
+            let size = t.size_or_type;
+            let (kind, signed) = if encoding & BTF_INT_BOOL != 0 {
+                // dwarf2json reports DWARF booleans as signed.
+                ("bool", true)
+            } else if encoding & BTF_INT_CHAR != 0 || (size == 1 && name.ends_with("char")) {
+                ("char", encoding & BTF_INT_SIGNED != 0)
+            } else {
+                ("int", encoding & BTF_INT_SIGNED != 0)
+            };
+            if !base_types.contains_key(name) {
+                base_types.insert(
+                    name.to_owned(),
+                    json!({"size":size,"signed":signed,"kind":kind,"endian":"little"}),
+                );
+            }
+        }
+        (Kind::Float, _) => {
+            let name = view.name(t.name)?;
+            if !base_types.contains_key(name) {
+                base_types.insert(
+                    name.to_owned(),
+                    json!({"size":t.size_or_type,"signed":true,"kind":"float","endian":"little"}),
+                );
+            }
+        }
+        (Kind::Ptr, _) if !base_types.contains_key("pointer") => {
+            base_types.insert(
+                "pointer".into(),
+                json!({"size":pointer_size,"signed":false,"kind":"int","endian":"little"}),
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Convert every BTF type into ISF sections. `pointer_size` is the target's pointer width.
-pub(super) fn convert(btf: &Btf, pointer_size: u64, job: &crate::Job) -> Result<Converted> {
+pub fn convert(btf: &Btf, pointer_size: u64, job: &crate::Job) -> Result<Converted> {
+    convert_view(BtfView::Base(btf), 1, pointer_size, job)
+}
+
+fn convert_view(
+    view: BtfView<'_>,
+    start_id: usize,
+    pointer_size: u64,
+    job: &crate::Job,
+) -> Result<Converted> {
     let mut converter = Converter {
-        btf,
+        btf: view,
         job,
         names: HashMap::new(),
     };
@@ -549,50 +806,33 @@ pub(super) fn convert(btf: &Btf, pointer_size: u64, job: &crate::Job) -> Result<
         "void".into(),
         json!({"size":0,"signed":false,"kind":"void","endian":"little"}),
     );
+    // For module-only Split BTF conversion, include base primitive types so
+    // module fields and enums resolve to accurate base type descriptors.
+    for id in 1..start_id {
+        if id.is_multiple_of(4096) {
+            job.check()?;
+        }
+        let t = view.get(u32::try_from(id)?)?;
+        record_base_type(view, t, pointer_size, &mut base_types)?;
+    }
+
     let mut user_types = Map::new();
     let mut enums = Vec::new();
     let mut variables = HashMap::new();
     let mut duplicate_variables = Vec::new();
     let mut conflicts = Vec::new();
-    for (index, t) in btf.types.iter().enumerate() {
-        if index % 4096 == 0 {
+    let total = view.len();
+    for raw_id in start_id..=total {
+        let index = raw_id - start_id;
+        if index.is_multiple_of(4096) {
             job.check()?;
-            job.report(format!("BTF 转换: {index}/{} 个类型", btf.len()));
+            job.report(format!("BTF 转换: {index}/{} 个类型", total + 1 - start_id));
         }
-        let id = u32::try_from(index + 1)?;
+        let id = u32::try_from(raw_id)?;
+        let t = view.get(id)?;
         match (t.kind, &t.extra) {
-            (Kind::Int, Extra::Int { encoding, .. }) => {
-                let name = btf.name(t.name)?;
-                let size = t.size_or_type;
-                let (kind, signed) = if encoding & BTF_INT_BOOL != 0 {
-                    // dwarf2json reports DWARF booleans as signed.
-                    ("bool", true)
-                } else if encoding & BTF_INT_CHAR != 0 || (size == 1 && name.ends_with("char")) {
-                    ("char", encoding & BTF_INT_SIGNED != 0)
-                } else {
-                    ("int", encoding & BTF_INT_SIGNED != 0)
-                };
-                if !base_types.contains_key(name) {
-                    base_types.insert(
-                        name.to_owned(),
-                        json!({"size":size,"signed":signed,"kind":kind,"endian":"little"}),
-                    );
-                }
-            }
-            (Kind::Float, _) => {
-                let name = btf.name(t.name)?;
-                if !base_types.contains_key(name) {
-                    base_types.insert(
-                        name.to_owned(),
-                        json!({"size":t.size_or_type,"signed":true,"kind":"float","endian":"little"}),
-                    );
-                }
-            }
-            (Kind::Ptr, _) if !base_types.contains_key("pointer") => {
-                base_types.insert(
-                    "pointer".into(),
-                    json!({"size":pointer_size,"signed":false,"kind":"int","endian":"little"}),
-                );
+            (Kind::Int | Kind::Float | Kind::Ptr, _) => {
+                record_base_type(view, t, pointer_size, &mut base_types)?;
             }
             (Kind::Struct | Kind::Union, _) => {
                 let name = converter.aggregate_name(id, 0)?;
@@ -604,7 +844,7 @@ pub(super) fn convert(btf: &Btf, pointer_size: u64, job: &crate::Job) -> Result<
                 insert_checked(&mut user_types, name, value, &mut conflicts);
             }
             (Kind::Typedef, _) if t.size_or_type != 0 => {
-                let inner = btf.get(t.size_or_type)?;
+                let inner = view.get(t.size_or_type)?;
                 if matches!(inner.kind, Kind::Struct | Kind::Union) {
                     let value = json!({
                         "size": inner.size_or_type,
@@ -613,7 +853,7 @@ pub(super) fn convert(btf: &Btf, pointer_size: u64, job: &crate::Job) -> Result<
                     });
                     insert_checked(
                         &mut user_types,
-                        btf.name(t.name)?.to_owned(),
+                        view.name(t.name)?.to_owned(),
                         value,
                         &mut conflicts,
                     );
@@ -625,9 +865,9 @@ pub(super) fn convert(btf: &Btf, pointer_size: u64, job: &crate::Job) -> Result<
             }
             (Kind::Datasec, Extra::Datasec(vars)) => {
                 for (var, _, _) in vars {
-                    let v = btf.get(*var)?;
+                    let v = view.get(*var)?;
                     ensure!(v.kind == Kind::Var, "BTF DATASEC 引用了非变量类型");
-                    let name = btf.name(v.name)?.to_owned();
+                    let name = view.name(v.name)?.to_owned();
                     let ty = converter.descriptor(v.size_or_type, 0)?;
                     if variables.insert(name.clone(), ty).is_some() {
                         duplicate_variables.push(name);
@@ -812,6 +1052,188 @@ mod tests {
         record(&mut t, &[1, 1, 0]);
         let parsed = Btf::parse(&btf(&t, b"\0s\0"), &crate::Job::default()).unwrap();
         assert!(convert(&parsed, 8, &crate::Job::default()).is_err());
+    }
+
+    #[test]
+    fn preserves_multidimensional_arrays_including_through_typedefs_and_rejects_overflow() {
+        // strings: 1 "int", 5 "unsigned int", 18 "row_t", 24 "grid", 29 "cube", 34 "mat"
+        let strings = b"\0int\0unsigned int\0row_t\0grid\0cube\0mat\0";
+        let mut t = Vec::new();
+        record(&mut t, &[1, info(1, 0, false), 4, (1 << 24) | 32]); // 1: int
+        record(&mut t, &[5, info(1, 0, false), 4, 32]); // 2: unsigned int (index_type)
+        record(&mut t, &[0, info(3, 0, false), 0, 1, 2, 4]); // 3: int[4]
+        record(&mut t, &[0, info(3, 0, false), 0, 3, 2, 3]); // 4: int[3][4]
+        record(&mut t, &[0, info(3, 0, false), 0, 4, 2, 2]); // 5: int[2][3][4]
+        record(&mut t, &[18, info(8, 0, false), 3]); // 6: typedef row_t = int[4]
+        record(&mut t, &[0, info(10, 0, false), 6]); // 7: const row_t
+        record(&mut t, &[0, info(3, 0, false), 0, 7, 2, 3]); // 8: (const row_t)[3] -> [3][4]
+        record(&mut t, &[24, info(4, 2, false), 144]); // 9: struct grid
+        record(&mut t, &[29, 5, 0, 34, 8, 96 * 8]); // cube @ 0, mat @ 96
+        let parsed = Btf::parse(&btf(&t, strings), &crate::Job::default()).unwrap();
+        assert_eq!(parsed.array_dimensions(5).unwrap(), (vec![2, 3, 4], 1));
+        assert_eq!(parsed.array_dimensions(8).unwrap(), (vec![3, 4], 1));
+        let out = convert(&parsed, 8, &crate::Job::default()).unwrap();
+        let grid = &out.user_types["grid"];
+        assert_eq!(
+            grid["fields"]["cube"]["type"],
+            json!({
+                "kind": "array",
+                "count": 2,
+                "subtype": {
+                    "kind": "array",
+                    "count": 3,
+                    "subtype": {
+                        "kind": "array",
+                        "count": 4,
+                        "subtype": {"kind": "base", "name": "int"}
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            grid["fields"]["mat"]["type"],
+            json!({
+                "kind": "array",
+                "count": 3,
+                "subtype": {
+                    "kind": "array",
+                    "count": 4,
+                    "subtype": {"kind": "base", "name": "int"}
+                }
+            })
+        );
+        // Verify Isf::type_size computes exact byte size (2 * 3 * 4 * 4 = 96).
+        let isf_json = json!({
+            "base_types": out.base_types,
+            "user_types": out.user_types,
+            "enums": out.enums,
+            "symbols": {
+                "linux_banner": {
+                    "address": 0,
+                    "constant_data": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        b"Linux version 6.8.0-btf\0"
+                    )
+                }
+            }
+        });
+        let isf = crate::symbols::Isf::parse(&serde_json::to_vec(&isf_json).unwrap(), "btf".into())
+            .unwrap();
+        assert_eq!(isf.size("grid", "cube").unwrap(), 96);
+        assert_eq!(isf.size("grid", "mat").unwrap(), 48);
+
+        // Overflowing multidimensional product must fail cleanly.
+        let mut bad = Vec::new();
+        record(&mut bad, &[1, info(1, 0, false), 4, 32]); // 1: int
+        record(&mut bad, &[0, info(3, 0, false), 0, 1, 1, u32::MAX]); // 2
+        record(&mut bad, &[0, info(3, 0, false), 0, 2, 1, u32::MAX]); // 3
+        record(&mut bad, &[0, info(3, 0, false), 0, 3, 1, u32::MAX]); // 4 -> u64 overflow
+        let bad_parsed = Btf::parse(&btf(&bad, b"\0int\0"), &crate::Job::default()).unwrap();
+        assert!(bad_parsed.array_dimensions(4).is_err());
+    }
+
+    #[test]
+    fn parses_and_converts_split_module_btf_against_base_vmlinux_btf() {
+        // Base vmlinux BTF:
+        // strings (len 32): 1 "int", 5 "unsigned int", 18 "list_head", 28 "next" -> len 33
+        let base_strings = b"\0int\0unsigned int\0list_head\0next\0";
+        let base_str_len = base_strings.len() as u32;
+        let mut base_t = Vec::new();
+        record(&mut base_t, &[1, info(1, 0, false), 4, (1 << 24) | 32]); // 1: int
+        record(&mut base_t, &[5, info(1, 0, false), 4, 32]); // 2: unsigned int
+        record(&mut base_t, &[0, info(2, 0, false), 4]); // 3: ptr -> list_head
+        record(&mut base_t, &[18, info(4, 1, false), 8]); // 4: struct list_head { next }
+        record(&mut base_t, &[28, 3, 0]);
+        let base = Btf::parse(&btf(&base_t, base_strings), &crate::Job::default()).unwrap();
+        assert_eq!(base.len(), 4);
+
+        // Split module BTF: starts WITHOUT a leading NUL byte (valid per libbpf Split BTF spec).
+        // local offsets: 0 "mod_ctx", 8 "node", 13 "matrix", 20 "mod_state", 30 "MOD_ERR", 38 "mod_var", 46 ".bss"
+        let split_strings = b"mod_ctx\0node\0matrix\0mod_state\0MOD_ERR\0mod_var\0.bss\0";
+        let s = |local: u32| base_str_len + local;
+        let mut split_t = Vec::new();
+        record(&mut split_t, &[0, info(3, 0, false), 0, 1, 2, 3]); // 5: base int[3]
+        record(&mut split_t, &[0, info(3, 0, false), 0, 5, 2, 2]); // 6: int[2][3]
+        record(&mut split_t, &[s(20), info(6, 1, true), 4]); // 7: enum mod_state { MOD_ERR = -1 }
+        record(&mut split_t, &[s(30), u32::MAX]);
+        record(&mut split_t, &[s(0), info(4, 3, false), 36]); // 8: struct mod_ctx
+        record(&mut split_t, &[s(8), 4, 0]); // node: base struct list_head @ 0
+        record(&mut split_t, &[s(13), 6, 64]); // matrix: split int[2][3] @ 8
+        record(&mut split_t, &[s(20), 7, 256]); // mod_state: split enum @ 32
+        record(&mut split_t, &[s(38), info(14, 0, false), 8, 1]); // 9: var mod_var
+        record(&mut split_t, &[s(46), info(15, 1, false), 36]); // 10: datasec .bss
+        record(&mut split_t, &[9, 0, 36]);
+
+        let split = base
+            .parse_split(&btf(&split_t, split_strings), &crate::Job::default())
+            .unwrap();
+        assert_eq!(split.base_type_count(), 4);
+        assert_eq!(split.split_type_count(), 6);
+        assert_eq!(split.total_type_count(), 10);
+        assert!(split.has_split_struct("mod_ctx"));
+        assert!(!split.has_split_struct("list_head"));
+        assert!(split.has_struct("list_head"));
+        assert_eq!(split.array_dimensions(6).unwrap(), (vec![2, 3], 1));
+
+        let mod_only = split.convert_module(8, &crate::Job::default()).unwrap();
+        assert!(mod_only.user_types.contains_key("mod_ctx"));
+        assert!(!mod_only.user_types.contains_key("list_head"));
+        assert_eq!(
+            mod_only.user_types["mod_ctx"]["fields"]["node"]["type"],
+            json!({"kind": "struct", "name": "list_head"})
+        );
+        assert_eq!(
+            mod_only.user_types["mod_ctx"]["fields"]["matrix"]["type"],
+            json!({
+                "kind": "array",
+                "count": 2,
+                "subtype": {
+                    "kind": "array",
+                    "count": 3,
+                    "subtype": {"kind": "base", "name": "int"}
+                }
+            })
+        );
+        assert_eq!(
+            mod_only.enums["mod_state"],
+            json!({"size": 4, "base": "int", "constants": {"MOD_ERR": -1}})
+        );
+        assert_eq!(
+            mod_only.variables["mod_var"],
+            json!({"kind": "struct", "name": "mod_ctx"})
+        );
+
+        let merged = split.convert_merged(8, &crate::Job::default()).unwrap();
+        assert!(merged.user_types.contains_key("list_head"));
+        assert!(merged.user_types.contains_key("mod_ctx"));
+
+        // Empty split string table reusing only base strings is valid.
+        let mut reuse_t = Vec::new();
+        record(&mut reuse_t, &[18, info(4, 1, false), 8]); // references base string "list_head"
+        record(&mut reuse_t, &[28, 3, 0]);
+        let empty_str_split = base
+            .parse_split(&btf(&reuse_t, b""), &crate::Job::default())
+            .unwrap();
+        assert!(empty_str_split.has_split_struct("list_head"));
+
+        // Unterminated split string table must fail cleanly.
+        assert!(
+            base.parse_split(&btf(&split_t, b"unterminated"), &crate::Job::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_interleaved_array_const_cycle() {
+        // Type 1: Array(elem=2, nelems=2), Type 2: Const(target=1).
+        // Over MAX_DEPTH=64 steps this only pushes 32 dims, so cycle detection MUST NOT
+        // rely on `dims.len() >= MAX_DEPTH`.
+        let mut t = Vec::new();
+        record(&mut t, &[0, info(3, 0, false), 0, 2, 0, 2]); // 1: Array -> 2
+        record(&mut t, &[0, info(10, 0, false), 1]); // 2: Const -> 1
+        let parsed = Btf::parse(&btf(&t, b"\0"), &crate::Job::default()).unwrap();
+        let err = parsed.array_dimensions(1).unwrap_err();
+        assert!(err.to_string().contains("循环"), "{err:#}");
     }
 }
 

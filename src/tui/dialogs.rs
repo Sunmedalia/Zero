@@ -59,6 +59,7 @@ impl App {
             // Detail text is wrapped prose; it wants width more than anything.
             Dialog::KernelDiagnostics { .. }
             | Dialog::MemoryInspector { .. }
+            | Dialog::Frequency { .. }
             | Dialog::Detail { .. }
             | Dialog::GenerateSymbols { .. }
             | Dialog::KernelPackages { .. } => screen.width.saturating_sub(6).min(90) as usize,
@@ -83,6 +84,7 @@ impl App {
             Dialog::Quit { .. } => 5,
             Dialog::System { .. } => 2,
             Dialog::Sort { .. } => self.result().map_or(4, |r| r.columns.len()).cells(),
+            Dialog::Frequency { table, .. } => table.entries.len().max(3).saturating_add(5).cells(),
             Dialog::Symbols { labels, .. } => labels.len().cells(),
             Dialog::Links { matches, .. } => matches.len().cells(),
             Dialog::Commands { .. } => self.available_commands("").len().cells(),
@@ -199,7 +201,15 @@ impl App {
                     tab,
                     scroll,
                     selected_field,
-                } => self.draw_memory_inspector(frame, popup, *tab, *scroll, *selected_field),
+                    selected_slot,
+                } => self.draw_memory_inspector(
+                    frame,
+                    popup,
+                    *tab,
+                    *scroll,
+                    *selected_field,
+                    *selected_slot,
+                ),
                 Dialog::GenerateSymbols { .. } => self.draw_generation(frame, popup, dialog),
                 Dialog::KernelPackages { packages, selected } => {
                     self.draw_kernel_packages(frame, popup, packages, *selected)
@@ -1264,6 +1274,11 @@ impl App {
                     );
                     self.hits.borrow_mut().popup_offset = state.offset();
                 }
+                Dialog::Frequency {
+                    table,
+                    selected,
+                    scroll,
+                } => self.draw_frequency_dialog(frame, popup, table, *selected, *scroll),
                 Dialog::Symbols { labels, selected } => {
                     let mut state = ListState::default().with_selected(Some(*selected));
                     frame.render_stateful_widget(

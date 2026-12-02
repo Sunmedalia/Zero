@@ -10,20 +10,40 @@ use std::collections::BTreeMap;
 
 /// The kernel allocates one page for the note text.
 const MAX_NOTE: usize = 4096;
-pub(super) const ANCHOR: &[u8] = b"OSRELEASE=";
+pub(crate) const ANCHOR: &[u8] = b"OSRELEASE=";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Physical(u64),
     ElfPtNote,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Vmcoreinfo {
+pub(crate) struct Vmcoreinfo {
     pub source: Source,
     pub kernel_offset: Option<u64>,
+    pub build_id: Option<String>,
     pub symbols: BTreeMap<String, u64>,
     pub numbers: BTreeMap<String, i64>,
+}
+
+impl Vmcoreinfo {
+    /// Whether `NUMBER(pgtable_l5_enabled)` explicitly reports 5-level paging (LA57).
+    pub(crate) fn pgtable_l5_enabled(&self) -> Option<bool> {
+        match self.numbers.get("pgtable_l5_enabled").copied() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        }
+    }
+}
+
+fn parse_build_id(value: &str) -> Option<String> {
+    super::build_id::normalize_build_id(value).ok()
+}
+
+pub(crate) fn parse_text(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
+    parse(text, release, source)
 }
 
 fn parse(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
@@ -34,6 +54,7 @@ fn parse(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
     let mut info = Vmcoreinfo {
         source,
         kernel_offset: None,
+        build_id: None,
         symbols: BTreeMap::new(),
         numbers: BTreeMap::new(),
     };
@@ -44,11 +65,16 @@ fn parse(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
         };
         if (key == "OSRELEASE"
             || key == "KERNELOFFSET"
+            || key == "BUILD-ID"
             || key.starts_with("SYMBOL(")
             || key.starts_with("NUMBER("))
-            && seen
-                .insert(key, value)
-                .is_some_and(|previous| previous != value)
+            && seen.insert(key, value).is_some_and(|previous| {
+                if key == "BUILD-ID" {
+                    !previous.eq_ignore_ascii_case(value)
+                } else {
+                    previous != value
+                }
+            })
         {
             return None;
         }
@@ -57,6 +83,16 @@ fn parse(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
         }
         if key == "KERNELOFFSET" {
             info.kernel_offset = Some(u64::from_str_radix(value, 16).ok()?);
+        } else if key == "BUILD-ID" {
+            let normalized = parse_build_id(value)?;
+            if info
+                .build_id
+                .as_deref()
+                .is_some_and(|prev| prev != normalized)
+            {
+                return None;
+            }
+            info.build_id = Some(normalized);
         } else if let Some(name) = key
             .strip_prefix("SYMBOL(")
             .and_then(|k| k.strip_suffix(')'))
@@ -81,7 +117,7 @@ fn parse(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
 }
 
 /// Distinct notes in captured memory, followed by the ELF note if present.
-pub(super) fn find(image: &Image, release: &str, job: &Job) -> Result<Vec<Vmcoreinfo>> {
+pub(crate) fn find(image: &Image, release: &str, job: &Job) -> Result<Vec<Vmcoreinfo>> {
     let mut out: Vec<Vmcoreinfo> = Vec::new();
     for hit in image.scan(ANCHOR, job)? {
         job.check()?;
@@ -106,6 +142,7 @@ pub(super) fn find(image: &Image, release: &str, job: &Job) -> Result<Vec<Vmcore
         if let Some(info) = parse(text, release, Source::Physical(hit))
             && !out.iter().any(|o| {
                 o.kernel_offset == info.kernel_offset
+                    && o.build_id == info.build_id
                     && o.symbols == info.symbols
                     && o.numbers == info.numbers
             })
@@ -140,7 +177,37 @@ mod tests {
         assert_eq!(info.kernel_offset, Some(0x2ba0_0000));
         assert_eq!(info.symbols["init_top_pgt"], 0xffff_ffff_ae62_2000);
         assert_eq!(info.numbers["phys_base"], -304_087_040);
+        assert_eq!(info.pgtable_l5_enabled(), Some(false));
         assert!(parse(text, "6.12.74", Source::Physical(0)).is_none());
+        let with_build_id = parse(
+            "OSRELEASE=6.12.0\nBUILD-ID=AABBCCDD11223344556677889900AABBCCDDEEFF\nNUMBER(pgtable_l5_enabled)=1\n",
+            "6.12.0",
+            Source::Physical(0),
+        )
+        .unwrap();
+        assert_eq!(
+            with_build_id.build_id.as_deref(),
+            Some("aabbccdd11223344556677889900aabbccddeeff")
+        );
+        assert_eq!(with_build_id.pgtable_l5_enabled(), Some(true));
+        // Duplicate BUILD-ID differing only in case is accepted; conflicting or malformed is rejected.
+        assert!(
+            parse(
+                "OSRELEASE=x\nBUILD-ID=0102030405060708\nBUILD-ID=0102030405060708\n",
+                "x",
+                Source::Physical(0)
+            )
+            .is_some()
+        );
+        assert!(
+            parse(
+                "OSRELEASE=x\nBUILD-ID=0102030405060708\nBUILD-ID=1102030405060708\n",
+                "x",
+                Source::Physical(0)
+            )
+            .is_none()
+        );
+        assert!(parse("OSRELEASE=x\nBUILD-ID=nothex!!\n", "x", Source::Physical(0)).is_none());
         let hex = parse(
             "OSRELEASE=x\nNUMBER(VMALLOC_START)=0xffffcdff00000000\n",
             "x",
@@ -175,6 +242,51 @@ mod tests {
         assert_eq!(notes[0].source, Source::ElfPtNote);
         assert_eq!(notes[0].kernel_offset, Some(0x120_0000));
         assert_eq!(notes[0].symbols["init_top_pgt"], 0xffff_ffff_8200_0000);
+    }
+
+    #[test]
+    fn find_extracts_vmcoreinfo_injected_from_kdump_sub_header() {
+        let block_size = 4096usize;
+        let vmcore_text = "OSRELEASE=6.8.0-kdump-btf\nPAGESIZE=4096\nKERNELOFFSET=2400000\nSYMBOL(init_top_pgt)=ffffffff83400000\nNUMBER(phys_base)=0\n";
+        let mut raw = vec![0u8; block_size * 6];
+        // Block 0: disk_dump_header (v6, x86_64, LE)
+        raw[0..8].copy_from_slice(crate::containers::kdump::KDUMP_SIGNATURE);
+        raw[8..12].copy_from_slice(&6u32.to_le_bytes());
+        raw[272..278].copy_from_slice(b"x86_64");
+        raw[428..432].copy_from_slice(&(block_size as u32).to_le_bytes());
+        raw[432..436].copy_from_slice(&1u32.to_le_bytes()); // sub_hdr_size
+        raw[436..440].copy_from_slice(&2u32.to_le_bytes()); // bitmap_blocks
+        raw[440..444].copy_from_slice(&1u32.to_le_bytes()); // max_mapnr
+
+        // Block 1: kdump_sub_header + embedded vmcoreinfo at offset block_size + 256
+        let vmcore_off = (block_size + 256) as u64;
+        raw[block_size + 32..block_size + 40].copy_from_slice(&vmcore_off.to_le_bytes());
+        raw[block_size + 40..block_size + 48]
+            .copy_from_slice(&(vmcore_text.len() as u64).to_le_bytes());
+        raw[block_size + 96..block_size + 104].copy_from_slice(&1u64.to_le_bytes());
+        raw[vmcore_off as usize..vmcore_off as usize + vmcore_text.len()]
+            .copy_from_slice(vmcore_text.as_bytes());
+
+        // Block 2 (1st bitmap) & Block 3 (2nd bitmap): PFN 0 present and dumped
+        raw[block_size * 2] = 0x01;
+        raw[block_size * 3] = 0x01;
+
+        // Block 4: page_desc_t for PFN 0 pointing to Block 5 (all zeros, no VMCOREINFO in RAM)
+        let desc_off = block_size * 4;
+        let data_off = (block_size * 5) as u64;
+        raw[desc_off..desc_off + 8].copy_from_slice(&data_off.to_le_bytes());
+        raw[desc_off + 8..desc_off + 12].copy_from_slice(&(block_size as u32).to_le_bytes());
+
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &raw).unwrap();
+        let img = Image::from_file(file, "kdump-vmcoreinfo".into()).unwrap();
+        assert_eq!(img.format, "Linux kdump");
+
+        let notes = find(&img, "6.8.0-kdump-btf", &Job::default()).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].source, Source::ElfPtNote);
+        assert_eq!(notes[0].kernel_offset, Some(0x240_0000));
+        assert_eq!(notes[0].symbols["init_top_pgt"], 0xffff_ffff_8340_0000);
     }
 }
 
@@ -260,6 +372,15 @@ mod boundary_tests {
                 Source::Physical(0)
             )
             .is_some()
+        );
+        // All-zero BUILD-ID must be rejected via normalize_build_id.
+        assert!(
+            parse(
+                "OSRELEASE=x\nBUILD-ID=0000000000000000000000000000000000000000\n",
+                "x",
+                Source::Physical(0),
+            )
+            .is_none()
         );
     }
 }

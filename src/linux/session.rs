@@ -251,7 +251,7 @@ impl Session {
             }
             let result = banner_result(&image, job)?;
             if request.use_cache {
-                store::save(
+                store::save_any(
                     request.cache,
                     &key,
                     &store::Owner::new(&image.digest, request.image),
@@ -276,6 +276,7 @@ impl Session {
             }
             let mut result = crate::yara::physical_results(&image, request.plugin, spec, job)?;
             spec.annotate_library_result(&mut result, job)?;
+            image.apply_container_diagnostics(&mut result);
             if request.use_cache && !image.digest.is_empty() {
                 store::save_any(
                     request.cache,
@@ -322,7 +323,21 @@ impl Session {
             self.symbols.at(0)?.clone()
         };
         let identity = if let Some(spec) = &yara_spec {
-            format!("{}:{}", request.plugin.name(), spec.cache_identity())
+            if request.plugin == Plugin::Vmayarascan {
+                let pids: std::collections::BTreeSet<u32> =
+                    options.pids.iter().copied().chain(options.pid).collect();
+                if pids.is_empty() {
+                    format!("{}:{}", request.plugin.name(), spec.cache_identity())
+                } else {
+                    format!(
+                        "{}:{}:pids={pids:?}",
+                        request.plugin.name(),
+                        spec.cache_identity()
+                    )
+                }
+            } else {
+                format!("{}:{}", request.plugin.name(), spec.cache_identity())
+            }
         } else {
             match pattern {
                 Some(pattern) => format!("{}:{}", request.plugin.name(), pattern.source()),
@@ -398,12 +413,19 @@ impl Session {
                 ) =>
                 {
                     format!(
-                        "{}:types={:?}:find={:?}",
+                        "{}:types={:?}:find={:?}:tmpfs={}:archive={}",
                         request.plugin.name(),
                         options.file_types,
-                        options.find
+                        options.find,
+                        options.tmpfs_only,
+                        options.archive
                     )
                 }
+                None if request.plugin == Plugin::LinuxTimeliner => format!(
+                    "{}:filter={:?}",
+                    request.plugin.name(),
+                    options.plugin_filter
+                ),
                 None if matches!(
                     request.plugin,
                     Plugin::LinuxCapabilities
@@ -412,6 +434,7 @@ impl Session {
                         | Plugin::LinuxBash
                         | Plugin::LinuxElfs
                         | Plugin::LinuxLibraryList
+                        | Plugin::ProcessSpoofing
                 ) =>
                 {
                     format!(
@@ -489,7 +512,7 @@ impl Session {
         } else if request.plugin == Plugin::LinuxPslist {
             engine.process_details_with_options(options, dump, job)?
         } else if request.plugin == Plugin::LinuxTimeliner {
-            engine.linux_timeliner(dump, job)?
+            engine.linux_timeliner(options, dump, job)?
         } else if request.plugin == Plugin::LinuxPagecacheInodePages {
             engine.linux_pagecache_inode_pages(options, dump, job)?
         } else if request.plugin == Plugin::LinuxPagecacheRecoverFs {
@@ -503,8 +526,11 @@ impl Session {
         } else if request.plugin == Plugin::Vmayarascan {
             engine.vma_yara_scan(
                 yara_spec.context("linux.vmayarascan 缺少预编译的规则或字节模式")?,
+                options,
                 job,
             )?
+        } else if request.plugin == Plugin::ProcessSpoofing {
+            engine.process_spoofing_with_options(options, job)?
         } else if request.plugin == Plugin::Kallsyms {
             engine.kallsyms(options.kallsyms, job)?
         } else if request.plugin == Plugin::Modxview {
@@ -545,6 +571,7 @@ impl Session {
         if let Some(spec) = yara_spec {
             spec.annotate_library_result(&mut result, job)?;
         }
+        image.apply_container_diagnostics(&mut result);
         job.check()?;
         if request.use_cache && dump.is_none() && !request.plugin.is_dump() {
             store::save_any(
