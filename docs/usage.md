@@ -595,8 +595,8 @@ zero --offline analyze --image /evidence/linux.raw --symbols /evidence/kernel.js
 
 Zero 内置纯 Rust `yara-x` 规则引擎（支持 `pe`、`elf`、`math`、`hash`、`string`、`time` 模块，无外部动态库依赖，具备单块超时、命中上限与可取消保护），覆盖物理层与进程层扫描：
 
-- **物理全盘扫描**（无需 OS 符号）：`linux.yarascan`（别名 `yarascan`，对 Windows 镜像自动映射为 `windows.yarascan`）与 `windows.yarascan`
-- **进程虚拟内存扫描**：`linux.vmayarascan`（VMA）与 `windows.vadyarascan`（VAD）
+- **物理全盘扫描**（无需 OS 符号，连续大区段支持多线程并行扫描）：`linux.yarascan`（别名 `yarascan`，对 Windows 镜像自动映射为 `windows.yarascan`）与 `windows.yarascan`
+- **进程虚拟内存扫描**（均支持 `--pid` 与 `--pids` 前置多 PID 过滤，以及页表空洞稀疏跳过）：`linux.vmayarascan`（VMA）与 `windows.vadyarascan`（VAD）
 
 四者均接受以下四选一输入（互斥）：
 
@@ -604,6 +604,13 @@ Zero 内置纯 Rust `yara-x` 规则引擎（支持 `pe`、`elf`、`math`、`hash
 - `--yara-rules <SOURCE>`：内联 YARA 规则源码
 - `--yara-library` 或可重复的 `--yara-set <名称>`：分别使用全部已启用的规则集，或使用点名的已启用规则集。两个选项互斥。
 - `--pattern <PATTERN>`：轻量字面量或十六进制字节模式。
+
+使用规则输入（`--yara-file`、`--yara-rules` 或规则库，不支持 `--pattern`）时，还可配合以下可选参数：
+
+- `--yara-var <KEY=VALUE>`：可重复指定 YARA 外部全局变量（`define_global`），支持自动识别 `true`/`false` 布尔、十进制整数与字符串，或使用 `bool:`/`int:`/`str:` 前缀显式指定类型（例如 `--yara-var threshold=10 --yara-var env=str:123`）。
+- `--yara-tag <TAG[,TAG...]>`：按规则标签过滤命中（逗号分隔或重复指定，命中规则携带任一指定标签即保留，未匹配标签不占用命中上限）。
+
+命中规则携带的 `tags` 与 `meta`（含整数、浮点、布尔、字符串、非 UTF-8 字节的 `hex:...` 及重复键数组）会自动保留在结果的 `kernel_identity.yara_rule_metadata` 中（不影响既有 4 列／9 列结果表结构），同时支持 JSON 导出、MCP 响应与 TUI 行详情展示。相同源码／规则库清单与外部变量在同一进程内会通过有界 LRU 缓存复用编译产物。
 
 | 写法 | 含义 |
 | --- | --- |
@@ -642,7 +649,7 @@ zero yara remove signatures
 
 目录递归加载 `.yar` 与 `.yara`，跳过符号链接。单次编译最多读入 1024 个文件，单文件最大 16 MiB，总大小最大 64 MiB，目录深度和 `include` 嵌套各最多 16 层。规则库中的 `include` 先相对当前文件解析，再回退到规则集根目录（登记的是文件时，根目录为其父目录）。只允许根目录内的普通文件，拒绝绝对路径、盘符、UNC 路径、任何 `..` 路径组件、符号链接、多重硬链接和循环引用。被包含文件也计入限额与指纹。
 
-MCP 提供 `zero_yara_library_list`、`zero_yara_library_add`、`zero_yara_library_remove`、`zero_yara_library_set_enabled` 和 `zero_yara_library_check`。分析工具 `zero_analyze` 使用 `yara_library: true` 或 `yara_sets: ["endpoint", "signatures"]` 选择规则库输入。
+MCP 提供 `zero_yara_library_list`、`zero_yara_library_add`、`zero_yara_library_remove`、`zero_yara_library_set_enabled` 和 `zero_yara_library_check`。分析工具 `zero_analyze` 使用 `yara_library: true` 或 `yara_sets: ["endpoint", "signatures"]` 选择规则库输入，支持 `yara_vars`（键值对象，值为字符串／整数／布尔）和 `yara_tags`（字符串数组），`linux.vmayarascan` 与 `windows.vadyarascan` 同时接受 `pids` 多 PID 过滤，命中规则的标签与元信息通过 `kernel_identity.yara_rule_metadata` 返回。
 
 TUI 按 `4` 打开规则页管理本地规则库（`a` 导入、`Space` 启用／停用、`t` 校验当前、`T` 校验全部、`Delete` 二次确认移除且不删除源文件、`r` 刷新、`C` 复制详情、`d` 弹窗查看完整警告与编译错误）。在分析页对四个 YARA 扫描插件按 `P` 打开参数表单，可选择“不使用／全部已启用／指定规则集（多选）”，与搜索模式、规则文件、内联源码四选一；规则库为空或无启用项时可一键跳转规则页。规则集或源文件变化后，TUI 会在后台异步核对并标出旧规则结果，按 `Ctrl+R`／`R` 由引擎重新分析，来源变化诊断与基线提示可在 `v` 诊断详情中查看。
 

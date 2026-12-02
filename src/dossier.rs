@@ -167,31 +167,48 @@ pub(crate) fn extract_inspect_target(
     row: &[String],
 ) -> Option<(u64, bool, Option<String>)> {
     let is_windows = plugin_name.starts_with("windows.");
-    let priority: &[&str] = &[
-        "offset",
-        "offset(v)",
-        "offset (v)",
-        "offset(p)",
-        "offset (p)",
-        "start",
-        "base",
-        "address",
-        "addr",
-        "va",
-        "task",
-        "eprocess",
-        "module_base",
-        "handler",
-        "entry",
-        "ptr",
-        "object",
-        "target",
-        "hive offset",
-        "sock offset",
-        "credaddress",
-        "physical",
-        "virtual",
-    ];
+    let priority: &[&str] = if matches!(plugin_name, "linux.vmayarascan" | "windows.vadyarascan") {
+        &[
+            "address",
+            "addr",
+            "offset",
+            "offset(v)",
+            "offset (v)",
+            "offset(p)",
+            "offset (p)",
+            "start",
+            "base",
+            "va",
+            "physical",
+            "virtual",
+        ]
+    } else {
+        &[
+            "offset",
+            "offset(v)",
+            "offset (v)",
+            "offset(p)",
+            "offset (p)",
+            "start",
+            "base",
+            "address",
+            "addr",
+            "va",
+            "task",
+            "eprocess",
+            "module_base",
+            "handler",
+            "entry",
+            "ptr",
+            "object",
+            "target",
+            "hive offset",
+            "sock offset",
+            "credaddress",
+            "physical",
+            "virtual",
+        ]
+    };
     for name in priority {
         if let Some(idx) = find_column(columns, &[name])
             && let Some(raw) = row.get(idx)
@@ -1392,6 +1409,51 @@ mod tests {
         assert_eq!(
             extract_inspect_target("windows.handles", &["Handle".into(), "Object".into()], &row),
             Some((0xffff_8000_0000_1000, false, None))
+        );
+    }
+
+    #[test]
+    fn yara_vma_and_vad_rows_prefer_exact_hit_address_over_region_start() {
+        let cols: Vec<String> = [
+            "PID",
+            "Name",
+            "Rule",
+            "Component",
+            "Address",
+            "Start",
+            "Permissions",
+            "Path",
+            "Context",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let row: Vec<String> = [
+            "42",
+            "implant",
+            "set:beacon",
+            "$a",
+            "0x401234",
+            "0x400000",
+            "r-x",
+            "[anonymous]",
+            "4d 5a",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            extract_inspect_target("linux.vmayarascan", &cols, &row),
+            Some((0x401234, false, None))
+        );
+        assert_eq!(
+            extract_inspect_target("windows.vadyarascan", &cols, &row),
+            Some((0x401234, false, None))
+        );
+        // Non-YARA region plugins still prefer Start over Address.
+        assert_eq!(
+            extract_inspect_target("windows.vadinfo", &cols, &row),
+            Some((0x400000, false, None))
         );
     }
 

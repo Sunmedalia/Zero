@@ -432,6 +432,7 @@ impl App {
                 && pid.is_some()
                 && (plugin_name.contains("maps")
                     || plugin_name.contains("malfind")
+                    || plugin_name.contains("vma")
                     || plugin_name.contains("vad")
                     || plugin_name.contains("dll")
                     || plugin_name.contains("elfs"));
