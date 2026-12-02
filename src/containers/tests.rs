@@ -2224,3 +2224,613 @@ fn aff4_map_selected_via_data_stream_with_bom_base_and_escaped_category() -> any
     assert_eq!(img.banners(&job)?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn corrupt_kdump_and_aff4_propagate_partial_diagnostics_and_never_poison_caches()
+-> anyhow::Result<()> {
+    use crate::{
+        linux::{Outcome, Request, Session, banner_result},
+        plugin::Plugin,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let sym_dir = dir.path().join("symbols");
+    fs::create_dir_all(&sym_dir)?;
+    let job = Job::default();
+    let stored = zip::CompressionMethod::Stored;
+
+    let banner = b"Linux version 6.8.0-fault-propagation (gcc)\0";
+    let mut page0 = vec![0x41u8; 4096];
+    page0[0x80..0x80 + banner.len()].copy_from_slice(banner);
+
+    // 1. corrupt_page.kdump: healthy PFN 0 + corrupt zlib PFN 1
+    let corrupt_kdump = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZLIB,
+        dump_level: 0,
+        max_mapnr: 2,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: vec![
+            KdumpPageSpec {
+                pfn: 0,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: compress_zlib(&page0),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 1,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: vec![0xde, 0xad, 0xbe, 0xef, 0x11, 0x22],
+                override_offset: None,
+            },
+        ],
+    });
+    let corrupt_kdump_path = dir.path().join("corrupt_page.kdump");
+    fs::write(&corrupt_kdump_path, &corrupt_kdump)?;
+
+    // 2. corrupt_chunk.aff4: healthy chunk 0 + corrupt zlib chunk 1
+    let vol_corrupt = "aff4://vol-corrupt-cache";
+    let turtle_corrupt = format!(
+        "@prefix aff4: <http://aff4.org/Schema#> .\n\
+<{vol_corrupt}> a aff4:ZipVolume .\n\
+<{vol_corrupt}/PhysicalMemory>\n\
+    a aff4:Map ;\n\
+    aff4:category aff4:memory/physical ;\n\
+    aff4:size 8192 .\n\
+<{vol_corrupt}/PhysicalMemory/data>\n\
+    a aff4:ImageStream ;\n\
+    aff4:chunkSize 4096 ;\n\
+    aff4:chunksInSegment 4 ;\n\
+    aff4:compressionMethod <http://www.ietf.org/rfc/rfc1950.txt> ;\n\
+    aff4:size 8192 .\n"
+    );
+    let c0 = compress_zlib(&page0);
+    let c1 = vec![0x78, 0x9c, 0xff, 0x00, 0xde, 0xad];
+    let mut bevy_data = Vec::new();
+    let mut bevy_idx = Vec::new();
+    bevy_idx.extend_from_slice(&0u64.to_le_bytes());
+    bevy_idx.extend_from_slice(&(c0.len() as u32).to_le_bytes());
+    bevy_data.extend_from_slice(&c0);
+    bevy_idx.extend_from_slice(&(bevy_data.len() as u64).to_le_bytes());
+    bevy_idx.extend_from_slice(&(c1.len() as u32).to_le_bytes());
+    bevy_data.extend_from_slice(&c1);
+    let mut map_8k = Vec::new();
+    push_aff4_map_entry(&mut map_8k, 0, 8192, 0, 0);
+    let corrupt_aff4 = write_zip_entries(&[
+        ("container.description", vol_corrupt.as_bytes(), stored),
+        ("information.turtle", turtle_corrupt.as_bytes(), stored),
+        (
+            "PhysicalMemory/idx",
+            format!("{vol_corrupt}/PhysicalMemory/data\n").as_bytes(),
+            stored,
+        ),
+        ("PhysicalMemory/map", &map_8k, stored),
+        ("PhysicalMemory/data/00000000", &bevy_data, stored),
+        ("PhysicalMemory/data/00000000.index", &bevy_idx, stored),
+    ]);
+    let corrupt_aff4_path = dir.path().join("corrupt_chunk.aff4");
+    fs::write(&corrupt_aff4_path, &corrupt_aff4)?;
+
+    let count_files_with_suffix = |root: &std::path::Path, suffix: &str| -> usize {
+        fs::read_dir(root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
+            .count()
+    };
+
+    for (label, path) in [
+        ("corrupt_kdump", &corrupt_kdump_path),
+        ("corrupt_aff4", &corrupt_aff4_path),
+    ] {
+        let cache = dir.path().join(format!("cache_{label}"));
+        fs::create_dir_all(&cache)?;
+
+        // Direct Image::open + banner_result
+        let img = Image::open(path, &cache, &job)?;
+        assert!(img.has_scan_faults(), "{label}: expected scan faults");
+        assert_eq!(
+            count_files_with_suffix(&cache.join("identification"), ".json"),
+            0,
+            "{label}: corrupt image must NOT persist identification manifest"
+        );
+        let direct_res = banner_result(&img, &job)?;
+        assert!(
+            !direct_res.complete,
+            "{label}: banner_result must be partial"
+        );
+        assert!(
+            !direct_res.diagnostics.is_empty(),
+            "{label}: banner_result must carry scan fault diagnostics"
+        );
+        assert_eq!(
+            direct_res.rows.len(),
+            1,
+            "{label}: healthy banner recovered"
+        );
+        let _ = img.windows_candidates(&job)?;
+        assert_eq!(
+            count_files_with_suffix(&cache.join("identification"), ".json"),
+            0,
+            "{label}: windows_candidates must NOT persist identification manifest on faulty image"
+        );
+
+        // Session::analyze(Plugin::Banners, use_cache: true) — first run
+        let req = Request {
+            image: path,
+            symbols: &sym_dir,
+            choice: None,
+            plugin: Plugin::Banners,
+            cache: &cache,
+            use_cache: true,
+            network: false,
+        };
+        let mut session1 = Session::default();
+        let Outcome::Ready(res1) = session1.analyze(&req, &job)? else {
+            panic!("{label}: expected Ready outcome");
+        };
+        assert!(!res1.complete, "{label}: session1 result must be partial");
+        assert!(
+            !res1.diagnostics.is_empty(),
+            "{label}: session1 diagnostics"
+        );
+        assert_eq!(res1.rows.len(), 1);
+        assert_eq!(
+            count_files_with_suffix(&cache, ".result.json"),
+            0,
+            "{label}: partial banners result must NEVER write *.result.json"
+        );
+        assert_eq!(
+            count_files_with_suffix(&cache, ".partial.json"),
+            1,
+            "{label}: partial banners result should persist to *.partial.json"
+        );
+        assert_eq!(
+            count_files_with_suffix(&cache.join("identification"), ".json"),
+            0,
+            "{label}: identification manifest must stay absent after session1"
+        );
+
+        // Second open via open_identified + fresh Session: warnings must NOT disappear!
+        let reopened = Image::open_identified(path, &cache, &job)?;
+        assert!(
+            reopened.has_scan_faults() && !reopened.scan_diagnostics().is_empty(),
+            "{label}: open_identified must not lose corrupt scan warnings"
+        );
+        let mut session2 = Session::default();
+        let Outcome::Ready(res2) = session2.analyze(&req, &job)? else {
+            panic!("{label}: expected Ready outcome on session2");
+        };
+        assert!(!res2.complete, "{label}: session2 must stay partial");
+        assert!(
+            !res2.diagnostics.is_empty(),
+            "{label}: session2 must preserve diagnostics"
+        );
+        assert_eq!(
+            count_files_with_suffix(&cache, ".result.json"),
+            0,
+            "{label}: *.result.json must still not exist after session2"
+        );
+    }
+
+    // 3. Incomplete kdump with unwritten_pages > 0 & AFF4 with aff4:Unknown unreadable_ranges > 0
+    //    must ALSO mark Results complete == false and never write *.result.json!
+    let inc_kdump = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZLIB | kdump::DUMP_DH_COMPRESSED_INCOMPLETE,
+        dump_level: 0,
+        max_mapnr: 2,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: vec![
+            KdumpPageSpec {
+                pfn: 0,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: compress_zlib(&page0),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 1,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: 0,
+                payload: Vec::new(),
+                override_offset: Some(0), // unwritten page
+            },
+        ],
+    });
+    let inc_kdump_path = dir.path().join("incomplete_unwritten.kdump");
+    fs::write(&inc_kdump_path, &inc_kdump)?;
+
+    let vol_unreadable = "aff4://vol-unreadable-cache";
+    let turtle_unreadable = format!(
+        "@prefix aff4: <http://aff4.org/Schema#> .\n\
+<{vol_unreadable}> a aff4:ZipVolume .\n\
+<{vol_unreadable}/PhysicalMemory>\n\
+    a aff4:Map ;\n\
+    aff4:category aff4:memory/physical ;\n\
+    aff4:size 8192 .\n\
+<{vol_unreadable}/data> a aff4:ImageStream ; aff4:size 4096 .\n"
+    );
+    let mut map_unreadable = Vec::new();
+    push_aff4_map_entry(&mut map_unreadable, 0, 4096, 0, 0);
+    push_aff4_map_entry(&mut map_unreadable, 4096, 4096, 0, 1); // target 1 = aff4:Unknown
+    let unreadable_aff4 = write_zip_entries(&[
+        ("container.description", vol_unreadable.as_bytes(), stored),
+        ("information.turtle", turtle_unreadable.as_bytes(), stored),
+        (
+            "PhysicalMemory/idx",
+            format!("{vol_unreadable}/data\nhttp://aff4.org/Schema#UnknownData\n").as_bytes(),
+            stored,
+        ),
+        ("PhysicalMemory/map", &map_unreadable, stored),
+        ("data", &page0, stored),
+    ]);
+    let unreadable_aff4_path = dir.path().join("unreadable_range.aff4");
+    fs::write(&unreadable_aff4_path, &unreadable_aff4)?;
+
+    for (label, path, expected_diag) in [
+        (
+            "incomplete_kdump",
+            &inc_kdump_path,
+            "DUMP_DH_COMPRESSED_INCOMPLETE",
+        ),
+        (
+            "unreadable_aff4",
+            &unreadable_aff4_path,
+            "UnknownData/UnreadableData",
+        ),
+    ] {
+        let cache = dir.path().join(format!("cache_{label}"));
+        fs::create_dir_all(&cache)?;
+        let req = Request {
+            image: path,
+            symbols: &sym_dir,
+            choice: None,
+            plugin: Plugin::Banners,
+            cache: &cache,
+            use_cache: true,
+            network: false,
+        };
+        let mut session = Session::default();
+        let Outcome::Ready(res) = session.analyze(&req, &job)? else {
+            panic!("{label}: expected Ready");
+        };
+        assert!(!res.complete, "{label}: must be partial");
+        assert!(
+            res.diagnostics.iter().any(|d| d.contains(expected_diag)),
+            "{label}: missing expected diagnostic '{expected_diag}' in {:?}",
+            res.diagnostics
+        );
+        assert_eq!(count_files_with_suffix(&cache, ".result.json"), 0);
+        assert_eq!(count_files_with_suffix(&cache, ".partial.json"), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn aff4_unindexed_stored_bevy_validation_and_standalone_size_limit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let job = Job::default();
+    let stored = zip::CompressionMethod::Stored;
+
+    let build_stored_stream =
+        |vol: &str, size_line: &str, cps_line: &str, bevies: &[(&str, &[u8])]| -> Vec<u8> {
+            let turtle = format!(
+                "@prefix aff4: <http://aff4.org/Schema#> .\n\
+<{vol}> a aff4:ZipVolume .\n\
+<{vol}/PhysicalMemory>\n\
+    a aff4:ImageStream ;\n\
+    aff4:category aff4:memory/physical ;\n\
+    aff4:chunkSize 4096 ;\n\
+    {cps_line}\n\
+    aff4:compressionMethod <https://aff4.org/Schema#Stored> \
+    {size_line} .\n"
+            );
+            let mut entries: Vec<(String, Vec<u8>)> = vec![
+                ("container.description".into(), vol.as_bytes().to_vec()),
+                ("information.turtle".into(), turtle.into_bytes()),
+            ];
+            for (name, data) in bevies {
+                entries.push((format!("PhysicalMemory/{name}"), data.to_vec()));
+            }
+            let refs: Vec<(&str, &[u8], zip::CompressionMethod)> = entries
+                .iter()
+                .map(|(n, b)| (n.as_str(), b.as_slice(), stored))
+                .collect();
+            write_zip_entries(&refs)
+        };
+
+    // 1. 0-byte unindexed Stored bevy with declared aff4:size (small or 16 TiB) MUST be rejected!
+    for (name, declared) in [("zero_8k.aff4", 8192u64), ("zero_16t.aff4", 16u64 << 40)] {
+        let bytes = build_stored_stream(
+            "aff4://vol-zero-bevy",
+            &format!("; aff4:size {declared}"),
+            "aff4:chunksInSegment 1024 ;",
+            &[("00000000", &[])],
+        );
+        let path = dir.path().join(name);
+        fs::write(&path, &bytes)?;
+        let err = aff4::Aff4::parse(&fs::File::open(&path)?, &job)
+            .err()
+            .expect("0-byte Stored bevy must fail");
+        assert!(
+            format!("{err:#}").contains("为空") || format!("{err:#}").contains("超限"),
+            "{name}: unexpected err: {err:#}"
+        );
+    }
+
+    // 2. Truncated unindexed Stored bevy with declared aff4:size MUST be rejected!
+    let trunc_bytes = build_stored_stream(
+        "aff4://vol-trunc-bevy",
+        "; aff4:size 4096",
+        "aff4:chunksInSegment 4 ;",
+        &[("00000000", &vec![0xaa; 4095])],
+    );
+    let trunc_path = dir.path().join("trunc_stored.aff4");
+    fs::write(&trunc_path, &trunc_bytes)?;
+    let err = aff4::Aff4::parse(&fs::File::open(&trunc_path)?, &job)
+        .err()
+        .expect("truncated Stored bevy must fail");
+    assert!(format!("{err:#}").contains("预期字节数"), "{err:#}");
+
+    // 3. Declared aff4:size == None with non-final unindexed Stored bevy shorter than
+    //    chunksInSegment * chunkSize (4097 bytes = 2 chunks via div_ceil, but < 8192) MUST fail!
+    let bad_nonfinal = build_stored_stream(
+        "aff4://vol-nonfinal-short",
+        "",
+        "aff4:chunksInSegment 2 ;",
+        &[
+            ("00000000", &vec![0x11; 4097]),
+            ("00000001", &vec![0x22; 4096]),
+        ],
+    );
+    let bad_nonfinal_path = dir.path().join("nonfinal_short_stored.aff4");
+    fs::write(&bad_nonfinal_path, &bad_nonfinal)?;
+    let err = aff4::Aff4::parse(&fs::File::open(&bad_nonfinal_path)?, &job)
+        .err()
+        .expect("short non-final Stored bevy without aff4:size must fail");
+    assert!(
+        format!("{err:#}").contains("chunksInSegment*chunkSize"),
+        "{err:#}"
+    );
+
+    // 4. Standalone ImageStream exceeding MAX_MAP_LOGICAL_END (256 TiB) MUST be rejected!
+    let over_limit = (1u64 << 48) + 4096;
+    let huge_stream = build_stored_stream(
+        "aff4://vol-huge-standalone",
+        &format!("; aff4:size {over_limit}"),
+        "aff4:chunksInSegment 1048576 ;",
+        &[("00000000", &vec![0x33; 4096])],
+    );
+    let huge_path = dir.path().join("huge_standalone.aff4");
+    fs::write(&huge_path, &huge_stream)?;
+    let err = aff4::Aff4::parse(&fs::File::open(&huge_path)?, &job)
+        .err()
+        .expect("standalone ImageStream > 256 TiB must fail");
+    assert!(format!("{err:#}").contains("超过上限"), "{err:#}");
+
+    // 5. Valid exact-sized (5000 B) and final-chunk-padded (8192 B for size=5000) unindexed
+    //    Stored bevies MUST succeed and read exact bytes!
+    let mut payload_exact = vec![0x55u8; 5000];
+    payload_exact[4992..5000].copy_from_slice(b"ENDEXACT");
+    let exact_bytes = build_stored_stream(
+        "aff4://vol-valid-exact",
+        "; aff4:size 5000",
+        "aff4:chunksInSegment 4 ;",
+        &[("00000000", &payload_exact)],
+    );
+    let exact_path = dir.path().join("valid_exact_stored.aff4");
+    fs::write(&exact_path, &exact_bytes)?;
+    let exact_img = Image::from_file(fs::File::open(&exact_path)?, "validexact".into())?;
+    let mut tail = [0u8; 8];
+    exact_img.read(4992, &mut tail)?;
+    assert_eq!(&tail, b"ENDEXACT");
+
+    let mut payload_padded = vec![0u8; 8192];
+    payload_padded[..5000].copy_from_slice(&payload_exact);
+    let padded_bytes = build_stored_stream(
+        "aff4://vol-valid-padded",
+        "; aff4:size 5000",
+        "aff4:chunksInSegment 4 ;",
+        &[("00000000", &payload_padded)],
+    );
+    let padded_path = dir.path().join("valid_padded_stored.aff4");
+    fs::write(&padded_path, &padded_bytes)?;
+    let padded_img = Image::from_file(fs::File::open(&padded_path)?, "validpadded".into())?;
+    let mut tail2 = [0u8; 8];
+    padded_img.read(4992, &mut tail2)?;
+    assert_eq!(&tail2, b"ENDEXACT");
+    Ok(())
+}
+
+#[test]
+fn aff4_map_stream_amplification_limit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let job = Job::default();
+    let stored = zip::CompressionMethod::Stored;
+    let vol = "aff4://vol-map-amp";
+    let backing = vec![0xab; 4096];
+
+    let build_repeated_map = |repeats: u64| -> Vec<u8> {
+        let total = repeats * 4096;
+        let turtle = format!(
+            "@prefix aff4: <http://aff4.org/Schema#> .\n\
+<{vol}> a aff4:ZipVolume .\n\
+<{vol}/PhysicalMemory>\n\
+    a aff4:Map ;\n\
+    aff4:category aff4:memory/physical ;\n\
+    aff4:size {total} .\n\
+<{vol}/data> a aff4:ImageStream ; aff4:size 4096 .\n"
+        );
+        let mut map_bin = Vec::new();
+        for i in 0..repeats {
+            push_aff4_map_entry(&mut map_bin, i * 4096, 4096, 0, 0);
+        }
+        write_zip_entries(&[
+            ("container.description", vol.as_bytes(), stored),
+            ("information.turtle", turtle.as_bytes(), stored),
+            (
+                "PhysicalMemory/idx",
+                format!("{vol}/data\n").as_bytes(),
+                stored,
+            ),
+            ("PhysicalMemory/map", &map_bin, stored),
+            ("data", &backing, stored),
+        ])
+    };
+
+    // 4x duplication (<= 8x limit) succeeds
+    let ok_path = dir.path().join("amp_ok.aff4");
+    fs::write(&ok_path, build_repeated_map(4))?;
+    let img = Image::from_file(fs::File::open(&ok_path)?, "ampok".into())?;
+    let mut got = [0u8; 8];
+    img.read(3 * 4096, &mut got)?;
+    assert_eq!(got, [0xab; 8]);
+
+    // 9x duplication (> 8x limit) MUST be rejected by Aff4::parse
+    let bad_path = dir.path().join("amp_bomb.aff4");
+    fs::write(&bad_path, build_repeated_map(9))?;
+    let err = aff4::Aff4::parse(&fs::File::open(&bad_path)?, &job)
+        .err()
+        .expect("9x map stream amplification must be rejected");
+    assert!(format!("{err:#}").contains("放大上限"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn scan_fault_counter_above_256_and_total_loss_circuit_breaker() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let job = Job::default();
+
+    // Case A: 1 healthy banner page + 300 corrupt zlib pages (> 256 diagnostic sample cap)
+    let banner = b"Linux version 6.8.0-many-faults (gcc)\0";
+    let mut good_p0 = vec![0x33u8; 4096];
+    good_p0[0x40..0x40 + banner.len()].copy_from_slice(banner);
+    let mut pages_300 = Vec::with_capacity(301);
+    pages_300.push(KdumpPageSpec {
+        pfn: 0,
+        in_bitmap1: true,
+        in_bitmap2: true,
+        flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+        payload: compress_zlib(&good_p0),
+        override_offset: None,
+    });
+    for pfn in 1..=300u64 {
+        pages_300.push(KdumpPageSpec {
+            pfn,
+            in_bitmap1: true,
+            in_bitmap2: true,
+            flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+            payload: vec![0xde, 0xad, 0xbe, 0xef, (pfn & 0xff) as u8],
+            override_offset: None,
+        });
+    }
+    let kdump_300 = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZLIB,
+        dump_level: 0,
+        max_mapnr: 301,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: pages_300,
+    });
+    let cache_a = dir.path().join("cache_300");
+    fs::create_dir_all(&cache_a)?;
+    let path_a = dir.path().join("corrupt_300.kdump");
+    fs::write(&path_a, &kdump_300)?;
+    let img_a = Image::open(&path_a, &cache_a, &job)?;
+    assert_eq!(img_a.banners(&job)?.len(), 1);
+    assert_eq!(img_a.scan_skipped_units(), 300);
+    let diags_a = img_a.scan_diagnostics();
+    assert_eq!(diags_a.len(), 257, "1 total summary + 256 samples");
+    assert!(
+        diags_a[0].contains("300") && diags_a[0].contains("256"),
+        "{}",
+        diags_a[0]
+    );
+    assert!(
+        img_a
+            .vm_metadata
+            .as_ref()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.contains("跳过 300 处")),
+        "vm_metadata.notes must report exact 300 skipped units: {:?}",
+        img_a.vm_metadata.as_ref().unwrap().notes
+    );
+    let res_a = crate::linux::banner_result(&img_a, &job)?;
+    assert!(!res_a.complete);
+    assert!(res_a.diagnostics.iter().any(|d| d.contains("300")));
+
+    // Case B: 1200 corrupt zlib pages with 0 healthy pages -> total-loss circuit breaker at 1024
+    let mut pages_all_bad = Vec::with_capacity(1200);
+    for pfn in 0..1200u64 {
+        pages_all_bad.push(KdumpPageSpec {
+            pfn,
+            in_bitmap1: true,
+            in_bitmap2: true,
+            flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+            payload: vec![0xba, 0xad, 0xf0, 0x0d, (pfn & 0xff) as u8],
+            override_offset: None,
+        });
+    }
+    let kdump_all_bad = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZLIB,
+        dump_level: 0,
+        max_mapnr: 1200,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: pages_all_bad,
+    });
+    let cache_b = dir.path().join("cache_all_bad");
+    fs::create_dir_all(&cache_b)?;
+    let path_b = dir.path().join("all_corrupt_1200.kdump");
+    fs::write(&path_b, &kdump_all_bad)?;
+    let img_b = Image::open(&path_b, &cache_b, &job)?;
+    assert_eq!(img_b.banners(&job)?.len(), 0);
+    assert_eq!(
+        img_b.scan_skipped_units(),
+        1024,
+        "total-loss circuit breaker should trip at 1024 skipped units"
+    );
+    assert!(
+        img_b
+            .scan_diagnostics()
+            .iter()
+            .any(|d| d.contains("全损熔断")),
+        "{:?}",
+        img_b.scan_diagnostics().first()
+    );
+    let res_b = crate::linux::banner_result(&img_b, &job)?;
+    assert!(!res_b.complete);
+    assert!(res_b.diagnostics.iter().any(|d| d.contains("全损熔断")));
+    Ok(())
+}

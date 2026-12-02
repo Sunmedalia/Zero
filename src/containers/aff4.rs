@@ -49,6 +49,8 @@ const CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 const DEFLATED_CACHE_BUDGET_BYTES: usize = MAX_DEFLATED_MEMBER_BYTES;
 const MAX_MAP_LOGICAL_END: u64 = 1u64 << 48; // 256 TiB max logical address end
 const MAX_SPARSE_FILL_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB max cumulative sparse fill
+const MAX_MAP_STREAM_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB max cumulative stream-backed bytes
+const MAX_STREAM_MAP_AMPLIFICATION: u64 = 8; // Max ratio of mapped bytes to a single backing ImageStream's size
 const DEFAULT_CHUNK_SIZE: u64 = 32_768;
 const DEFAULT_CHUNKS_PER_SEGMENT: u64 = 1024;
 const MAP_ENTRY_SIZE: usize = 28;
@@ -1333,6 +1335,8 @@ fn parse_map_stream(
     let entry_count = map_bytes.len() / MAP_ENTRY_SIZE;
     let mut runs: Vec<MapRun> = Vec::with_capacity(entry_count);
     let mut total_fill_bytes = 0u64;
+    let mut total_stream_mapped_bytes = 0u64;
+    let mut stream_mapped_bytes = vec![0u64; streams.len()];
     for i in 0..entry_count {
         if i.is_multiple_of(4096) {
             job.check()?;
@@ -1382,6 +1386,26 @@ fn parse_map_stream(
                     "AFF4 Map {map_urn} 记录 #{i} 目标范围 ({target_offset:#x}+{length:#x}) 超出流 {} 长度 ({:#x})",
                     stream.uri,
                     stream.size
+                );
+                let mapped = stream_mapped_bytes
+                    .get_mut(stream_idx)
+                    .context("AFF4 Map 流索引越界")?;
+                let next_mapped = mapped
+                    .checked_add(length)
+                    .context("AFF4 Map 流映射累计长度溢出")?;
+                let max_for_stream = stream.size.saturating_mul(MAX_STREAM_MAP_AMPLIFICATION);
+                ensure!(
+                    next_mapped <= max_for_stream,
+                    "AFF4 Map {map_urn} 对流 {} 的累计映射长度 ({next_mapped:#x}) 超过放大上限 ({MAX_STREAM_MAP_AMPLIFICATION}×流大小 = {max_for_stream:#x})",
+                    stream.uri
+                );
+                *mapped = next_mapped;
+                total_stream_mapped_bytes = total_stream_mapped_bytes
+                    .checked_add(length)
+                    .context("AFF4 Map 总流映射长度溢出")?;
+                ensure!(
+                    total_stream_mapped_bytes <= MAX_MAP_STREAM_BYTES,
+                    "AFF4 Map {map_urn} 累计流映射总长度 ({total_stream_mapped_bytes:#x}) 超过上限 ({MAX_MAP_STREAM_BYTES:#x})"
                 );
                 RunTarget::Stream {
                     stream_idx,
@@ -1550,6 +1574,10 @@ fn load_image_stream(
             }
             None => direct.uncompressed_size,
         };
+        ensure!(
+            size <= MAX_MAP_LOGICAL_END,
+            "AFF4 流 {stream_urn} 逻辑大小 ({size:#x}) 超过上限 ({MAX_MAP_LOGICAL_END:#x})"
+        );
         let idx = streams.len();
         streams.push(ImageStream {
             uri: stream_urn.to_owned(),
@@ -1610,6 +1638,13 @@ fn load_image_stream(
     if let Some(size) = declared_size {
         let chunks_per_segment = declared_chunks_per_segment.unwrap_or(DEFAULT_CHUNKS_PER_SEGMENT);
         ensure!(size > 0, "AFF4 流 {stream_urn} 声明大小为 0");
+        ensure!(
+            size <= MAX_MAP_LOGICAL_END,
+            "AFF4 流 {stream_urn} 声明逻辑大小 ({size:#x}) 超过上限 ({MAX_MAP_LOGICAL_END:#x})"
+        );
+        let bevy_max_bytes = chunks_per_segment
+            .checked_mul(chunk_size)
+            .context("AFF4 bevy 字节跨度溢出")?;
         let total_chunks = size.div_ceil(chunk_size);
         let bevy_count = usize::try_from(total_chunks.div_ceil(chunks_per_segment))
             .context("AFF4 bevy 数量溢出")?;
@@ -1617,10 +1652,14 @@ fn load_image_stream(
             bevy_count <= MAX_BEVIES_PER_STREAM,
             "AFF4 流 {stream_urn} bevy 数量超限 ({bevy_count} > {MAX_BEVIES_PER_STREAM})"
         );
+        let mut bytes_covered = 0u64;
         for bevy_id in 0..bevy_count {
             job.check()?;
-            let remaining = total_chunks - total_chunks_discovered;
-            let expected_chunks = usize::try_from(remaining.min(chunks_per_segment))?;
+            let remaining_bytes = size
+                .checked_sub(bytes_covered)
+                .context("AFF4 流剩余字节下溢")?;
+            let expected_bytes = remaining_bytes.min(bevy_max_bytes);
+            let expected_chunks = usize::try_from(expected_bytes.div_ceil(chunk_size))?;
             let bevy = parse_bevy(
                 file,
                 members,
@@ -1631,9 +1670,12 @@ fn load_image_stream(
                 codec,
                 chunk_size,
                 Some(expected_chunks),
+                Some(expected_bytes),
                 job,
             )?;
-            total_chunks_discovered += bevy.chunk_count as u64;
+            bytes_covered = bytes_covered
+                .checked_add(expected_bytes)
+                .context("AFF4 流覆盖字节溢出")?;
             bevies.push(bevy);
         }
         let idx = streams.len();
@@ -1658,10 +1700,24 @@ fn load_image_stream(
                 break;
             }
             let bevy = parse_bevy(
-                file, members, volume_urn, stream_urn, radix, bevy_id, codec, chunk_size, None, job,
+                file, members, volume_urn, stream_urn, radix, bevy_id, codec, chunk_size, None,
+                None, job,
             )?;
             total_chunks_discovered += bevy.chunk_count as u64;
             bevies.push(bevy);
+        }
+        if bevies.len() == MAX_BEVIES_PER_STREAM {
+            ensure!(
+                find_bevy_member(
+                    members,
+                    volume_urn,
+                    stream_urn,
+                    radix,
+                    MAX_BEVIES_PER_STREAM
+                )
+                .is_none(),
+                "AFF4 流 {stream_urn} bevy 数量超过上限 ({MAX_BEVIES_PER_STREAM})"
+            );
         }
         ensure!(!bevies.is_empty(), "AFF4 流 {stream_urn} 不包含任何 bevy");
         let first_count = bevies.at(0)?.chunk_count as u64;
@@ -1680,6 +1736,9 @@ fn load_image_stream(
             (1..=MAX_CHUNKS_PER_SEGMENT).contains(&chunks_per_segment),
             "AFF4 流 {stream_urn} chunksInSegment 无效 ({chunks_per_segment})"
         );
+        let expected_full_bevy_bytes = chunks_per_segment
+            .checked_mul(chunk_size)
+            .context("AFF4 bevy 字节跨度溢出")?;
         let last_idx = bevies.len() - 1;
         for (i, bevy) in bevies.iter().enumerate() {
             let count = bevy.chunk_count as u64;
@@ -1688,6 +1747,16 @@ fn load_image_stream(
                     count == chunks_per_segment,
                     "AFF4 流 {stream_urn} 非末尾 bevy #{i} 块数 ({count}) 与 chunksInSegment ({chunks_per_segment}) 不一致"
                 );
+                if bevy.chunks.is_none() {
+                    let bevy_len = match &bevy.backing {
+                        BevyBacking::DirectFile { len, .. } => *len,
+                        BevyBacking::ZipDeflated { member } => member.uncompressed_size,
+                    };
+                    ensure!(
+                        bevy_len == expected_full_bevy_bytes,
+                        "AFF4 流 {stream_urn} 非末尾无索引 Stored bevy #{i} 长度 ({bevy_len:#x}) 与 chunksInSegment*chunkSize ({expected_full_bevy_bytes:#x}) 不一致"
+                    );
+                }
             } else {
                 ensure!(
                     count >= 1 && count <= chunks_per_segment,
@@ -1714,6 +1783,10 @@ fn load_image_stream(
                 .checked_mul(chunk_size)
                 .context("AFF4 推导流大小溢出")?
         };
+        ensure!(
+            inferred_size > 0 && inferred_size <= MAX_MAP_LOGICAL_END,
+            "AFF4 流 {stream_urn} 推导逻辑大小 ({inferred_size:#x}) 无效或超过上限 ({MAX_MAP_LOGICAL_END:#x})"
+        );
         let idx = streams.len();
         streams.push(ImageStream {
             uri: stream_urn.to_owned(),
@@ -1769,6 +1842,7 @@ fn parse_bevy(
     codec: CompressionCodec,
     chunk_size: u64,
     expected_chunks: Option<usize>,
+    expected_bytes: Option<u64>,
     job: &Job,
 ) -> Result<Bevy> {
     let id_label = radix.format_id(bevy_id);
@@ -1803,9 +1877,24 @@ fn parse_bevy(
             codec == CompressionCodec::Stored,
             "AFF4 压缩流 {stream_urn} bevy #{id_label} 缺少 .index 块索引"
         );
-        let chunk_count =
-            expected_chunks.unwrap_or(usize::try_from(bevy_len.div_ceil(chunk_size))?);
+        ensure!(
+            bevy_len > 0,
+            "AFF4 Stored bevy #{id_label} 数据为空 (0 字节)"
+        );
+        let chunk_count = match expected_chunks {
+            Some(exp) => exp,
+            None => usize::try_from(bevy_len.div_ceil(chunk_size))?,
+        };
         ensure!(chunk_count > 0, "AFF4 Stored bevy #{id_label} 为空");
+        if let Some(exp_bytes) = expected_bytes {
+            let max_padded = (chunk_count as u64)
+                .checked_mul(chunk_size)
+                .context("AFF4 Stored bevy 预期字节数溢出")?;
+            ensure!(
+                bevy_len >= exp_bytes && bevy_len <= max_padded,
+                "AFF4 无索引 Stored bevy #{id_label} 实际长度 ({bevy_len:#x}) 与预期字节数 ({exp_bytes:#x}..={max_padded:#x}) 不一致"
+            );
+        }
         return Ok(Bevy {
             backing,
             chunks: None,

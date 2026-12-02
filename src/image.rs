@@ -37,8 +37,8 @@ pub struct Image {
     rsds: std::sync::OnceLock<Vec<u64>>,
     /// Completed physical scans keyed by needle; the image is read-only.
     scans: std::sync::Mutex<crate::resources::Lru<Vec<u8>, std::sync::Arc<[u64]>>>,
-    /// Diagnostics recorded when fault-tolerant physical scans skip corrupt pages/chunks.
-    scan_diagnostics: std::sync::Mutex<Vec<String>>,
+    /// Fault count, bounded samples, and circuit-breaker state for physical scans.
+    scan_faults: std::sync::Mutex<ScanFaultState>,
     /// Whole 4 KiB pages behind small physical reads (fields, page-table entries).
     physical: std::sync::Mutex<PhysicalPages>,
     pub segments: Vec<Segment>,
@@ -53,6 +53,19 @@ pub struct Image {
 }
 
 const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+const MAX_SCAN_DIAGNOSTIC_SAMPLES: usize = 256;
+const MAX_SCAN_FAULTS_TOTAL_LOSS: u64 = 1024;
+const MAX_SCAN_FAULTS_PER_PASS: u64 = 4096;
+
+#[derive(Default)]
+struct ScanFaultState {
+    /// Highest number of corrupt/unreadable units skipped in a single scan pass.
+    skipped_units: u64,
+    /// Up to `MAX_SCAN_DIAGNOSTIC_SAMPLES` distinct unit-level diagnostic messages.
+    samples: Vec<String>,
+    /// Set when a scan aborted early due to total-loss or fault-limit circuit breaker.
+    aborted_reason: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compression {
@@ -922,15 +935,10 @@ impl Image {
         let mut physical = Vec::new();
         if image.is_compressed_container() {
             physical = image.scan(b"Linux version ", job)?;
-            let scan_diags = image.scan_diagnostics();
-            if !scan_diags.is_empty()
+            if let Some(warning) = image.scan_fault_warning_note()
                 && let Some(meta) = image.vm_metadata.as_mut()
             {
-                meta.notes.push(format!(
-                    "WARNING: 物理扫描跳过 {} 处损坏/不可读区段（首项：{}）",
-                    scan_diags.len(),
-                    scan_diags.first().map_or("", String::as_str)
-                ));
+                meta.notes.push(warning);
             }
         } else {
             let _ = image
@@ -1004,22 +1012,24 @@ impl Image {
             .iter()
             .map(|(isf, root, base)| (isf.clone(), (*root, *base)))
             .collect();
-        crate::store::atomic_write(
-            &identification,
-            &serde_json::to_vec(&Identification {
-                source_stamp,
-                prepared: prepared.canonicalize()?,
-                prepared_stamp: image.stamp()?,
-                banners: found.clone(),
-                digest: image.digest.clone(),
-                windows,
-                windows_roots,
-                digest_reusable: settled(&resolved_source)
-                    && companion.as_deref().is_none_or(settled),
-                sample: content_sample(&image.file)?,
-            })?,
-        )?;
-        image.identification = Some((identification, image.digest.clone()));
+        if !image.has_scan_faults() {
+            crate::store::atomic_write(
+                &identification,
+                &serde_json::to_vec(&Identification {
+                    source_stamp,
+                    prepared: prepared.canonicalize()?,
+                    prepared_stamp: image.stamp()?,
+                    banners: found.clone(),
+                    digest: image.digest.clone(),
+                    windows,
+                    windows_roots,
+                    digest_reusable: settled(&resolved_source)
+                        && companion.as_deref().is_none_or(settled),
+                    sample: content_sample(&image.file)?,
+                })?,
+            )?;
+            image.identification = Some((identification, image.digest.clone()));
+        }
         let _ = image.banners.set(found);
         job.report(format!(
             "镜像校验完成：SHA256 {}… · {count} 个内核候选 · {:.3}s（待符号／页表验证）",
@@ -1158,7 +1168,7 @@ impl Image {
             scans: std::sync::Mutex::new(crate::resources::Lru::new(
                 crate::resources::Limits::default().scan_cache_bytes,
             )),
-            scan_diagnostics: std::sync::Mutex::new(Vec::new()),
+            scan_faults: std::sync::Mutex::new(ScanFaultState::default()),
             physical: std::sync::Mutex::new(PhysicalPages::default()),
             segments,
             digest,
@@ -1299,7 +1309,9 @@ impl Image {
             let found = crate::windows_symbols::identify(self, job)?;
             let records = found.iter().map(|c| (c.offset, c.pdb.clone())).collect();
             let _ = self.windows.set(found);
-            self.remember(|value| value.windows = Some(records));
+            if !self.has_scan_faults() {
+                self.remember(|value| value.windows = Some(records));
+            }
         }
         Ok(self.windows.get().context("Windows 识别未完成")?)
     }
@@ -1325,8 +1337,12 @@ impl Image {
         });
     }
     /// Best-effort update of this image's identification manifest. It only
-    /// applies while the manifest still describes the same verified content.
+    /// applies while the manifest still describes the same verified content
+    /// and physical scans have not skipped corrupt units.
     fn remember(&self, update: impl FnOnce(&mut Identification)) {
+        if self.has_scan_faults() {
+            return;
+        }
         let Some((path, digest)) = &self.identification else {
             return;
         };
@@ -1375,8 +1391,13 @@ impl Image {
                     let step = usize::try_from(unit_end - cur)?;
                     let prev_len = bytes.len();
                     bytes.resize(prev_len + step, 0);
-                    if self.read(cur, bytes.at_mut(prev_len..)?).is_err() {
+                    if let Err(err) = self.read(cur, bytes.at_mut(prev_len..)?) {
                         bytes.truncate(prev_len);
+                        self.record_read_fault(|| {
+                            format!(
+                                "读取 banner 时遇到损坏或不可读物理区段 {cur:#x}..{unit_end:#x}: {err:#}"
+                            )
+                        });
                         break;
                     }
                     if bytes.at(prev_len..)?.contains(&0) {
@@ -1430,19 +1451,129 @@ impl Image {
             || self.kdump.is_some()
             || self.aff4.is_some()
     }
+    /// Total corrupt/unreadable units skipped during the most complete physical scan pass.
+    pub fn scan_skipped_units(&self) -> u64 {
+        self.scan_faults
+            .lock()
+            .map(|s| s.skipped_units)
+            .unwrap_or(0)
+    }
+    /// Whether any fault-tolerant physical scan or banner read encountered corrupt units.
+    pub fn has_scan_faults(&self) -> bool {
+        self.scan_faults
+            .lock()
+            .map(|s| s.skipped_units > 0 || !s.samples.is_empty() || s.aborted_reason.is_some())
+            .unwrap_or(false)
+    }
     /// Diagnostics collected when physical scans skip corrupt compressed pages/chunks.
     pub fn scan_diagnostics(&self) -> Vec<String> {
-        self.scan_diagnostics
-            .lock()
-            .map(|d| d.clone())
-            .unwrap_or_default()
+        let Ok(state) = self.scan_faults.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(reason) = &state.aborted_reason {
+            out.push(reason.clone());
+        }
+        if state.skipped_units > state.samples.len() as u64 {
+            out.push(format!(
+                "物理扫描共跳过 {} 处损坏/不可读区段（仅保留前 {} 条明细样本）",
+                state.skipped_units,
+                state.samples.len()
+            ));
+        }
+        out.extend(state.samples.iter().cloned());
+        out
     }
-    fn record_scan_diagnostic(&self, message: &str) {
-        if let Ok(mut diags) = self.scan_diagnostics.lock()
-            && diags.len() < 256
-            && !diags.iter().any(|existing| existing == message)
+    fn scan_fault_warning_note(&self) -> Option<String> {
+        let state = self.scan_faults.lock().ok()?;
+        if state.skipped_units == 0 && state.samples.is_empty() && state.aborted_reason.is_none() {
+            return None;
+        }
+        let count = state.skipped_units.max(state.samples.len() as u64);
+        let first = state.samples.first().map_or("", String::as_str);
+        match &state.aborted_reason {
+            Some(reason) => Some(format!(
+                "WARNING: 物理扫描跳过 {count} 处损坏/不可读区段并提前熔断（{reason}；首项：{first}）"
+            )),
+            None => Some(format!(
+                "WARNING: 物理扫描跳过 {count} 处损坏/不可读区段（首项：{first}）"
+            )),
+        }
+    }
+    fn record_scan_fault(&self, pass_skipped: u64, make_message: impl FnOnce() -> String) {
+        if let Ok(mut state) = self.scan_faults.lock() {
+            if pass_skipped > state.skipped_units {
+                state.skipped_units = pass_skipped;
+            }
+            if state.samples.len() < MAX_SCAN_DIAGNOSTIC_SAMPLES {
+                let message = make_message();
+                if !state.samples.iter().any(|existing| existing == &message) {
+                    state.samples.push(message);
+                }
+            }
+        }
+    }
+    fn record_scan_abort(&self, pass_skipped: u64, reason: String) {
+        if let Ok(mut state) = self.scan_faults.lock() {
+            if pass_skipped > state.skipped_units {
+                state.skipped_units = pass_skipped;
+            }
+            if state.aborted_reason.is_none() {
+                state.aborted_reason = Some(reason);
+            }
+        }
+    }
+    fn record_read_fault(&self, make_message: impl FnOnce() -> String) {
+        if let Ok(mut state) = self.scan_faults.lock() {
+            if state.skipped_units == 0 {
+                state.skipped_units = 1;
+            }
+            if state.samples.len() < MAX_SCAN_DIAGNOSTIC_SAMPLES {
+                let message = make_message();
+                if !state.samples.iter().any(|existing| existing == &message) {
+                    state.samples.push(message);
+                }
+            }
+        }
+    }
+    /// Collect container-level incompleteness and physical scan fault diagnostics
+    /// (incomplete kdump unwritten pages, AFF4 unreadable ranges, and skipped
+    /// corrupt compressed pages/chunks).
+    pub fn container_diagnostics(&self) -> Vec<String> {
+        let mut diags = Vec::new();
+        if let Some(kdump) = &self.kdump
+            && kdump.info.incomplete
+            && kdump.info.unwritten_pages > 0
         {
-            diags.push(message.to_owned());
+            diags.push(format!(
+                "Linux kdump 为不完整转储（DUMP_DH_COMPRESSED_INCOMPLETE）：跳过 {} 个未写入物理页，分析结果仅覆盖已落盘页面",
+                kdump.info.unwritten_pages
+            ));
+        }
+        if let Some(aff4) = &self.aff4
+            && aff4.info.unreadable_ranges > 0
+        {
+            diags.push(format!(
+                "AFF4 容器包含 {} 处不可读物理内存区段（aff4:UnknownData/UnreadableData），分析结果不完整",
+                aff4.info.unreadable_ranges
+            ));
+        }
+        diags.extend(self.scan_diagnostics());
+        diags
+    }
+    /// Propagate container-level incompleteness and fault-tolerant physical scan
+    /// diagnostics into an analysis `Results`, marking it partial (`complete = false`)
+    /// so partial/corrupt outcomes never pollute the complete result cache.
+    pub fn apply_container_diagnostics(&self, result: &mut crate::store::Results) {
+        let extra = self.container_diagnostics();
+        if extra.is_empty() {
+            return;
+        }
+        result.complete = false;
+        for msg in extra {
+            if !result.diagnostics.iter().any(|existing| existing == &msg) {
+                result.diagnostics.push(msg);
+            }
         }
     }
     fn zero_run_end(&self, address: u64, limit: u64) -> Option<u64> {
@@ -1525,6 +1656,8 @@ impl Image {
         let mut tail = Vec::new();
         let mut previous_end = None;
         let mut had_faults = false;
+        let mut pass_skipped = 0u64;
+        let mut pass_ok_units = 0u64;
 
         let feed_zero_skip =
             |tail: &mut Vec<u8>, cursor: u64, found: &mut [Vec<u64>]| -> Result<()> {
@@ -1543,7 +1676,7 @@ impl Image {
                 Ok(())
             };
 
-        for s in &self.segments {
+        'scan_segments: for s in &self.segments {
             if previous_end != Some(s.start) {
                 tail.clear();
             }
@@ -1564,6 +1697,7 @@ impl Image {
                 tail.resize(overlap + n, 0);
                 match self.read(position, tail.at_mut(overlap..)?) {
                     Ok(()) => {
+                        pass_ok_units = pass_ok_units.saturating_add(1);
                         for (finder, hits) in finders.iter().zip(&mut found) {
                             for index in finder.find_iter(&tail) {
                                 hits.push(position - overlap as u64 + index as u64);
@@ -1597,6 +1731,7 @@ impl Image {
                             tail.resize(ov + unit_len, 0);
                             match self.read(cursor, tail.at_mut(ov..)?) {
                                 Ok(()) => {
+                                    pass_ok_units = pass_ok_units.saturating_add(1);
                                     for (finder, hits) in finders.iter().zip(&mut found) {
                                         for index in finder.find_iter(&tail) {
                                             hits.push(cursor - ov as u64 + index as u64);
@@ -1607,12 +1742,36 @@ impl Image {
                                 }
                                 Err(unit_err) => {
                                     had_faults = true;
+                                    pass_skipped = pass_skipped.saturating_add(1);
                                     tail.clear();
-                                    let msg = format!(
-                                        "跳过损坏或不可读物理区段 {cursor:#x}..{unit_end:#x}: {unit_err:#}"
-                                    );
-                                    self.record_scan_diagnostic(&msg);
-                                    job.report(msg);
+                                    self.record_scan_fault(pass_skipped, || {
+                                        format!(
+                                            "跳过损坏或不可读物理区段 {cursor:#x}..{unit_end:#x}: {unit_err:#}"
+                                        )
+                                    });
+                                    if pass_skipped <= 3 || pass_skipped.is_multiple_of(64) {
+                                        job.report(format!(
+                                            "物理扫描已跳过 {pass_skipped} 处损坏/不可读区段（最新：{cursor:#x}..{unit_end:#x}）"
+                                        ));
+                                    }
+                                    if pass_ok_units == 0
+                                        && pass_skipped >= MAX_SCAN_FAULTS_TOTAL_LOSS
+                                    {
+                                        let reason = format!(
+                                            "物理扫描触发全损熔断：连续 {pass_skipped} 处物理区段均不可读（已读有效区段为 0），提前终止扫描"
+                                        );
+                                        self.record_scan_abort(pass_skipped, reason.clone());
+                                        job.report(reason);
+                                        break 'scan_segments;
+                                    }
+                                    if pass_skipped >= MAX_SCAN_FAULTS_PER_PASS {
+                                        let reason = format!(
+                                            "物理扫描触发损坏上限熔断：已跳过 {pass_skipped} 处损坏/不可读区段（上限 {MAX_SCAN_FAULTS_PER_PASS}），提前终止剩余区段扫描"
+                                        );
+                                        self.record_scan_abort(pass_skipped, reason.clone());
+                                        job.report(reason);
+                                        break 'scan_segments;
+                                    }
                                 }
                             }
                             cursor = unit_end;
