@@ -128,7 +128,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "synthetic",
@@ -234,7 +235,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -424,7 +426,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "synthetic",
@@ -530,7 +533,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": []
@@ -657,7 +661,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "synthetic",
@@ -763,7 +768,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -971,7 +977,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [],
@@ -1097,7 +1104,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -1269,7 +1277,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -1442,7 +1451,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -1587,7 +1597,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -1761,7 +1772,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -1935,7 +1947,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [],
@@ -2063,7 +2076,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "real",
@@ -2169,7 +2183,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -2372,7 +2387,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "synthetic",
@@ -2478,7 +2494,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": []
@@ -2604,7 +2621,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "synthetic",
@@ -2710,7 +2728,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": []
@@ -2849,7 +2868,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         },
         "x64": {
           "windows.callbacks": "real",
@@ -2955,7 +2975,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [
@@ -3214,7 +3235,8 @@
           "windows.truecrypt.passphrase": "synthetic",
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
-          "windows.yarascan": "synthetic"
+          "windows.yarascan": "synthetic",
+          "windows.findevil": "synthetic"
         }
       },
       "evidence": [

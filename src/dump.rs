@@ -47,12 +47,54 @@ impl Mode {
     }
 }
 pub const MAX_DUMP_BYTES: u64 = 256 * 1024 * 1024;
-#[derive(Clone, Debug)]
+
+/// Optional PE reconstruction layout for Windows PE/DLL/module dumps (`pe` / `dll` / `module`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeLayout {
+    /// Keep original in-memory PE PointerToRawData/SizeOfRawData (legacy default).
+    #[default]
+    Raw,
+    /// Realign PE sections 1:1 with virtual layout (FileAlignment = SectionAlignment, PointerToRawData = VirtualAddress).
+    Realign,
+    /// Unmap PE sections compactly onto FileAlignment and rewrite PointerToRawData/SizeOfRawData.
+    Unmap,
+}
+
+impl PeLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Realign => "realign",
+            Self::Unmap => "unmap",
+        }
+    }
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Raw => Self::Realign,
+            Self::Realign => Self::Unmap,
+            Self::Unmap => Self::Raw,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct DumpOptions {
     pub pid: u32,
     pub directory: PathBuf,
     pub start: Option<u64>,
     pub end: Option<u64>,
+    pub pe_layout: PeLayout,
 }
 pub fn parse_address(text: &str) -> Result<u64, String> {
     let text = text.trim();
@@ -66,6 +108,14 @@ pub fn parse_address(text: &str) -> Result<u64, String> {
 impl DumpOptions {
     pub fn validate(&self, plugin: Plugin) -> Result<()> {
         ensure!(plugin.accepts_dump(), "非 Dump 插件");
+        ensure!(
+            self.pe_layout == PeLayout::Raw
+                || matches!(
+                    plugin,
+                    Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                ),
+            "pe_layout (realign/unmap) 仅用于 Windows PE/DLL/模块转储"
+        );
         if matches!(
             plugin,
             Plugin::Lsmod
@@ -553,6 +603,7 @@ mod tests {
             directory: "exports".into(),
             start: None,
             end: None,
+            pe_layout: PeLayout::Raw,
         };
         assert!(opts.validate(Plugin::Procdump).is_err());
         opts.pid = 12;
@@ -583,6 +634,24 @@ mod tests {
         assert!(opts.validate(Plugin::WinDlldump).is_ok());
         opts.pid = 0;
         assert!(opts.validate(Plugin::WinDlldump).is_err());
+
+        // pe_layout realign/unmap are only accepted for Windows PE/DLL/module dumps.
+        for layout in [PeLayout::Realign, PeLayout::Unmap] {
+            let mut pe_opts = DumpOptions {
+                pid: 12,
+                directory: "exports".into(),
+                start: None,
+                end: None,
+                pe_layout: layout,
+            };
+            assert!(pe_opts.validate(Plugin::WinPedump).is_ok());
+            assert!(pe_opts.validate(Plugin::WinDlldump).is_ok());
+            assert!(pe_opts.validate(Plugin::Procdump).is_err());
+            assert!(pe_opts.validate(Plugin::WinVaddump).is_err());
+            assert!(pe_opts.validate(Plugin::Lsmod).is_err());
+            pe_opts.pid = 0;
+            assert!(pe_opts.validate(Plugin::WinModdump).is_ok());
+        }
     }
     #[test]
     fn parameters_fail_before_image_access() {

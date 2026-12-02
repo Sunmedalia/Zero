@@ -845,19 +845,22 @@ pub(super) fn analyze(
                     .collect(),
             };
             let mut total = 0;
+            let mut pe_manifests = Vec::new();
             for (start, end) in regions {
                 job.check()?;
-                let written = (|| -> Result<Vec<String>> {
+                let written = (|| -> Result<super::dump::PeDumpWrite> {
                     let mut file = tempfile::NamedTempFile::new_in(&opts.directory)?;
                     let mut hash = sha2::Sha256::new();
-                    let size = if pe_dump {
-                        super::dump::reconstruct_pe(
+                    let (size, pe_report) = if pe_dump {
+                        let report = super::dump::reconstruct_pe_with_layout(
                             &mut |address, bytes| image.read(address, bytes),
                             start,
+                            opts.pe_layout,
                             &mut file,
                             &mut hash,
                             job,
-                        )?
+                        )?;
+                        (report.size, Some(report))
                     } else {
                         ensure!(
                             end - start <= crate::dump::MAX_DUMP_BYTES,
@@ -871,7 +874,7 @@ pub(super) fn analyze(
                             &mut hash,
                             job,
                         )?;
-                        end - start
+                        (end - start, None)
                     };
                     ensure!(
                         total + size <= crate::dump::MAX_DUMP_BYTES,
@@ -887,24 +890,47 @@ pub(super) fn analyze(
                     ));
                     super::dump::publish_noclobber(file, &target)?;
                     total += size;
-                    Ok(vec![
-                        pid.to_string(),
-                        name.into(),
-                        hex(start),
-                        hex(end),
-                        size.to_string(),
-                        digest,
-                        target.display().to_string(),
-                    ])
+                    let file_str = target.display().to_string();
+                    let manifest = pe_report.map(|rep| (file_str.clone(), digest.clone(), rep));
+                    Ok((
+                        vec![
+                            pid.to_string(),
+                            name.into(),
+                            hex(start),
+                            hex(end),
+                            size.to_string(),
+                            digest,
+                            file_str,
+                        ],
+                        manifest,
+                    ))
                 })();
                 match written {
-                    Ok(row) => result.rows.push(row),
+                    Ok((row, manifest)) => {
+                        if let Some((file, sha256, report)) = manifest {
+                            super::dump::record_pe_manifest(
+                                &mut result,
+                                &format!("minidump PE {start:#x}"),
+                                &file,
+                                &sha256,
+                                &report,
+                                &mut pe_manifests,
+                            );
+                        }
+                        result.rows.push(row);
+                    }
                     Err(e) => Windows::issue(
                         &mut result,
                         format!("minidump range {start:#x}..{end:#x}"),
                         e,
                     ),
                 }
+            }
+            if pe_dump {
+                *result.kernel_identity.key_mut("pe_reconstruction")? = serde_json::json!({
+                    "layout": opts.pe_layout.as_str(),
+                    "files": pe_manifests,
+                });
             }
         }
         _ => bail!("此 minidump 未提供 {} 所需的内核/PEB 数据", plugin.name()),

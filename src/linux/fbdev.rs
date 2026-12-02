@@ -367,6 +367,7 @@ mod tests {
             directory: dir.path().into(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let result = linux.fbdev(Some(&options), &job).unwrap();
         assert!(result.complete, "{:?}", result.diagnostics);
@@ -408,6 +409,7 @@ mod tests {
             directory: dir.path().into(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let job = Job::default();
         let result = linux.fbdev(Some(&options), &job).unwrap();
@@ -498,6 +500,7 @@ mod tests {
                         directory: dir.clone(),
                         start: None,
                         end: None,
+                        ..Default::default()
                     }),
                     &Job::default(),
                 )

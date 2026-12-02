@@ -1336,6 +1336,7 @@ fn targeted_dump_matches_process_bytes_hash_and_manifest() -> Result<()> {
         directory: dir.path().canonicalize()?.join("nested/output"),
         start: Some(0x4ffc),
         end: Some(0x5004),
+        ..Default::default()
     };
     let result = engine.run_dump(Plugin::Memdump, &options, &Job::default())?;
     assert!(result.complete, "{:?}", result.diagnostics);
@@ -1396,6 +1397,7 @@ fn failed_dump_keeps_no_partial_binary_and_cancel_stops_writes() -> Result<()> {
         directory: dir.path().canonicalize()?.join("failed"),
         start: Some(0x5ffc),
         end: Some(0x6004),
+        ..Default::default()
     };
     let result = engine.run_dump(Plugin::Memdump, &options, &Job::default())?;
     assert!(!result.complete);
@@ -1428,6 +1430,7 @@ fn cancellation_during_dump_does_not_commit_evidence() -> Result<()> {
         directory: dir.path().canonicalize()?.join("cancel"),
         start: Some(0x4000),
         end: Some(0x6000),
+        ..Default::default()
     };
     let flag = Arc::new(AtomicBool::new(false));
     let report_flag = flag.clone();
@@ -3331,5 +3334,84 @@ fn kernel_module_cli_and_mcp_validate_selectors_before_image_access() -> Result<
     }
     assert!(!dir.path().join("manifest.json").exists());
     assert!(!dir.path().join("evidence").exists());
+    Ok(())
+}
+
+#[test]
+fn pe_layout_cli_and_mcp_validate_mode_and_expose_findevil_in_catalog() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "dump",
+            "--image",
+            "absent.raw",
+            "--mode",
+            "process",
+            "--pid",
+            "1",
+            "--pe-layout",
+            "realign",
+            "--dump-dir",
+            "evidence",
+            "--output",
+            "manifest.json",
+        ])
+        .output()?;
+    assert!(!cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli.stderr).contains("pe_layout"),
+        "stderr={}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        mcp_call(2, "zero_plugins", json!({})),
+        mcp_call(
+            3,
+            "zero_dump",
+            json!({
+                "image":"absent.raw",
+                "mode":"process",
+                "pid":1,
+                "pe_layout":"unmap",
+                "dump_dir":"evidence",
+                "output":"manifest.json",
+                "offline":true
+            }),
+        ),
+    ];
+    let input = requests
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<String>();
+    let replies = mcp_exchange(dir.path(), &input)?;
+    let tool = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "zero_dump")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["pe_layout"]["enum"],
+        json!(["raw", "realign", "unmap"])
+    );
+    let plugins = replies[1]["result"]["structuredContent"]["plugins"]
+        .as_array()
+        .unwrap();
+    let findevil = plugins
+        .iter()
+        .find(|p| p["name"] == "windows.findevil")
+        .expect("windows.findevil missing from zero_plugins");
+    assert_eq!(findevil["os"], "windows");
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert!(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pe_layout")
+    );
     Ok(())
 }

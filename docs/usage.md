@@ -316,12 +316,23 @@ zero dump --image images/WinDump/WinDump.mem --symbols symbols/nt.json.xz \
   --mode dll --pid 7688 --dump-dir exports/dll
 zero dump --image images/WinDump/WinDump.mem --symbols symbols/nt.json.xz \
   --mode module --dump-dir exports/modules
+# Windows：按节表重映射/反映射重建 PE，方便 IDA / Ghidra 直接逆向分析
+zero dump --image images/WinDump/WinDump.mem --symbols symbols/nt.json.xz \
+  --mode pe --pid 7688 --pe-layout realign --dump-dir exports/pe-realign --output pe-realign.json
+zero dump --image images/WinDump/WinDump.mem --symbols symbols/nt.json.xz \
+  --mode dll --pid 7688 --pe-layout unmap --dump-dir exports/dll-unmap --output dll-unmap.json
 # Windows：提取进程打开与映射文件的驻留缓存内容
 zero dump --image images/WinDump/WinDump.mem --symbols symbols/nt.json.xz \
   --mode files --pid 7688 --dump-dir exports/files
 ```
 
-推荐使用 `dump --mode`；Linux 为 `process|range|elf|kernel-module`，Windows 为 `process|range|pe|vad|dll|module|files`。原 `analyze --plugin procdump|memdump|elfdump` 调用保持兼容。
+推荐使用 `dump --mode`；Linux 为 `process|range|elf|kernel-module`，Windows 为 `process|range|pe|vad|dll|module|files`。Windows PE/DLL/模块转储（`--mode pe|dll|module` 或 `analyze --plugin windows.pedump|windows.dlldump|windows.moddump`）另支持 `--pe-layout <raw|realign|unmap>`（TUI 转储弹窗中按 `F5` 循环切换）：
+
+- `raw`（默认）：兼容既有转储布局，按原始 `PointerToRawData` 写回；
+- `realign`：1:1 虚拟布局重映射，按虚拟节表修正 `PointerToRawData = VirtualAddress`、`SizeOfRawData`（扩展至 `VirtualSize` 对齐页边界）、`FileAlignment = SectionAlignment`、`SizeOfHeaders`、`ImageBase` 并将 `CheckSum` 归零，直接满足 IDA/Ghidra 静态加载；
+- `unmap`：按 `FileAlignment = 0x200` 紧凑重排各节并按虚拟节大小保留脱壳/内存中展开的代码与数据，同步修正 PE 节表与可选头字段。
+
+`realign`/`unmap` 遇到未驻留或换出页时按 4 KiB 页粒度补零，并将精确补零虚拟/文件偏移范围、节表映射、模式与产物 SHA256 记录在结果元数据 `kernel_identity.pe_reconstruction` 中，同时标记 `complete=false` 保留缺页诊断（不进入成功缓存）。原 `analyze --plugin procdump|memdump|elfdump` 调用保持兼容。
 
 `linux.pagecache.inode_pages` 和 `linux.pagecache.recover_fs` 的 `--dump-dir` 需要支持硬链接。恢复目录和导出根目录应位于同一个文件系统，以便原子发布文件并保留已有证据。
 
@@ -1284,3 +1295,39 @@ DriverIrp／DriverModule 的驱动候选与参考共享池约束恢复；DriverS
 有八个可读字节，即使是 x86 指针。值为零或严格大于内核门槛才保留。
 不可读的雕刻候选会被拒绝并计入覆盖元数据；名称和处理函数的缺页诊断
 仍独立保留。
+
+### 深度恶意内存检测与降噪关联（FindEvil / PE-sieve / Moneta 风格）
+
+`windows.findevil`（别名 `windows.pe_sieve`）融合 PE-sieve 风格的内存映像结构比对与 Moneta 风格的良性模式降噪分级，对用户态进程与模块进行多维结构异常线索检测，支持 `--pid` 与 `--pids` 过滤：
+
+```sh
+zero --offline analyze --image memory.raw --symbols symbols/ntkrnlmp.json \
+  --plugin windows.findevil --output findevil.json
+zero --offline analyze --image memory.raw --symbols symbols/ntkrnlmp.json \
+  --plugin windows.findevil --pids 1040,2440 --output findevil-target.json
+```
+
+输出 11 列：`PID`、`Process`、`Anomaly`、`Priority`、`Address`、`Size`、`Protection`、`Module`、`Evidence`、`NoiseReason`、`Coverage`。结构化异常类别涵盖：
+
+- `HOLLOWED`：主映像 `PEB.ImageBaseAddress` 与 `EPROCESS.SectionBaseAddress` 失配，或主映像位于私有无文件映射 VAD；
+- `PE_HDR_MOD`：PE 头抹除/篡改（如清零 MZ 头、入口点落出所有节或指向非可执行节、节表出现 `RWX` 可写可执行节）；
+- `MOD_STOMPING`：文件映射模块出现 `RWX`/`WRITE` 执行权限改写、或内存 PE `SizeOfImage` 与 PEB LDR 记录失配；
+- `PEB_UNLINKED`：VAD 存在文件映射模块但 PEB 三链表（`InLoad`/`InMem`/`InInit`）完整遍历后仍缺失（仅在对应 PEB 链表完整时输出，缺页不误报）；
+- `IMPLANTED_PE` / `SHELLCODE` / `PRIVATE_EXEC` / `UNBACKED_CODE`：私有可执行区域内嵌 PE 映像、典型 shellcode 字节序特征、无文件映射私有可执行页或执行态无文件支撑代码；
+- `IAT_HOOK` / `INLINE_HOOK` / `ETW_PATCH`：已解析 IAT 指向非所属模块或私有内存（自动过滤已知 `kernel32 -> kernelbase` / `api-ms-win-*` 系统转发并计入统计）、关键导出函数入口跳转/补丁（区分模块内 trampoline 与跨模块/私密内存跳转；识别 `EtwEventWrite`/`AmsiScanBuffer` 等安全函数 `ret`/`xor eax,eax; ret` 补丁）；
+- `SUSPICIOUS_THREAD`：活动线程入口落在私有可执行或无文件支撑 VAD 中。
+
+每条记录携带结构化优先级（`high` / `medium` / `low` / `info`）与 `NoiseReason`：识别到 CLR/.NET JIT、浏览器/脚本引擎 JIT、CFG/全零保留页、常规 `.mui`/`.nls` 资源映射、系统转发/Shim 验证器或模块内 trampoline 时会显式降级并标注原因，同时完整保留证据行供人工复核（从不静默丢弃；对 `IMPLANTED_PE`、`ETW_PATCH`、`HOLLOWED` 等高危结构线索不做 JIT 降级）。所有输出均为**待复核线索**而非自动化恶意判定；遇到缺页、无法翻译的头部/VAD 或上限截断时会标记 `complete=false` 并记录 `kernel_identity.findevil` 覆盖边界，绝不以残缺视图证明无异常。
+
+跨插件关联命令 `zero triage`（一键应急初筛）与 `zero dossier --pid <PID>`（进程全景档案）同步集成了 MemProcFS FindEvil 风格的跨插件多维风险聚合与 Moneta 降噪：
+
+```sh
+zero --offline triage --image memory.raw --symbols symbols/ntkrnlmp.json \
+  --playbook windows-quick --output triage.json
+zero --offline dossier --image memory.raw --symbols symbols/ntkrnlmp.json \
+  --pid 2440 --output dossier-2440.json
+```
+
+- 按进程实体与模块实体（`module_entities`）双维度汇总来自 `windows.findevil`、`windows.malfind`、`windows.hollowprocesses`、`windows.suspicious_threads`、`windows.pebmasquerade`、`windows.processghosting`、`windows.etwpatch`、`windows.ldrmodules`、`windows.psxview`、`windows.orphan_kernel_threads`、`windows.netscan` 等多插件信号；
+- 区分风险维度（`hollowing`、`injection`、`hooking`、`tampering`、`masquerade`、`thread`、`hidden_process`、`ghosting`、`network`、`kernel`、`coverage`），跨维度与跨插件相互印证加权排序，对单插件同类噪声做边际递减；
+- 保留每条线索的来源插件、地址锚点、模块路径、`priority`、`noise_reason` 与 `source_complete` 覆盖状态，且区分 `InInitOrder` 正常缺失主程序、已退出进程残留及常规环回网络端点。

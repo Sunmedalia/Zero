@@ -267,6 +267,7 @@ fn minidump_virtual_mapping_capabilities_and_atomic_range() {
         directory: out.path().join("dump"),
         start: Some(0x123000),
         end: Some(0x124000),
+        ..Default::default()
     };
     let r = analyze(
         &img,

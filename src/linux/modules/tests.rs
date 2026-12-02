@@ -356,6 +356,7 @@ fn lsmod_export_failure_preserves_rows_and_cancellation() {
         start: None,
         end: None,
         directory: directory.path().into(),
+        ..Default::default()
     };
     options.validate(Plugin::Lsmod).unwrap();
     let result = linux.lsmod_with_dump(&options, &Job::default()).unwrap();

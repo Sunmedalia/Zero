@@ -158,6 +158,7 @@ fn options(directory: &Path) -> DumpOptions {
         start: Some(0x30000),
         end: None,
         directory: directory.into(),
+        ..Default::default()
     }
 }
 #[test]

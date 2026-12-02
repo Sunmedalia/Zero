@@ -94,6 +94,9 @@ catalog! {
     WinSuspiciousThreads, "windows.suspicious_threads", "suspicious_threads", Integrity,
         "检查活动线程起点所在的 VAD",
         ["PID", "Name", "TID", "Context", "Address", "Protection", "Path", "Reason"], [0, 0, 0, 0, 0, 0, 0, 0];
+    WinFindEvil, "windows.findevil", "findevil", Integrity,
+        "PE-sieve/Moneta 风格多维内存映像异常检测与降噪分级线索",
+        ["PID", "Process", "Anomaly", "Priority", "Address", "Size", "Protection", "Module", "Evidence", "NoiseReason", "Coverage"], [8, 16, 16, 8, 18, 12, 22, 0, 0, 0, 10];
     CheckExec, "linux.check_exec", "check_exec", Integrity,
         "检查 Linux 主程序代码映射与可执行文件",
         ["PID", "Name", "Start", "End", "Permissions", "Path", "Reason"], [0, 0, 0, 0, 0, 0, 0];

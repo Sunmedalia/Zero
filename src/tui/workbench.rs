@@ -115,6 +115,11 @@ impl App {
                 && pid.is_some()
                 && (plugin_name.contains("maps")
                     || plugin_name.contains("malfind")
+                    || plugin_name.contains("findevil")
+                    || plugin_name.contains("hollow")
+                    || plugin_name.contains("ldrmodules")
+                    || plugin_name.contains("suspicious_threads")
+                    || plugin_name.contains("etwpatch")
                     || plugin_name.contains("vad")
                     || plugin_name.contains("dll")
                     || plugin_name.contains("elfs"));
@@ -134,7 +139,7 @@ impl App {
             };
             let initial_tab = if suggested_struct.is_some() {
                 InspectorTab::Struct
-            } else if plugin_name.contains("malfind") {
+            } else if plugin_name.contains("malfind") || plugin_name.contains("findevil") {
                 InspectorTab::Disasm
             } else {
                 InspectorTab::Hex

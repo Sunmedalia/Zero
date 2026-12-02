@@ -1,7 +1,97 @@
 use super::memory::protection;
 use super::*;
+use crate::bytes::{le_u16, le_u32, le_u64};
+use crate::dump::PeLayout;
 use sha2::{Digest, Sha256};
 use std::io::Write;
+
+const MAX_ZERO_FILL_RANGES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct ZeroFilledRange {
+    pub va: String,
+    pub file_offset: u64,
+    pub length: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct ReconstructedSection {
+    pub name: String,
+    pub virtual_address: String,
+    pub virtual_size: u32,
+    pub original_raw_offset: u32,
+    pub original_raw_size: u32,
+    pub new_raw_offset: u32,
+    pub new_raw_size: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(super) struct PeReconstructionReport {
+    pub layout: &'static str,
+    pub base: String,
+    pub original_image_base: String,
+    pub file_alignment: u32,
+    pub section_alignment: u32,
+    pub size_of_headers: u32,
+    pub size: u64,
+    pub sections: Vec<ReconstructedSection>,
+    pub zero_filled_pages: u64,
+    pub zero_filled_bytes: u64,
+    pub zero_filled_ranges: Vec<ZeroFilledRange>,
+    pub zero_filled_ranges_truncated: bool,
+}
+
+pub(super) type PeManifestEntry = (String, String, PeReconstructionReport);
+pub(super) type PeDumpWrite = (Vec<String>, Option<PeManifestEntry>);
+
+fn align_up_u32(value: u32, alignment: u32) -> Result<u32> {
+    ensure!(
+        alignment > 0 && alignment.is_power_of_two(),
+        "PE 对齐值无效: {alignment:#x}"
+    );
+    if value == 0 {
+        return Ok(0);
+    }
+    let mask = alignment - 1;
+    let rounded = value.checked_add(mask).context("PE 对齐溢出")? & !mask;
+    Ok(rounded)
+}
+
+pub(super) fn record_pe_manifest(
+    r: &mut Results,
+    context: &str,
+    file: &str,
+    sha256: &str,
+    report: &PeReconstructionReport,
+    manifest_entries: &mut Vec<serde_json::Value>,
+) {
+    if report.zero_filled_pages > 0 {
+        Windows::issue(
+            r,
+            context,
+            format!(
+                "PE 重建 ({}) 存在 {} 个不可读页（共 {} 字节），已补零并记录于 kernel_identity.pe_reconstruction",
+                report.layout, report.zero_filled_pages, report.zero_filled_bytes
+            ),
+        );
+    }
+    manifest_entries.push(serde_json::json!({
+        "file": file,
+        "sha256": sha256,
+        "layout": report.layout,
+        "base": report.base,
+        "original_image_base": report.original_image_base,
+        "file_alignment": report.file_alignment,
+        "section_alignment": report.section_alignment,
+        "size_of_headers": report.size_of_headers,
+        "size": report.size,
+        "sections": report.sections,
+        "zero_filled_pages": report.zero_filled_pages,
+        "zero_filled_bytes": report.zero_filled_bytes,
+        "zero_filled_ranges": report.zero_filled_ranges,
+        "zero_filled_ranges_truncated": report.zero_filled_ranges_truncated,
+    }));
+}
 impl Windows<'_> {
     pub(super) fn run_dump(
         &self,
@@ -106,6 +196,7 @@ impl Windows<'_> {
         }
         crate::dump::directory(&options.directory)?;
         let mut total = 0u64;
+        let mut pe_manifests = Vec::new();
         for (start, end) in regions {
             job.check()?;
             if p == Plugin::WinPedump {
@@ -114,11 +205,19 @@ impl Windows<'_> {
                     continue;
                 }
             }
-            let read = (|| -> Result<Vec<String>> {
+            let read = (|| -> Result<PeDumpWrite> {
                 let mut tmp = tempfile::NamedTempFile::new_in(&options.directory)?;
                 let mut hash = Sha256::new();
-                let size = if p == Plugin::WinPedump {
-                    self.write_pe(&vm, start, &mut tmp, &mut hash, job)?
+                let (size, pe_report) = if p == Plugin::WinPedump {
+                    let report = self.write_pe_with_layout(
+                        &vm,
+                        start,
+                        options.pe_layout,
+                        &mut tmp,
+                        &mut hash,
+                        job,
+                    )?;
+                    (report.size, Some(report))
                 } else {
                     let size = end.checked_sub(start).context("转储地址倒置")?;
                     ensure!(
@@ -128,7 +227,7 @@ impl Windows<'_> {
                         "转储超过 256 MiB 限制"
                     );
                     write_region(&vm, start, size, &mut tmp, &mut hash, job)?;
-                    size
+                    (size, None)
                 };
                 ensure!(
                     total
@@ -147,18 +246,35 @@ impl Windows<'_> {
                 ));
                 publish_noclobber(tmp, &target)?;
                 total += size;
-                Ok(vec![
-                    process.pid.to_string(),
-                    process.name.clone(),
-                    hex(start),
-                    hex(end),
-                    size.to_string(),
-                    digest,
-                    target.display().to_string(),
-                ])
+                let file_str = target.display().to_string();
+                let manifest = pe_report.map(|rep| (file_str.clone(), digest.clone(), rep));
+                Ok((
+                    vec![
+                        process.pid.to_string(),
+                        process.name.clone(),
+                        hex(start),
+                        hex(end),
+                        size.to_string(),
+                        digest,
+                        file_str,
+                    ],
+                    manifest,
+                ))
             })();
             match read {
-                Ok(row) => r.rows.push(row),
+                Ok((row, manifest)) => {
+                    if let Some((file, sha256, report)) = manifest {
+                        record_pe_manifest(
+                            &mut r,
+                            &format!("PID {} PE {start:#x}", process.pid),
+                            &file,
+                            &sha256,
+                            &report,
+                            &mut pe_manifests,
+                        );
+                    }
+                    r.rows.push(row);
+                }
                 Err(e) => {
                     job.check()?;
                     Self::issue(
@@ -168,6 +284,12 @@ impl Windows<'_> {
                     );
                 }
             }
+        }
+        if p == Plugin::WinPedump {
+            *r.kernel_identity.key_mut("pe_reconstruction")? = serde_json::json!({
+                "layout": options.pe_layout.as_str(),
+                "files": pe_manifests,
+            });
         }
         Ok(r)
     }
@@ -279,6 +401,7 @@ impl Windows<'_> {
         }
         crate::dump::directory(&options.directory)?;
         let mut total = 0u64;
+        let mut pe_manifests = Vec::new();
         for (base, size, path, view) in dlls {
             job.check()?;
             let mut magic = [0; 2];
@@ -290,11 +413,18 @@ impl Windows<'_> {
                 );
                 continue;
             }
-            let write = (|| -> Result<Vec<String>> {
+            let write = (|| -> Result<(Vec<String>, String, String, PeReconstructionReport)> {
                 let mut tmp = tempfile::NamedTempFile::new_in(&options.directory)?;
                 let mut hash = Sha256::new();
-                let written = self.write_pe(vm, base, &mut tmp, &mut hash, job)?;
-                Self::account(&mut total, written)?;
+                let report = self.write_pe_with_layout(
+                    vm,
+                    base,
+                    options.pe_layout,
+                    &mut tmp,
+                    &mut hash,
+                    job,
+                )?;
+                Self::account(&mut total, report.size)?;
                 job.check()?;
                 tmp.as_file().sync_all()?;
                 let digest = format!("{:x}", hash.finalize());
@@ -308,25 +438,44 @@ impl Windows<'_> {
                         &digest[..16]
                     ),
                 )?;
-                Ok(vec![
-                    process.pid.to_string(),
-                    process.name.clone(),
-                    sanitized_component(&path),
-                    hex(base),
-                    size.to_string(),
-                    view,
-                    digest,
+                Ok((
+                    vec![
+                        process.pid.to_string(),
+                        process.name.clone(),
+                        sanitized_component(&path),
+                        hex(base),
+                        size.to_string(),
+                        view,
+                        digest.clone(),
+                        file.clone(),
+                    ],
                     file,
-                ])
+                    digest,
+                    report,
+                ))
             })();
             match write {
-                Ok(row) => r.rows.push(row),
+                Ok((row, file, sha256, report)) => {
+                    record_pe_manifest(
+                        &mut r,
+                        &format!("PID {} DLL {base:#x}", process.pid),
+                        &file,
+                        &sha256,
+                        &report,
+                        &mut pe_manifests,
+                    );
+                    r.rows.push(row);
+                }
                 Err(e) => {
                     job.check()?;
                     Self::issue(&mut r, format!("PID {} DLL {base:#x}", process.pid), e);
                 }
             }
         }
+        *r.kernel_identity.key_mut("pe_reconstruction")? = serde_json::json!({
+            "layout": options.pe_layout.as_str(),
+            "files": pe_manifests,
+        });
         Ok(r)
     }
     /// windows.moddump：重建导出内核模块（内核地址空间，start 为可选精确基址）。
@@ -342,21 +491,24 @@ impl Windows<'_> {
         }
         crate::dump::directory(&options.directory)?;
         let mut total = 0u64;
+        let mut pe_manifests = Vec::new();
         for module in modules {
             job.check()?;
-            let write = (|| -> Result<Vec<String>> {
+            let write = (|| -> Result<(Vec<String>, String, String, PeReconstructionReport)> {
                 let mut magic = [0; 2];
                 self.vm.read(module.base, &mut magic)?;
                 ensure!(magic == *b"MZ", "模块基址处无 MZ 头");
                 let mut tmp = tempfile::NamedTempFile::new_in(&options.directory)?;
                 let mut hash = Sha256::new();
-                let size = reconstruct_pe(
+                let report = reconstruct_pe_with_layout(
                     &mut |address, bytes| self.vm.read(address, bytes),
                     module.base,
+                    options.pe_layout,
                     &mut tmp,
                     &mut hash,
                     job,
                 )?;
+                let size = report.size;
                 Self::account(&mut total, size)?;
                 job.check()?;
                 tmp.as_file().sync_all()?;
@@ -371,25 +523,45 @@ impl Windows<'_> {
                         &digest[..16]
                     ),
                 )?;
-                Ok(vec![
-                    module.name.clone(),
-                    hex(module.base),
-                    size.to_string(),
-                    module.path.clone(),
-                    digest,
+                Ok((
+                    vec![
+                        module.name.clone(),
+                        hex(module.base),
+                        size.to_string(),
+                        module.path.clone(),
+                        digest.clone(),
+                        file.clone(),
+                    ],
                     file,
-                ])
+                    digest,
+                    report,
+                ))
             })();
             match write {
-                Ok(row) => r.rows.push(row),
+                Ok((row, file, sha256, report)) => {
+                    record_pe_manifest(
+                        &mut r,
+                        &format!("模块 {} ({:#x})", module.name, module.base),
+                        &file,
+                        &sha256,
+                        &report,
+                        &mut pe_manifests,
+                    );
+                    r.rows.push(row);
+                }
                 Err(e) => {
                     job.check()?;
                     Self::issue(&mut r, format!("模块 {:#x}", module.base), e);
                 }
             }
         }
+        *r.kernel_identity.key_mut("pe_reconstruction")? = serde_json::json!({
+            "layout": options.pe_layout.as_str(),
+            "files": pe_manifests,
+        });
         Ok(r)
     }
+    #[cfg(test)]
     fn write_pe(
         &self,
         vm: &Memory<'_>,
@@ -406,7 +578,26 @@ impl Windows<'_> {
             job,
         )
     }
+    fn write_pe_with_layout(
+        &self,
+        vm: &Memory<'_>,
+        base: u64,
+        layout: PeLayout,
+        file: &mut impl Write,
+        hash: &mut Sha256,
+        job: &Job,
+    ) -> Result<PeReconstructionReport> {
+        reconstruct_pe_with_layout(
+            &mut |address, bytes| vm.read(address, bytes),
+            base,
+            layout,
+            file,
+            hash,
+            job,
+        )
+    }
 }
+#[cfg(test)]
 pub(super) fn reconstruct_pe(
     read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
     base: u64,
@@ -414,62 +605,450 @@ pub(super) fn reconstruct_pe(
     hash: &mut Sha256,
     job: &Job,
 ) -> Result<u64> {
-    let mut b = [0; 4096];
+    reconstruct_pe_with_layout(read, base, PeLayout::Raw, file, hash, job).map(|rep| rep.size)
+}
+
+/// Reconstruct a resident PE image using either the legacy `raw` section table or
+/// PE-sieve style reverse-engineering-friendly `realign` / `unmap` section remapping.
+/// In `realign`/`unmap` modes, unreadable pages are zero-filled on 4 KiB page boundaries
+/// and explicitly recorded in `PeReconstructionReport.zero_filled_ranges`.
+pub(super) fn reconstruct_pe_with_layout(
+    read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    base: u64,
+    layout: PeLayout,
+    file: &mut impl Write,
+    hash: &mut Sha256,
+    job: &Job,
+) -> Result<PeReconstructionReport> {
+    let mut b = [0u8; 4096];
     read(base, &mut b)?;
     let (image_size, _) = pe_header(&b)?;
-    let pe = u32::from_le_bytes(b[60..64].try_into()?) as usize;
-    let sections = u16::from_le_bytes(b.at(pe + 6..pe + 8)?.try_into()?) as usize;
-    let optional = u16::from_le_bytes(b.at(pe + 20..pe + 22)?.try_into()?) as usize;
-    ensure!(
-        sections <= 96 && pe + 24 + optional + sections * 40 <= 4096,
-        "PE 节表越界"
-    );
-    let headers = u32::from_le_bytes(b.at(pe + 84..pe + 88)?.try_into()?) as u64;
-    ensure!(
-        headers <= 4096 && headers >= ((pe + 24 + optional + sections * 40) as u64),
-        "PE SizeOfHeaders 无效"
-    );
-    let mut ranges = vec![(0, headers, 0)];
-    let mut size = headers;
+    let pe = usize::try_from(le_u32(&b, 60).context("e_lfanew 越界")?)?;
+    let sections = usize::from(le_u16(&b, pe + 6).context("PE 节数越界")?);
+    let optional = usize::from(le_u16(&b, pe + 20).context("PE 可选头大小越界")?);
+    let opt = pe.checked_add(24).context("PE 可选头偏移溢出")?;
+    let sec_table = opt.checked_add(optional).context("PE 节表偏移溢出")?;
+    let sec_table_end = sec_table
+        .checked_add(sections.saturating_mul(40))
+        .context("PE 节表末端溢出")?;
+    ensure!(sections <= 96 && sec_table_end <= 4096, "PE 节表越界");
+
+    let magic = le_u16(&b, opt).context("PE 可选头 magic 越界")?;
+    let wide = magic == 0x20b;
+    let orig_image_base = if wide {
+        le_u64(&b, opt + 24).context("PE32+ ImageBase 越界")?
+    } else {
+        u64::from(le_u32(&b, opt + 28).context("PE32 ImageBase 越界")?)
+    };
+    let orig_sec_align = le_u32(&b, opt + 32).context("SectionAlignment 越界")?;
+    let orig_file_align = le_u32(&b, opt + 36).context("FileAlignment 越界")?;
+    let orig_headers = le_u32(&b, opt + 60).context("SizeOfHeaders 越界")?;
+
+    if layout == PeLayout::Raw {
+        let headers = u64::from(orig_headers);
+        ensure!(
+            headers <= 4096 && headers >= sec_table_end as u64,
+            "PE SizeOfHeaders 无效"
+        );
+        let mut ranges = vec![(0u64, headers, 0u64)];
+        let mut size = headers;
+        let mut sec_reports = Vec::with_capacity(sections);
+        for i in 0..sections {
+            let section = sec_table + i * 40;
+            let name = String::from_utf8_lossy(crate::bytes::c_str(b.at(section..section + 8)?))
+                .into_owned();
+            let vsize = le_u32(&b, section + 8).context("PE VirtualSize 越界")?;
+            let rva = le_u32(&b, section + 12).context("PE VirtualAddress 越界")?;
+            let len = le_u32(&b, section + 16).context("PE SizeOfRawData 越界")?;
+            let raw = le_u32(&b, section + 20).context("PE PointerToRawData 越界")?;
+            sec_reports.push(ReconstructedSection {
+                name,
+                virtual_address: hex(u64::from(rva)),
+                virtual_size: vsize,
+                original_raw_offset: raw,
+                original_raw_size: len,
+                new_raw_offset: raw,
+                new_raw_size: len,
+            });
+            if len == 0 {
+                continue;
+            }
+            ensure!(
+                u64::from(rva)
+                    .checked_add(u64::from(len))
+                    .is_some_and(|end| end <= u64::from(image_size)),
+                "PE section VA 越界"
+            );
+            ensure!(u64::from(raw) >= headers, "PE section 与头重叠");
+            size = size.max(
+                u64::from(raw)
+                    .checked_add(u64::from(len))
+                    .context("PE 大小溢出")?,
+            );
+            ranges.push((u64::from(raw), u64::from(len), u64::from(rva)));
+        }
+        ensure!(size <= crate::dump::MAX_DUMP_BYTES, "PE 转储超过限制");
+        ranges.sort_unstable();
+        ensure!(
+            ranges
+                .windows(2)
+                .all(|r| matches!(r, [a, b] if a.0 + a.1 <= b.0)),
+            "PE raw sections 重叠"
+        );
+        let mut position = 0;
+        let zeros = [0; 4096];
+        for (raw, len, rva) in ranges {
+            while position < raw {
+                job.check()?;
+                let n = usize::try_from(raw - position)?.min(zeros.len());
+                file.write_all(zeros.at(..n)?)?;
+                hash.update(zeros.at(..n)?);
+                position += n as u64;
+            }
+            write_reader(read, add(base, rva)?, len, file, hash, job)?;
+            position += len;
+        }
+        return Ok(PeReconstructionReport {
+            layout: layout.as_str(),
+            base: hex(base),
+            original_image_base: hex(orig_image_base),
+            file_alignment: orig_file_align,
+            section_alignment: orig_sec_align,
+            size_of_headers: orig_headers,
+            size,
+            sections: sec_reports,
+            zero_filled_pages: 0,
+            zero_filled_bytes: 0,
+            zero_filled_ranges: Vec::new(),
+            zero_filled_ranges_truncated: false,
+        });
+    }
+
+    // --- Realign / Unmap reverse-engineering reconstruction modes ---
+    let sec_align =
+        if orig_sec_align.is_power_of_two() && (0x1000..=0x10000).contains(&orig_sec_align) {
+            orig_sec_align
+        } else {
+            0x1000
+        };
+    let new_file_align = match layout {
+        PeLayout::Realign => sec_align,
+        PeLayout::Unmap => {
+            if orig_file_align.is_power_of_two() && (0x200..=sec_align).contains(&orig_file_align) {
+                orig_file_align
+            } else {
+                0x200
+            }
+        }
+        PeLayout::Raw => orig_file_align,
+    };
+
+    struct RawSec {
+        index: usize,
+        name: String,
+        vsize: u32,
+        va: u32,
+        orig_raw_size: u32,
+        orig_raw_ptr: u32,
+        new_raw_ptr: u32,
+        new_raw_size: u32,
+        copy_len: u32,
+    }
+
+    let mut parsed = Vec::with_capacity(sections);
     for i in 0..sections {
-        let section = pe + 24 + optional + i * 40;
-        let rva = u32::from_le_bytes(b.at(section + 12..section + 16)?.try_into()?) as u64;
-        let len = u32::from_le_bytes(b.at(section + 16..section + 20)?.try_into()?) as u64;
-        let raw = u32::from_le_bytes(b.at(section + 20..section + 24)?.try_into()?) as u64;
-        if len == 0 {
+        let section = sec_table + i * 40;
+        let name =
+            String::from_utf8_lossy(crate::bytes::c_str(b.at(section..section + 8)?)).into_owned();
+        parsed.push(RawSec {
+            index: i,
+            name,
+            vsize: le_u32(&b, section + 8).context("PE VirtualSize 越界")?,
+            va: le_u32(&b, section + 12).context("PE VirtualAddress 越界")?,
+            orig_raw_size: le_u32(&b, section + 16).context("PE SizeOfRawData 越界")?,
+            orig_raw_ptr: le_u32(&b, section + 20).context("PE PointerToRawData 越界")?,
+            new_raw_ptr: 0,
+            new_raw_size: 0,
+            copy_len: 0,
+        });
+    }
+
+    let mut order: Vec<usize> = (0..parsed.len()).collect();
+    order.sort_by_key(|&idx| (parsed.get(idx).map_or(0, |s| s.va), idx));
+
+    let sec_table_end_u32 = u32::try_from(sec_table_end).context("PE 节表末端溢出 u32")?;
+    let first_sec_va = order
+        .iter()
+        .filter_map(|&idx| parsed.get(idx).map(|s| s.va))
+        .find(|&va| va > 0);
+    let new_headers = match layout {
+        PeLayout::Realign => {
+            let aligned = align_up_u32(sec_table_end_u32, new_file_align)?;
+            if let Some(first_va) = first_sec_va {
+                ensure!(first_va >= sec_table_end_u32, "PE 首个节 VA 与节表重叠");
+                aligned.min(first_va)
+            } else {
+                aligned
+            }
+        }
+        PeLayout::Unmap => align_up_u32(sec_table_end_u32, new_file_align)?,
+        PeLayout::Raw => orig_headers,
+    };
+    ensure!(
+        new_headers >= sec_table_end_u32 && new_headers <= image_size,
+        "重建 PE SizeOfHeaders 无效"
+    );
+
+    let mut cursor = new_headers;
+    let mut file_size = u64::from(new_headers);
+    for pos in 0..order.len() {
+        let idx = *order.at(pos)?;
+        let next_va = order
+            .get(pos + 1..)
+            .and_then(|rest| {
+                let cur_va = parsed.get(idx).map_or(0, |s| s.va);
+                rest.iter()
+                    .filter_map(|&next_idx| parsed.get(next_idx).map(|s| s.va))
+                    .find(|&va| va > cur_va)
+            })
+            .unwrap_or(image_size);
+
+        let sec = parsed.at_mut(idx)?;
+        if sec.va == 0 {
+            sec.new_raw_ptr = 0;
+            sec.new_raw_size = 0;
+            sec.copy_len = 0;
             continue;
         }
-        ensure!(
-            rva.checked_add(len)
-                .is_some_and(|end| end <= u64::from(image_size)),
-            "PE section VA 越界"
-        );
-        ensure!(raw >= headers, "PE section 与头重叠");
-        size = size.max(raw.checked_add(len).context("PE 大小溢出")?);
-        ranges.push((raw, len, rva));
-    }
-    ensure!(size <= crate::dump::MAX_DUMP_BYTES, "PE 转储超过限制");
-    ranges.sort_unstable();
-    ensure!(
-        ranges
-            .windows(2)
-            .all(|r| matches!(r, [a, b] if a.0 + a.1 <= b.0)),
-        "PE raw sections 重叠"
-    );
-    let mut position = 0;
-    let zeros = [0; 4096];
-    for (raw, len, rva) in ranges {
-        while position < raw {
-            job.check()?;
-            let n = usize::try_from(raw - position)?.min(zeros.len());
-            file.write_all(zeros.at(..n)?)?;
-            hash.update(zeros.at(..n)?);
-            position += n as u64;
+        ensure!(sec.va < image_size, "PE 节 VirtualAddress 超出 SizeOfImage");
+        let avail_virtual = next_va.min(image_size).saturating_sub(sec.va);
+        match layout {
+            PeLayout::Realign => {
+                ensure!(sec.va >= new_headers, "realign 模式下节 VA 与 PE 头重叠");
+                sec.new_raw_ptr = sec.va;
+                sec.new_raw_size = avail_virtual;
+                sec.copy_len = avail_virtual;
+                file_size = file_size.max(
+                    u64::from(sec.new_raw_ptr)
+                        .checked_add(u64::from(sec.new_raw_size))
+                        .context("realign PE 大小溢出")?,
+                );
+            }
+            PeLayout::Unmap => {
+                let raw_content = sec.vsize.max(sec.orig_raw_size).min(avail_virtual);
+                if raw_content == 0 {
+                    sec.new_raw_ptr = 0;
+                    sec.new_raw_size = 0;
+                    sec.copy_len = 0;
+                } else {
+                    let aligned_len = align_up_u32(raw_content, new_file_align)?;
+                    sec.new_raw_ptr = cursor;
+                    sec.new_raw_size = aligned_len;
+                    sec.copy_len = raw_content;
+                    cursor = cursor
+                        .checked_add(aligned_len)
+                        .context("unmap PE 文件偏移溢出")?;
+                    file_size = file_size.max(u64::from(cursor));
+                }
+            }
+            PeLayout::Raw => {}
         }
-        write_reader(read, add(base, rva)?, len, file, hash, job)?;
-        position += len;
     }
-    Ok(size)
+    ensure!(
+        file_size <= crate::dump::MAX_DUMP_BYTES,
+        "PE 重建转储超过 256 MiB 限制"
+    );
+
+    // Patch header buffer in memory (evidence remains read-only).
+    b.at_mut(opt + 32..opt + 36)?
+        .copy_from_slice(&sec_align.to_le_bytes());
+    b.at_mut(opt + 36..opt + 40)?
+        .copy_from_slice(&new_file_align.to_le_bytes());
+    b.at_mut(opt + 60..opt + 64)?
+        .copy_from_slice(&new_headers.to_le_bytes());
+    b.at_mut(opt + 64..opt + 68)?.fill(0); // Clear invalidated PE CheckSum.
+    if wide {
+        b.at_mut(opt + 24..opt + 32)?
+            .copy_from_slice(&base.to_le_bytes());
+    } else if let Ok(base32) = u32::try_from(base) {
+        b.at_mut(opt + 28..opt + 32)?
+            .copy_from_slice(&base32.to_le_bytes());
+    }
+    for sec in &parsed {
+        let offset = sec_table + sec.index * 40;
+        b.at_mut(offset + 16..offset + 20)?
+            .copy_from_slice(&sec.new_raw_size.to_le_bytes());
+        b.at_mut(offset + 20..offset + 24)?
+            .copy_from_slice(&sec.new_raw_ptr.to_le_bytes());
+    }
+
+    // Write patched header (up to 4096 bytes from patched buffer, plus zero-fill up to new_headers).
+    let header_copy = usize::try_from(new_headers)?.min(b.len());
+    file.write_all(b.at(..header_copy)?)?;
+    hash.update(b.at(..header_copy)?);
+    let mut position = header_copy as u64;
+    if position < u64::from(new_headers) {
+        write_zero_padding(
+            file,
+            hash,
+            u64::from(new_headers) - position,
+            &mut position,
+            job,
+        )?;
+    }
+
+    let mut zero_tracker = ZeroFillTracker::default();
+    let mut ordered_copies: Vec<(u64, u64, u64, u64)> = order
+        .iter()
+        .filter_map(|&idx| {
+            let s = parsed.get(idx)?;
+            (s.new_raw_size > 0).then_some((
+                u64::from(s.new_raw_ptr),
+                u64::from(s.copy_len),
+                u64::from(s.new_raw_size),
+                u64::from(s.va),
+            ))
+        })
+        .collect();
+    ordered_copies.sort_unstable_by_key(|&(raw_ptr, ..)| raw_ptr);
+
+    for (raw_ptr, copy_len, raw_size, va) in ordered_copies {
+        ensure!(raw_ptr >= position, "重建 PE 节偏移冲突");
+        if position < raw_ptr {
+            write_zero_padding(file, hash, raw_ptr - position, &mut position, job)?;
+        }
+        if copy_len > 0 {
+            write_reader_zero_fill(
+                read,
+                add(base, va)?,
+                copy_len,
+                position,
+                file,
+                hash,
+                &mut zero_tracker,
+                job,
+            )?;
+            position += copy_len;
+        }
+        if raw_size > copy_len {
+            write_zero_padding(file, hash, raw_size - copy_len, &mut position, job)?;
+        }
+    }
+
+    let sec_reports = parsed
+        .into_iter()
+        .map(|s| ReconstructedSection {
+            name: s.name,
+            virtual_address: hex(u64::from(s.va)),
+            virtual_size: s.vsize,
+            original_raw_offset: s.orig_raw_ptr,
+            original_raw_size: s.orig_raw_size,
+            new_raw_offset: s.new_raw_ptr,
+            new_raw_size: s.new_raw_size,
+        })
+        .collect();
+
+    Ok(PeReconstructionReport {
+        layout: layout.as_str(),
+        base: hex(base),
+        original_image_base: hex(orig_image_base),
+        file_alignment: new_file_align,
+        section_alignment: sec_align,
+        size_of_headers: new_headers,
+        size: position,
+        sections: sec_reports,
+        zero_filled_pages: zero_tracker.pages,
+        zero_filled_bytes: zero_tracker.bytes,
+        zero_filled_ranges: zero_tracker.ranges,
+        zero_filled_ranges_truncated: zero_tracker.truncated,
+    })
+}
+
+fn write_zero_padding(
+    file: &mut impl Write,
+    hash: &mut Sha256,
+    mut remaining: u64,
+    position: &mut u64,
+    job: &Job,
+) -> Result<()> {
+    let zeros = [0u8; 4096];
+    while remaining > 0 {
+        job.check()?;
+        let n = usize::try_from(remaining)?.min(zeros.len());
+        file.write_all(zeros.at(..n)?)?;
+        hash.update(zeros.at(..n)?);
+        *position += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ZeroFillTracker {
+    pages: u64,
+    bytes: u64,
+    ranges: Vec<ZeroFilledRange>,
+    last_end_va: Option<(u64, u64)>,
+    truncated: bool,
+}
+
+impl ZeroFillTracker {
+    fn record(&mut self, va: u64, file_offset: u64, len: u64) {
+        self.pages += 1;
+        self.bytes += len;
+        if let Some((prev_va_end, prev_off_end)) = self.last_end_va
+            && prev_va_end == va
+            && prev_off_end == file_offset
+            && let Some(last) = self.ranges.last_mut()
+        {
+            last.length += len;
+            self.last_end_va = Some((va.saturating_add(len), file_offset.saturating_add(len)));
+            return;
+        }
+        if self.ranges.len() < MAX_ZERO_FILL_RANGES {
+            self.ranges.push(ZeroFilledRange {
+                va: hex(va),
+                file_offset,
+                length: len,
+            });
+            self.last_end_va = Some((va.saturating_add(len), file_offset.saturating_add(len)));
+        } else {
+            self.truncated = true;
+            self.last_end_va = None;
+        }
+    }
+}
+
+/// Page-boundary-aligned reader for reverse-engineering PE dumps: readable pages are preserved
+/// verbatim, while missing/unmapped pages are zero-filled and recorded in `tracker`.
+#[allow(clippy::too_many_arguments)]
+fn write_reader_zero_fill(
+    read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    mut address: u64,
+    mut size: u64,
+    mut file_offset: u64,
+    file: &mut impl Write,
+    hash: &mut Sha256,
+    tracker: &mut ZeroFillTracker,
+    job: &Job,
+) -> Result<()> {
+    let mut page = [0u8; 4096];
+    while size > 0 {
+        job.check()?;
+        let page_rem = 4096u64 - (address & 4095);
+        let chunk = usize::try_from(size.min(page_rem))?;
+        let slice = page.at_mut(..chunk)?;
+        if read(address, slice).is_err() {
+            slice.fill(0);
+            tracker.record(address, file_offset, chunk as u64);
+        }
+        file.write_all(slice)?;
+        hash.update(slice);
+        address = add(address, chunk as u64)?;
+        file_offset += chunk as u64;
+        size -= chunk as u64;
+    }
+    Ok(())
 }
 /// Publish a synced, hashed temporary file without ever replacing evidence.
 /// The rename itself refuses an existing target, so there is no window between
@@ -694,6 +1273,7 @@ mod tests {
             directory: dir.path().into(),
             start: None,
             end: None,
+            pe_layout: PeLayout::Raw,
         };
         let r = engine
             .run_dump(
@@ -778,6 +1358,7 @@ mod tests {
             directory: dir.path().into(),
             start: None,
             end: None,
+            pe_layout: PeLayout::Raw,
         };
         let r = engine
             .run_dump(
@@ -802,5 +1383,139 @@ mod tests {
             format!("{:x}", Sha256::digest(&b[0x11000..0x12000]))
         );
         assert_eq!(std::fs::read(&row[9]).unwrap(), b[0x11000..0x12000]);
+    }
+
+    /// Build a synthetic x64 PE mapped in virtual memory with two sections:
+    /// - `.text` at VA 0x1000 (VirtualSize 0x1800, raw ptr 0x400, raw size 0x200 — unpacked growth!)
+    /// - `.data` at VA 0x3000 (VirtualSize 0x300, raw ptr 0x600, raw size 0x200)
+    ///
+    /// SizeOfImage = 0x4000, SectionAlignment = 0x1000, FileAlignment = 0x200.
+    fn synthetic_mapped_pe() -> Vec<u8> {
+        let mut mem = vec![0u8; 0x4000];
+        mem[..2].copy_from_slice(b"MZ");
+        mem[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        mem[0x80..0x84].copy_from_slice(b"PE\0\0");
+        mem[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // x64
+        mem[0x86..0x88].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+        mem[0x94..0x96].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x98;
+        mem[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        mem[opt + 24..opt + 32].copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes()); // ImageBase
+        mem[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        mem[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        mem[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
+        mem[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        mem[opt + 64..opt + 68].copy_from_slice(&0xdead_beefu32.to_le_bytes()); // CheckSum
+        let sec0 = opt + 240;
+        mem[sec0..sec0 + 5].copy_from_slice(b".text");
+        mem[sec0 + 8..sec0 + 12].copy_from_slice(&0x1800u32.to_le_bytes()); // VirtualSize
+        mem[sec0 + 12..sec0 + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VA
+        mem[sec0 + 16..sec0 + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        mem[sec0 + 20..sec0 + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+        let sec1 = sec0 + 40;
+        mem[sec1..sec1 + 5].copy_from_slice(b".data");
+        mem[sec1 + 8..sec1 + 12].copy_from_slice(&0x300u32.to_le_bytes());
+        mem[sec1 + 12..sec1 + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+        mem[sec1 + 16..sec1 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        mem[sec1 + 20..sec1 + 24].copy_from_slice(&0x600u32.to_le_bytes());
+        mem[0x1000..0x2000].fill(0x90);
+        mem[0x2000..0x2800].fill(0xcc);
+        mem[0x3000..0x3300].fill(0x41);
+        mem
+    }
+
+    #[test]
+    fn realign_and_unmap_rewrite_section_headers_and_record_missing_pages() {
+        let base = 0x7ff6_1000_0000u64;
+        let mem = synthetic_mapped_pe();
+
+        // 1. Realign mode with one paged-out page at VA + 0x2000.
+        let mut out_realign = Vec::new();
+        let mut hash = Sha256::new();
+        let report = reconstruct_pe_with_layout(
+            &mut |addr, dst| {
+                let off = usize::try_from(addr.checked_sub(base).context("underflow")?)?;
+                if (0x2000..0x3000).contains(&off) {
+                    bail!("paged out");
+                }
+                dst.copy_from_slice(mem.get(off..off + dst.len()).context("oob")?);
+                Ok(())
+            },
+            base,
+            PeLayout::Realign,
+            &mut out_realign,
+            &mut hash,
+            &Job::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.layout, "realign");
+        assert_eq!(report.size, 0x4000);
+        assert_eq!(report.file_alignment, 0x1000);
+        assert_eq!(report.section_alignment, 0x1000);
+        assert_eq!(report.size_of_headers, 0x1000);
+        assert_eq!(report.zero_filled_pages, 1);
+        assert_eq!(report.zero_filled_bytes, 0x1000);
+        assert_eq!(report.zero_filled_ranges.len(), 1);
+        assert_eq!(report.zero_filled_ranges[0].va, hex(base + 0x2000));
+        assert_eq!(report.zero_filled_ranges[0].file_offset, 0x2000);
+        assert_eq!(report.zero_filled_ranges[0].length, 0x1000);
+        assert_eq!(
+            hash.finalize().as_slice(),
+            Sha256::digest(&out_realign).as_slice()
+        );
+
+        // Verify patched PE header is parseable and sections map 1:1 to VA.
+        let parsed = super::pe_info::parse_detailed_header(&out_realign).unwrap();
+        assert_eq!(parsed.file_alignment, 0x1000);
+        assert_eq!(parsed.size_of_headers, 0x1000);
+        assert_eq!(parsed.image_base, base);
+        assert_eq!(le_u32(&out_realign, 0x98 + 64), Some(0)); // CheckSum cleared
+        assert_eq!(parsed.sections[0].pointer_to_raw_data, 0x1000);
+        assert_eq!(parsed.sections[0].size_of_raw_data, 0x2000);
+        assert_eq!(parsed.sections[1].pointer_to_raw_data, 0x3000);
+        assert_eq!(parsed.sections[1].size_of_raw_data, 0x1000);
+        assert!(out_realign[0x1000..0x2000].iter().all(|&b| b == 0x90));
+        assert!(out_realign[0x2000..0x3000].iter().all(|&b| b == 0x00)); // zero-filled missing page
+        assert!(out_realign[0x3000..0x3300].iter().all(|&b| b == 0x41));
+
+        // 2. Unmap mode compacts sections to FileAlignment = 0x200 while capturing unpacked VirtualSize.
+        let mut out_unmap = Vec::new();
+        let mut hash_unmap = Sha256::new();
+        let unmap_rep = reconstruct_pe_with_layout(
+            &mut |addr, dst| {
+                let off = usize::try_from(addr.checked_sub(base).context("underflow")?)?;
+                dst.copy_from_slice(mem.get(off..off + dst.len()).context("oob")?);
+                Ok(())
+            },
+            base,
+            PeLayout::Unmap,
+            &mut out_unmap,
+            &mut hash_unmap,
+            &Job::default(),
+        )
+        .unwrap();
+
+        assert_eq!(unmap_rep.layout, "unmap");
+        assert_eq!(unmap_rep.file_alignment, 0x200);
+        assert_eq!(unmap_rep.zero_filled_pages, 0);
+        // Headers end at 0x98 + 240 + 80 = 0x1d8 -> aligned to 0x200;
+        // .text VirtualSize 0x1800 -> raw_ptr 0x200, raw_size 0x1800;
+        // .data VirtualSize 0x300 -> aligned to 0x400 -> raw_ptr 0x1a00, raw_size 0x400; total 0x1e00.
+        let parsed_unmap = super::pe_info::parse_detailed_header(&out_unmap).unwrap();
+        assert_eq!(parsed_unmap.size_of_headers, 0x200);
+        assert_eq!(parsed_unmap.sections[0].pointer_to_raw_data, 0x200);
+        assert_eq!(parsed_unmap.sections[0].size_of_raw_data, 0x1800);
+        assert_eq!(parsed_unmap.sections[1].pointer_to_raw_data, 0x1a00);
+        assert_eq!(parsed_unmap.sections[1].size_of_raw_data, 0x400);
+        assert_eq!(out_unmap.len(), 0x1e00);
+        assert!(out_unmap[0x200..0x1200].iter().all(|&b| b == 0x90));
+        assert!(out_unmap[0x1200..0x1a00].iter().all(|&b| b == 0xcc));
+        assert!(out_unmap[0x1a00..0x1d00].iter().all(|&b| b == 0x41));
+        assert!(out_unmap[0x1d00..0x1e00].iter().all(|&b| b == 0x00));
+        assert_eq!(
+            hash_unmap.finalize().as_slice(),
+            Sha256::digest(&out_unmap).as_slice()
+        );
     }
 }

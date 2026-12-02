@@ -451,6 +451,7 @@ fn targeted_dumps_and_history_on_both_samples() -> Result<()> {
             directory: fb_output.path().into(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let export_job = Job::default();
         let Outcome::Ready(export) =
@@ -490,6 +491,7 @@ fn targeted_dumps_and_history_on_both_samples() -> Result<()> {
                 directory: output.path().canonicalize()?.join(&prepared.digest),
                 start: Some(start),
                 end: Some(start + 128),
+                ..Default::default()
             };
             let Outcome::Ready(probe) =
                 session.analyze_with_dump(&request(Plugin::Memdump), Some(&options), &job)?

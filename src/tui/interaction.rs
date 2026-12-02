@@ -686,6 +686,7 @@ impl App {
             cursor,
             selected: true,
             force,
+            pe_layout: crate::dump::PeLayout::Raw,
             error: String::new(),
         });
     }

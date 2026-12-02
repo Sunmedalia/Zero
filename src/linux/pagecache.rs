@@ -1067,6 +1067,7 @@ mod tests {
                     directory: dir1.path().to_path_buf(),
                     start: Some(0x12000),
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )
@@ -1088,6 +1089,7 @@ mod tests {
                     directory: dir2.path().to_path_buf(),
                     start: None,
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )
@@ -1114,6 +1116,7 @@ mod tests {
                     directory: dir3.path().to_path_buf(),
                     start: Some(0x12000),
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )

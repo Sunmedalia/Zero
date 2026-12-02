@@ -39,8 +39,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-// Integrate pure-Rust yara-x engine, add physical yarascan, and add Rule/Component columns to VMA/VAD YARA scans.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-134");
+// Add windows.findevil deep PE-sieve/Moneta anomaly detection, realign/unmap PE dump reconstruction, and FindEvil cross-plugin triage scoring.
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

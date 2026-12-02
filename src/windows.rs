@@ -41,7 +41,7 @@ pub mod hiber;
 mod hive_scan;
 mod integrity;
 mod legacy_network;
-mod malware;
+pub(crate) mod malware;
 mod memmap;
 mod memory;
 mod mft;
@@ -378,6 +378,7 @@ impl Windows<'_> {
             WinSvcList => self.service_list(options, job),
             WinGetCellRoutine => self.get_cell_routine(job),
             WinPebMasquerade => self.peb_masquerade(options, job),
+            WinFindEvil => self.findevil(options, job),
             WinDriverModule => self.driver_module(job),
             WinDriverIrp => self.driver_irp(job),
             WinKpcrs => self.kpcrs(job),

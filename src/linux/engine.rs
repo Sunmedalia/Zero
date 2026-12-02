@@ -372,6 +372,7 @@ impl Linux<'_> {
             | WinLdrmodules
             | WinHollowprocesses
             | WinSuspiciousThreads
+            | WinFindEvil
             | WinCallbacks
             | WinUnloadedmodules
             | WinFilescan
@@ -489,6 +490,7 @@ impl Linux<'_> {
                 }),
                 end: None,
                 directory: options.directory.clone(),
+                pe_layout: crate::dump::PeLayout::Raw,
             };
             let mut output = "-".to_owned();
             let mut output_type = "NotAvailableValue";
@@ -550,6 +552,7 @@ impl Linux<'_> {
                 }),
                 end: None,
                 directory: options.directory.clone(),
+                pe_layout: crate::dump::PeLayout::Raw,
             };
             match self.extract_module(&extraction, job) {
                 Ok(extracted) => {

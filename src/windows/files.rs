@@ -528,6 +528,7 @@ mod tests {
             directory: dir.path().into(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let r = engine
             .run_dump(
