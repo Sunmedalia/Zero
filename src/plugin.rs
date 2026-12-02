@@ -651,7 +651,9 @@ impl Plugin {
         self.is_regex_scan()
             || matches!(
                 self,
-                Self::PsCallStack
+                Self::Vmayarascan
+                    | Self::WinVadyarascan
+                    | Self::PsCallStack
                     | Self::WinVadWalk
                     | Self::WinPebMasquerade
                     | Self::WinStrings

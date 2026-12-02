@@ -37,6 +37,8 @@ pub struct Image {
     rsds: std::sync::OnceLock<Vec<u64>>,
     /// Completed physical scans keyed by needle; the image is read-only.
     scans: std::sync::Mutex<crate::resources::Lru<Vec<u8>, std::sync::Arc<[u64]>>>,
+    /// Fault count, bounded samples, and circuit-breaker state for physical scans.
+    scan_faults: std::sync::Mutex<ScanFaultState>,
     /// Whole 4 KiB pages behind small physical reads (fields, page-table entries).
     physical: std::sync::Mutex<PhysicalPages>,
     pub segments: Vec<Segment>,
@@ -45,10 +47,25 @@ pub struct Image {
     pub windows_container: Option<crate::windows::container::Metadata>,
     pub hibernation: Option<crate::windows::hiber::Hibernation>,
     pub avml: Option<crate::containers::avml::Avml>,
+    pub kdump: Option<crate::containers::kdump::Kdump>,
+    pub aff4: Option<crate::containers::aff4::Aff4>,
     pub vm_metadata: Option<crate::containers::VmMetadata>,
 }
 
 const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+const MAX_SCAN_DIAGNOSTIC_SAMPLES: usize = 256;
+const MAX_SCAN_FAULTS_TOTAL_LOSS: u64 = 1024;
+const MAX_SCAN_FAULTS_PER_PASS: u64 = 4096;
+
+#[derive(Default)]
+struct ScanFaultState {
+    /// Highest number of corrupt/unreadable units skipped in a single scan pass.
+    skipped_units: u64,
+    /// Up to `MAX_SCAN_DIAGNOSTIC_SAMPLES` distinct unit-level diagnostic messages.
+    samples: Vec<String>,
+    /// Set when a scan aborted early due to total-loss or fault-limit circuit breaker.
+    aborted_reason: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compression {
@@ -916,8 +933,13 @@ impl Image {
         let mut image = Self::from_file_with_companion(file, companion.as_deref(), digest, job)?;
         image._cache_guard = Some(guard);
         let mut physical = Vec::new();
-        if image.hibernation.is_some() || image.avml.is_some() {
+        if image.is_compressed_container() {
             physical = image.scan(b"Linux version ", job)?;
+            if let Some(warning) = image.scan_fault_warning_note()
+                && let Some(meta) = image.vm_metadata.as_mut()
+            {
+                meta.notes.push(warning);
+            }
         } else {
             let _ = image
                 .rsds
@@ -936,17 +958,21 @@ impl Image {
                     physical.push(s.start + offset - s.file_offset);
                 }
             }
-        }
-        // File headers interrupt otherwise contiguous physical memory in LiME.
-        for pair in image.segments.windows(2) {
-            if pair.at(0)?.end == pair.at(1)?.start {
-                let start = pair.at(0)?.end.saturating_sub(12).max(pair.at(0)?.start);
-                let mut bytes =
-                    vec![0; usize::try_from(pair.at(1)?.end.min(pair.at(1)?.start + 12) - start)?];
-                image.read(start, &mut bytes)?;
-                physical.extend(
-                    memchr::memmem::find_iter(&bytes, b"Linux version ").map(|n| start + n as u64),
-                );
+            // File headers interrupt otherwise contiguous physical memory in LiME.
+            for pair in image.segments.windows(2) {
+                if pair.at(0)?.end == pair.at(1)?.start {
+                    let start = pair.at(0)?.end.saturating_sub(12).max(pair.at(0)?.start);
+                    let mut bytes =
+                        vec![
+                            0;
+                            usize::try_from(pair.at(1)?.end.min(pair.at(1)?.start + 12) - start)?
+                        ];
+                    image.read(start, &mut bytes)?;
+                    physical.extend(
+                        memchr::memmem::find_iter(&bytes, b"Linux version ")
+                            .map(|n| start + n as u64),
+                    );
+                }
             }
         }
         physical.sort_unstable();
@@ -986,22 +1012,24 @@ impl Image {
             .iter()
             .map(|(isf, root, base)| (isf.clone(), (*root, *base)))
             .collect();
-        crate::store::atomic_write(
-            &identification,
-            &serde_json::to_vec(&Identification {
-                source_stamp,
-                prepared: prepared.canonicalize()?,
-                prepared_stamp: image.stamp()?,
-                banners: found.clone(),
-                digest: image.digest.clone(),
-                windows,
-                windows_roots,
-                digest_reusable: settled(&resolved_source)
-                    && companion.as_deref().is_none_or(settled),
-                sample: content_sample(&image.file)?,
-            })?,
-        )?;
-        image.identification = Some((identification, image.digest.clone()));
+        if !image.has_scan_faults() {
+            crate::store::atomic_write(
+                &identification,
+                &serde_json::to_vec(&Identification {
+                    source_stamp,
+                    prepared: prepared.canonicalize()?,
+                    prepared_stamp: image.stamp()?,
+                    banners: found.clone(),
+                    digest: image.digest.clone(),
+                    windows,
+                    windows_roots,
+                    digest_reusable: settled(&resolved_source)
+                        && companion.as_deref().is_none_or(settled),
+                    sample: content_sample(&image.file)?,
+                })?,
+            )?;
+            image.identification = Some((identification, image.digest.clone()));
+        }
         let _ = image.banners.set(found);
         job.report(format!(
             "镜像校验完成：SHA256 {}… · {count} 个内核候选 · {:.3}s（待符号／页表验证）",
@@ -1027,6 +1055,8 @@ impl Image {
         let mut windows_container = None;
         let mut hibernation = None;
         let mut avml = None;
+        let mut kdump = None;
+        let mut aff4 = None;
         let mut vm_metadata = None;
         let format = if let Some(cp_path) = companion {
             let parsed = crate::containers::vmware::parse_with_companion(&file, cp_path, job)?;
@@ -1054,6 +1084,18 @@ impl Image {
             segments = parsed.segments;
             vm_metadata = Some(parsed.metadata);
             parsed.format
+        } else if crate::containers::kdump::recognized(&file, &magic) {
+            let (parsed, metadata) = crate::containers::kdump::Kdump::parse(&file, job)?;
+            segments = parsed.segments();
+            kdump = Some(parsed);
+            vm_metadata = Some(metadata);
+            "Linux kdump"
+        } else if crate::containers::aff4::recognized(&file, &magic) {
+            let (parsed, metadata) = crate::containers::aff4::Aff4::parse(&file, job)?;
+            segments = parsed.segments();
+            aff4 = Some(parsed);
+            vm_metadata = Some(metadata);
+            "AFF4"
         } else if crate::containers::avml::recognized(&magic) {
             let parsed = crate::containers::avml::Avml::parse(&file, job)?;
             segments = parsed.segments();
@@ -1126,6 +1168,7 @@ impl Image {
             scans: std::sync::Mutex::new(crate::resources::Lru::new(
                 crate::resources::Limits::default().scan_cache_bytes,
             )),
+            scan_faults: std::sync::Mutex::new(ScanFaultState::default()),
             physical: std::sync::Mutex::new(PhysicalPages::default()),
             segments,
             digest,
@@ -1133,6 +1176,8 @@ impl Image {
             windows_container,
             hibernation,
             avml,
+            kdump,
+            aff4,
             vm_metadata,
         })
     }
@@ -1142,6 +1187,12 @@ impl Image {
         }
         if let Some(avml) = &self.avml {
             return avml.read(&self.file, address, out);
+        }
+        if let Some(kdump) = &self.kdump {
+            return kdump.read(&self.file, address, out);
+        }
+        if let Some(aff4) = &self.aff4 {
+            return aff4.read(&self.file, address, out);
         }
         address
             .checked_add(out.len() as u64)
@@ -1258,7 +1309,9 @@ impl Image {
             let found = crate::windows_symbols::identify(self, job)?;
             let records = found.iter().map(|c| (c.offset, c.pdb.clone())).collect();
             let _ = self.windows.set(found);
-            self.remember(|value| value.windows = Some(records));
+            if !self.has_scan_faults() {
+                self.remember(|value| value.windows = Some(records));
+            }
         }
         Ok(self.windows.get().context("Windows 识别未完成")?)
     }
@@ -1284,8 +1337,12 @@ impl Image {
         });
     }
     /// Best-effort update of this image's identification manifest. It only
-    /// applies while the manifest still describes the same verified content.
+    /// applies while the manifest still describes the same verified content
+    /// and physical scans have not skipped corrupt units.
     fn remember(&self, update: impl FnOnce(&mut Identification)) {
+        if self.has_scan_faults() {
+            return;
+        }
         let Some((path, digest)) = &self.identification else {
             return;
         };
@@ -1319,8 +1376,36 @@ impl Image {
             while let Some(next) = self.segments.iter().find(|s| s.start == end) {
                 end = next.end;
             }
-            let mut bytes = vec![0; (end - address).min(65536) as usize];
-            self.read(address, &mut bytes)?;
+            let max_len = usize::try_from((end - address).min(65536))?;
+            let mut bytes = vec![0; max_len];
+            let read_res = self.read(address, &mut bytes);
+            if read_res.is_err() {
+                if !self.is_compressed_container() {
+                    read_res?;
+                }
+                bytes.clear();
+                let mut cur = address;
+                let limit = address + max_len as u64;
+                while cur < limit {
+                    let unit_end = self.scan_unit_end(cur, limit).max(cur + 1);
+                    let step = usize::try_from(unit_end - cur)?;
+                    let prev_len = bytes.len();
+                    bytes.resize(prev_len + step, 0);
+                    if let Err(err) = self.read(cur, bytes.at_mut(prev_len..)?) {
+                        bytes.truncate(prev_len);
+                        self.record_read_fault(|| {
+                            format!(
+                                "读取 banner 时遇到损坏或不可读物理区段 {cur:#x}..{unit_end:#x}: {err:#}"
+                            )
+                        });
+                        break;
+                    }
+                    if bytes.at(prev_len..)?.contains(&0) {
+                        break;
+                    }
+                    cur = unit_end;
+                }
+            }
             if !bytes.starts_with(b"Linux version ") {
                 continue;
             }
@@ -1360,7 +1445,160 @@ impl Image {
     pub fn stamp(&self) -> Result<String> {
         Ok(file_stamp(&self.file)?.to_string())
     }
-    /// Sorted, unique physical offsets of `needle`. Results are memoized per image.
+    fn is_compressed_container(&self) -> bool {
+        self.hibernation.is_some()
+            || self.avml.is_some()
+            || self.kdump.is_some()
+            || self.aff4.is_some()
+    }
+    /// Total corrupt/unreadable units skipped during the most complete physical scan pass.
+    pub fn scan_skipped_units(&self) -> u64 {
+        self.scan_faults
+            .lock()
+            .map(|s| s.skipped_units)
+            .unwrap_or(0)
+    }
+    /// Whether any fault-tolerant physical scan or banner read encountered corrupt units.
+    pub fn has_scan_faults(&self) -> bool {
+        self.scan_faults
+            .lock()
+            .map(|s| s.skipped_units > 0 || !s.samples.is_empty() || s.aborted_reason.is_some())
+            .unwrap_or(false)
+    }
+    /// Diagnostics collected when physical scans skip corrupt compressed pages/chunks.
+    pub fn scan_diagnostics(&self) -> Vec<String> {
+        let Ok(state) = self.scan_faults.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(reason) = &state.aborted_reason {
+            out.push(reason.clone());
+        }
+        if state.skipped_units > state.samples.len() as u64 {
+            out.push(format!(
+                "物理扫描共跳过 {} 处损坏/不可读区段（仅保留前 {} 条明细样本）",
+                state.skipped_units,
+                state.samples.len()
+            ));
+        }
+        out.extend(state.samples.iter().cloned());
+        out
+    }
+    fn scan_fault_warning_note(&self) -> Option<String> {
+        let state = self.scan_faults.lock().ok()?;
+        if state.skipped_units == 0 && state.samples.is_empty() && state.aborted_reason.is_none() {
+            return None;
+        }
+        let count = state.skipped_units.max(state.samples.len() as u64);
+        let first = state.samples.first().map_or("", String::as_str);
+        match &state.aborted_reason {
+            Some(reason) => Some(format!(
+                "WARNING: 物理扫描跳过 {count} 处损坏/不可读区段并提前熔断（{reason}；首项：{first}）"
+            )),
+            None => Some(format!(
+                "WARNING: 物理扫描跳过 {count} 处损坏/不可读区段（首项：{first}）"
+            )),
+        }
+    }
+    fn record_scan_fault(&self, pass_skipped: u64, make_message: impl FnOnce() -> String) {
+        if let Ok(mut state) = self.scan_faults.lock() {
+            if pass_skipped > state.skipped_units {
+                state.skipped_units = pass_skipped;
+            }
+            if state.samples.len() < MAX_SCAN_DIAGNOSTIC_SAMPLES {
+                let message = make_message();
+                if !state.samples.iter().any(|existing| existing == &message) {
+                    state.samples.push(message);
+                }
+            }
+        }
+    }
+    fn record_scan_abort(&self, pass_skipped: u64, reason: String) {
+        if let Ok(mut state) = self.scan_faults.lock() {
+            if pass_skipped > state.skipped_units {
+                state.skipped_units = pass_skipped;
+            }
+            if state.aborted_reason.is_none() {
+                state.aborted_reason = Some(reason);
+            }
+        }
+    }
+    fn record_read_fault(&self, make_message: impl FnOnce() -> String) {
+        if let Ok(mut state) = self.scan_faults.lock() {
+            if state.skipped_units == 0 {
+                state.skipped_units = 1;
+            }
+            if state.samples.len() < MAX_SCAN_DIAGNOSTIC_SAMPLES {
+                let message = make_message();
+                if !state.samples.iter().any(|existing| existing == &message) {
+                    state.samples.push(message);
+                }
+            }
+        }
+    }
+    /// Collect container-level incompleteness and physical scan fault diagnostics
+    /// (incomplete kdump unwritten pages, AFF4 unreadable ranges, and skipped
+    /// corrupt compressed pages/chunks).
+    pub fn container_diagnostics(&self) -> Vec<String> {
+        let mut diags = Vec::new();
+        if let Some(kdump) = &self.kdump
+            && kdump.info.incomplete
+            && kdump.info.unwritten_pages > 0
+        {
+            diags.push(format!(
+                "Linux kdump 为不完整转储（DUMP_DH_COMPRESSED_INCOMPLETE）：跳过 {} 个未写入物理页，分析结果仅覆盖已落盘页面",
+                kdump.info.unwritten_pages
+            ));
+        }
+        if let Some(aff4) = &self.aff4
+            && aff4.info.unreadable_ranges > 0
+        {
+            diags.push(format!(
+                "AFF4 容器包含 {} 处不可读物理内存区段（aff4:UnknownData/UnreadableData），分析结果不完整",
+                aff4.info.unreadable_ranges
+            ));
+        }
+        diags.extend(self.scan_diagnostics());
+        diags
+    }
+    /// Propagate container-level incompleteness and fault-tolerant physical scan
+    /// diagnostics into an analysis `Results`, marking it partial (`complete = false`)
+    /// so partial/corrupt outcomes never pollute the complete result cache.
+    pub fn apply_container_diagnostics(&self, result: &mut crate::store::Results) {
+        let extra = self.container_diagnostics();
+        if extra.is_empty() {
+            return;
+        }
+        result.complete = false;
+        for msg in extra {
+            if !result.diagnostics.iter().any(|existing| existing == &msg) {
+                result.diagnostics.push(msg);
+            }
+        }
+    }
+    fn zero_run_end(&self, address: u64, limit: u64) -> Option<u64> {
+        if let Some(aff4) = &self.aff4 {
+            return aff4.zero_run_end(address).map(|e| e.min(limit));
+        }
+        if let Some(kdump) = &self.kdump {
+            return kdump.zero_run_end(address, limit);
+        }
+        None
+    }
+    fn scan_unit_end(&self, address: u64, limit: u64) -> u64 {
+        if let Some(kdump) = &self.kdump {
+            let bs = kdump.block_size();
+            return (address / bs + 1).saturating_mul(bs).min(limit);
+        }
+        if let Some(aff4) = &self.aff4 {
+            return aff4
+                .chunk_end_at(address)
+                .map_or_else(|| address.saturating_add(4096).min(limit), |e| e.min(limit));
+        }
+        ((address >> 12) + 1).saturating_mul(4096).min(limit)
+    }
+    /// Sorted, unique physical offsets of `needle`. Results are memoized per image
+    /// only when the scan completed without skipping corrupt pages/chunks.
     pub fn scan(&self, needle: &[u8], job: &Job) -> Result<Vec<u64>> {
         ensure!(
             !needle.is_empty() && needle.len() <= 65536,
@@ -1369,9 +1607,11 @@ impl Image {
         if let Some(hits) = self.cached_scan(needle) {
             return Ok(hits.to_vec());
         }
-        let mut found = self.scan_pass(&[needle], job)?;
+        let (mut found, had_faults) = self.scan_pass(&[needle], job)?;
         let hits = found.pop().unwrap_or_default();
-        self.remember_scan(needle, &hits);
+        if !had_faults {
+            self.remember_scan(needle, &hits);
+        }
         Ok(hits)
     }
     /// Scan for every not-yet-scanned needle in one pass over the image, so later
@@ -1387,8 +1627,11 @@ impl Image {
         if pending.len() < 2 {
             return Ok(());
         }
-        for (needle, hits) in pending.iter().zip(self.scan_pass(&pending, job)?) {
-            self.remember_scan(needle, &hits);
+        let (results, had_faults) = self.scan_pass(&pending, job)?;
+        if !had_faults {
+            for (needle, hits) in pending.iter().zip(results) {
+                self.remember_scan(needle, &hits);
+            }
         }
         Ok(())
     }
@@ -1404,32 +1647,139 @@ impl Image {
             scans.insert(needle.to_vec(), hits.into(), weight);
         }
     }
-    fn scan_pass(&self, needles: &[&[u8]], job: &Job) -> Result<Vec<Vec<u64>>> {
+    fn scan_pass(&self, needles: &[&[u8]], job: &Job) -> Result<(Vec<Vec<u64>>, bool)> {
         let finders: Vec<_> = needles.iter().map(memchr::memmem::Finder::new).collect();
         let longest = needles.iter().map(|n| n.len()).max().unwrap_or(1);
+        let skip_zeros = needles.iter().all(|n| n.iter().any(|&b| b != 0));
+        let edge = (longest - 1) as u64;
         let mut found = vec![Vec::new(); needles.len()];
         let mut tail = Vec::new();
         let mut previous_end = None;
-        for s in &self.segments {
+        let mut had_faults = false;
+        let mut pass_skipped = 0u64;
+        let mut pass_ok_units = 0u64;
+
+        let feed_zero_skip =
+            |tail: &mut Vec<u8>, cursor: u64, found: &mut [Vec<u64>]| -> Result<()> {
+                let edge_usize = usize::try_from(edge)?;
+                if !tail.is_empty() && edge_usize > 0 {
+                    let ov = tail.len();
+                    tail.resize(ov + edge_usize, 0);
+                    for (finder, hits) in finders.iter().zip(found.iter_mut()) {
+                        for index in finder.find_iter(tail) {
+                            hits.push(cursor - ov as u64 + index as u64);
+                        }
+                    }
+                }
+                tail.clear();
+                tail.resize(edge_usize, 0);
+                Ok(())
+            };
+
+        'scan_segments: for s in &self.segments {
             if previous_end != Some(s.start) {
                 tail.clear();
             }
             let mut position = s.start;
             while position < s.end {
                 job.check()?;
-                let n = (s.end - position).min(4 * 1024 * 1024) as usize;
+                if skip_zeros
+                    && let Some(zero_end) = self.zero_run_end(position, s.end)
+                    && zero_end > position
+                    && zero_end - position > edge.saturating_mul(2)
+                {
+                    feed_zero_skip(&mut tail, position, &mut found)?;
+                    position = zero_end;
+                    continue;
+                }
+                let n = usize::try_from((s.end - position).min(4 * 1024 * 1024))?;
                 let overlap = tail.len();
                 tail.resize(overlap + n, 0);
-                self.read(position, tail.at_mut(overlap..)?)?;
-                for (finder, hits) in finders.iter().zip(&mut found) {
-                    for index in finder.find_iter(&tail) {
-                        hits.push(position - overlap as u64 + index as u64);
+                match self.read(position, tail.at_mut(overlap..)?) {
+                    Ok(()) => {
+                        pass_ok_units = pass_ok_units.saturating_add(1);
+                        for (finder, hits) in finders.iter().zip(&mut found) {
+                            for index in finder.find_iter(&tail) {
+                                hits.push(position - overlap as u64 + index as u64);
+                            }
+                        }
+                        let keep = (longest - 1).min(tail.len());
+                        tail.drain(..tail.len() - keep);
+                        position += n as u64;
+                        job.report(format!("扫描候选: {position:#x}"));
                     }
+                    Err(_) if self.is_compressed_container() => {
+                        // Isolate corrupt page/chunk at exact unit granularity without ever
+                        // zero-filling or synthesizing cross-gap matches.
+                        tail.truncate(overlap);
+                        let window_end = position + n as u64;
+                        let mut cursor = position;
+                        while cursor < window_end {
+                            job.check()?;
+                            if skip_zeros
+                                && let Some(zero_end) = self.zero_run_end(cursor, window_end)
+                                && zero_end > cursor
+                                && zero_end - cursor > edge.saturating_mul(2)
+                            {
+                                feed_zero_skip(&mut tail, cursor, &mut found)?;
+                                cursor = zero_end;
+                                continue;
+                            }
+                            let unit_end = self.scan_unit_end(cursor, window_end).max(cursor + 1);
+                            let unit_len = usize::try_from(unit_end - cursor)?;
+                            let ov = tail.len();
+                            tail.resize(ov + unit_len, 0);
+                            match self.read(cursor, tail.at_mut(ov..)?) {
+                                Ok(()) => {
+                                    pass_ok_units = pass_ok_units.saturating_add(1);
+                                    for (finder, hits) in finders.iter().zip(&mut found) {
+                                        for index in finder.find_iter(&tail) {
+                                            hits.push(cursor - ov as u64 + index as u64);
+                                        }
+                                    }
+                                    let keep = (longest - 1).min(tail.len());
+                                    tail.drain(..tail.len() - keep);
+                                }
+                                Err(unit_err) => {
+                                    had_faults = true;
+                                    pass_skipped = pass_skipped.saturating_add(1);
+                                    tail.clear();
+                                    self.record_scan_fault(pass_skipped, || {
+                                        format!(
+                                            "跳过损坏或不可读物理区段 {cursor:#x}..{unit_end:#x}: {unit_err:#}"
+                                        )
+                                    });
+                                    if pass_skipped <= 3 || pass_skipped.is_multiple_of(64) {
+                                        job.report(format!(
+                                            "物理扫描已跳过 {pass_skipped} 处损坏/不可读区段（最新：{cursor:#x}..{unit_end:#x}）"
+                                        ));
+                                    }
+                                    if pass_ok_units == 0
+                                        && pass_skipped >= MAX_SCAN_FAULTS_TOTAL_LOSS
+                                    {
+                                        let reason = format!(
+                                            "物理扫描触发全损熔断：连续 {pass_skipped} 处物理区段均不可读（已读有效区段为 0），提前终止扫描"
+                                        );
+                                        self.record_scan_abort(pass_skipped, reason.clone());
+                                        job.report(reason);
+                                        break 'scan_segments;
+                                    }
+                                    if pass_skipped >= MAX_SCAN_FAULTS_PER_PASS {
+                                        let reason = format!(
+                                            "物理扫描触发损坏上限熔断：已跳过 {pass_skipped} 处损坏/不可读区段（上限 {MAX_SCAN_FAULTS_PER_PASS}），提前终止剩余区段扫描"
+                                        );
+                                        self.record_scan_abort(pass_skipped, reason.clone());
+                                        job.report(reason);
+                                        break 'scan_segments;
+                                    }
+                                }
+                            }
+                            cursor = unit_end;
+                        }
+                        position = window_end;
+                    }
+                    Err(err) => return Err(err),
                 }
-                let keep = (longest - 1).min(tail.len());
-                tail.drain(..tail.len() - keep);
-                position += n as u64;
-                job.report(format!("扫描候选: {position:#x}"));
             }
             previous_end = Some(s.end);
         }
@@ -1437,7 +1787,7 @@ impl Image {
             hits.sort_unstable();
             hits.dedup();
         }
-        Ok(found)
+        Ok((found, had_faults))
     }
 }
 /// A needle with a proper border (e.g. `aa`) can match at overlapping offsets,
@@ -1684,6 +2034,62 @@ impl<'a> VirtualMemory<'a> {
             }
         }
         bail!("x86 页表缺少叶节点")
+    }
+    /// Conservative skip hint for an explicit zero page-table entry in this
+    /// read-only image. Non-zero non-present entries and unreadable tables
+    /// produce no hint and continue through normal page-by-page reads.
+    pub(crate) fn absent_end(&self, va: u64, limit: u64) -> Option<u64> {
+        if let Some(kind) = self.linux32 {
+            if va > u64::from(u32::MAX) {
+                return None;
+            }
+            return self.with_mapper(kind, |mapper| mapper.absent_end(va, limit));
+        }
+        let bits = self
+            .image
+            .arm64_va_bits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if bits != 0 {
+            if !matches!(bits, 39 | 48) {
+                return None;
+            }
+            let mask = (1u64 << bits) - 1;
+            if va & !mask != 0 && va & !mask != !mask {
+                return None;
+            }
+            let mut table = self.root & 0x0000_ffff_ffff_f000;
+            let levels: &[u32] = if bits == 48 {
+                &[39, 30, 21, 12]
+            } else {
+                &[30, 21, 12]
+            };
+            for &shift in levels {
+                let entry = self.image.u64(table + ((va >> shift) & 511) * 8).ok()?;
+                if entry == 0 {
+                    return Some((va | ((1u64 << shift) - 1)).checked_add(1)?.min(limit));
+                }
+                if entry & 1 == 0 || entry & 2 == 0 || shift == 12 {
+                    return None;
+                }
+                table = entry & 0x0000_ffff_ffff_f000;
+            }
+            return None;
+        }
+        if va >> 47 != 0 && va >> 47 != 0x1ffff {
+            return None;
+        }
+        let mut table = self.root & 0x000f_ffff_ffff_f000;
+        for shift in [39, 30, 21, 12] {
+            let entry = self.image.u64(table + ((va >> shift) & 511) * 8).ok()?;
+            if entry == 0 {
+                return Some((va | ((1u64 << shift) - 1)).checked_add(1)?.min(limit));
+            }
+            if entry & 1 == 0 || entry & 128 != 0 || shift == 12 {
+                return None;
+            }
+            table = entry & 0x000f_ffff_ffff_f000;
+        }
+        None
     }
     pub fn read(&self, mut va: u64, mut out: &mut [u8]) -> Result<()> {
         if let Some(kind) = self.linux32 {

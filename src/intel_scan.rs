@@ -203,6 +203,16 @@ impl<'a> Mapper<'a> {
             )
         })
     }
+    /// Conservative skip hint for an explicit zero page-table entry.
+    pub(crate) fn absent_end(&mut self, at: u64, limit: u64) -> Option<u64> {
+        match self.translate(at) {
+            Ok(_) => None,
+            Err(fault) if fault.entry == 0 && fault.bits < 64 => {
+                Some((at | ((1u64 << fault.bits) - 1)).checked_add(1)?.min(limit))
+            }
+            Err(_) => None,
+        }
+    }
     fn captured(&self, at: u64, length: u64) -> bool {
         let Some(end) = at.checked_add(length) else {
             return false;
