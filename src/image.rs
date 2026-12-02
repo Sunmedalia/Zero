@@ -45,6 +45,8 @@ pub struct Image {
     pub windows_container: Option<crate::windows::container::Metadata>,
     pub hibernation: Option<crate::windows::hiber::Hibernation>,
     pub avml: Option<crate::containers::avml::Avml>,
+    pub kdump: Option<crate::containers::kdump::Kdump>,
+    pub aff4: Option<crate::containers::aff4::Aff4>,
     pub vm_metadata: Option<crate::containers::VmMetadata>,
 }
 
@@ -916,7 +918,11 @@ impl Image {
         let mut image = Self::from_file_with_companion(file, companion.as_deref(), digest, job)?;
         image._cache_guard = Some(guard);
         let mut physical = Vec::new();
-        if image.hibernation.is_some() || image.avml.is_some() {
+        if image.hibernation.is_some()
+            || image.avml.is_some()
+            || image.kdump.is_some()
+            || image.aff4.is_some()
+        {
             physical = image.scan(b"Linux version ", job)?;
         } else {
             let _ = image
@@ -1027,6 +1033,8 @@ impl Image {
         let mut windows_container = None;
         let mut hibernation = None;
         let mut avml = None;
+        let mut kdump = None;
+        let mut aff4 = None;
         let mut vm_metadata = None;
         let format = if let Some(cp_path) = companion {
             let parsed = crate::containers::vmware::parse_with_companion(&file, cp_path, job)?;
@@ -1054,6 +1062,18 @@ impl Image {
             segments = parsed.segments;
             vm_metadata = Some(parsed.metadata);
             parsed.format
+        } else if crate::containers::kdump::recognized(&file, &magic) {
+            let (parsed, metadata) = crate::containers::kdump::Kdump::parse(&file, job)?;
+            segments = parsed.segments();
+            kdump = Some(parsed);
+            vm_metadata = Some(metadata);
+            "Linux kdump"
+        } else if crate::containers::aff4::recognized(&file, &magic) {
+            let (parsed, metadata) = crate::containers::aff4::Aff4::parse(&file, job)?;
+            segments = parsed.segments();
+            aff4 = Some(parsed);
+            vm_metadata = Some(metadata);
+            "AFF4"
         } else if crate::containers::avml::recognized(&magic) {
             let parsed = crate::containers::avml::Avml::parse(&file, job)?;
             segments = parsed.segments();
@@ -1133,6 +1153,8 @@ impl Image {
             windows_container,
             hibernation,
             avml,
+            kdump,
+            aff4,
             vm_metadata,
         })
     }
@@ -1142,6 +1164,12 @@ impl Image {
         }
         if let Some(avml) = &self.avml {
             return avml.read(&self.file, address, out);
+        }
+        if let Some(kdump) = &self.kdump {
+            return kdump.read(&self.file, address, out);
+        }
+        if let Some(aff4) = &self.aff4 {
+            return aff4.read(&self.file, address, out);
         }
         address
             .checked_add(out.len() as u64)

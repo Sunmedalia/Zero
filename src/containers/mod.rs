@@ -1,12 +1,16 @@
-//! Virtualization and cloud-native memory container parsers.
+//! Virtualization, crash dump, and forensic memory container parsers.
 //!
 //! Covers:
 //! - QEMU/KVM ELF Core dumps (`virsh dump --memory-only` / `dump-guest-memory`)
 //! - VMware `.vmsn` / `.vmss` / `.vmsst` + `.vmem` snapshots
 //! - AVML Snappy-compressed LiME v2 images (`avml --compress`)
-//! - Pure-Rust Snappy block/framed decompression for AVML
+//! - Linux `makedumpfile` / kdump compressed dumps (`KDUMP   ` v1–v6)
+//! - AFF4 / Rekall forensic containers (ZIP/ZIP64, `information.turtle`, Map/Bevy)
+//! - Pure-Rust Snappy block/framed decompression for AVML, kdump, and AFF4
+pub mod aff4;
 pub mod avml;
 pub mod elf;
+pub mod kdump;
 pub mod snappy;
 #[cfg(test)]
 mod tests;

@@ -437,3 +437,1238 @@ fn vmware_companion_edit_changes_image_digest() -> anyhow::Result<()> {
     assert_ne!(first_digest, second.digest);
     Ok(())
 }
+
+// ---------- Kdump synthetic builders & tests ----------
+
+#[derive(Clone, Copy)]
+enum TestKdumpAbi {
+    X86_64,
+    I686,
+    Armv7,
+    S390xBe,
+}
+
+#[derive(Clone)]
+struct KdumpPageSpec {
+    pfn: u64,
+    in_bitmap1: bool,
+    in_bitmap2: bool,
+    flags: u32,
+    payload: Vec<u8>,
+    override_offset: Option<u64>,
+}
+
+struct KdumpBuildOpts<'a> {
+    version: u32,
+    abi: TestKdumpAbi,
+    block_size: u32,
+    status: u32,
+    dump_level: u32,
+    max_mapnr: u64,
+    split_range: Option<(u64, u64)>,
+    phys_base: u64,
+    vmcoreinfo: Option<&'a str>,
+    elf_notes: Option<&'a [u8]>,
+    pages: Vec<KdumpPageSpec>,
+}
+
+fn write_u32_end(buf: &mut [u8], at: usize, val: u32, be: bool) {
+    let bytes = if be {
+        val.to_be_bytes()
+    } else {
+        val.to_le_bytes()
+    };
+    buf[at..at + 4].copy_from_slice(&bytes);
+}
+
+fn write_u64_end(buf: &mut [u8], at: usize, val: u64, be: bool) {
+    let bytes = if be {
+        val.to_be_bytes()
+    } else {
+        val.to_le_bytes()
+    };
+    buf[at..at + 8].copy_from_slice(&bytes);
+}
+
+fn compress_zlib(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn compress_raw_deflate(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn compress_zstd(data: &[u8]) -> Vec<u8> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn build_kdump(opts: &KdumpBuildOpts<'_>) -> Vec<u8> {
+    let bs = opts.block_size as usize;
+    let be = matches!(opts.abi, TestKdumpAbi::S390xBe);
+    let machine = match opts.abi {
+        TestKdumpAbi::X86_64 => "x86_64",
+        TestKdumpAbi::I686 => "i686",
+        TestKdumpAbi::Armv7 => "armv7l",
+        TestKdumpAbi::S390xBe => "s390x",
+    };
+
+    let single_bm_bytes = (opts.max_mapnr as usize).div_ceil(8).div_ceil(bs) * bs;
+    let bitmap_blocks = ((single_bm_bytes * 2) / bs) as u32;
+    let sub_hdr_blocks = 1u32;
+
+    let mut hdr = vec![0u8; bs];
+    hdr[0..8].copy_from_slice(kdump::KDUMP_SIGNATURE);
+    write_u32_end(&mut hdr, 8, opts.version, be);
+    hdr[12..17].copy_from_slice(b"Linux");
+    hdr[142..153].copy_from_slice(b"6.8.0-kdump");
+    hdr[272..272 + machine.len()].copy_from_slice(machine.as_bytes());
+    let base = match opts.abi {
+        TestKdumpAbi::X86_64 | TestKdumpAbi::S390xBe => 424usize,
+        TestKdumpAbi::I686 | TestKdumpAbi::Armv7 => 412usize,
+    };
+    write_u32_end(&mut hdr, base, opts.status, be);
+    write_u32_end(&mut hdr, base + 4, opts.block_size, be);
+    write_u32_end(&mut hdr, base + 8, sub_hdr_blocks, be);
+    write_u32_end(&mut hdr, base + 12, bitmap_blocks, be);
+    write_u32_end(
+        &mut hdr,
+        base + 16,
+        if opts.version >= 6 && opts.max_mapnr > u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            opts.max_mapnr as u32
+        },
+        be,
+    );
+    write_u32_end(&mut hdr, base + 36, 4, be); // nr_cpus
+
+    let mut sub = vec![0u8; bs * sub_hdr_blocks as usize];
+    let mut extra_cursor = 256usize;
+    let (vmcore_off, vmcore_sz) = if let Some(info) = opts.vmcoreinfo {
+        let off = bs as u64 + extra_cursor as u64;
+        sub[extra_cursor..extra_cursor + info.len()].copy_from_slice(info.as_bytes());
+        extra_cursor += info.len() + 16;
+        (off, info.len() as u64)
+    } else {
+        (0, 0)
+    };
+    let (note_off, note_sz) = if let Some(notes) = opts.elf_notes {
+        let off = bs as u64 + extra_cursor as u64;
+        sub[extra_cursor..extra_cursor + notes.len()].copy_from_slice(notes);
+        (off, notes.len() as u64)
+    } else {
+        (0, 0)
+    };
+
+    let (split_flag, s_pfn, e_pfn) = match opts.split_range {
+        Some((s, e)) => (1u32, s, e),
+        None => (0u32, 0u64, 0u64),
+    };
+    match opts.abi {
+        TestKdumpAbi::X86_64 | TestKdumpAbi::S390xBe => {
+            write_u64_end(&mut sub, 0, opts.phys_base, be);
+            write_u32_end(&mut sub, 8, opts.dump_level, be);
+            if opts.version >= 2 {
+                write_u32_end(&mut sub, 12, split_flag, be);
+                write_u64_end(&mut sub, 16, s_pfn, be);
+                write_u64_end(&mut sub, 24, e_pfn, be);
+            }
+            if opts.version >= 3 {
+                write_u64_end(&mut sub, 32, vmcore_off, be);
+                write_u64_end(&mut sub, 40, vmcore_sz, be);
+            }
+            if opts.version >= 4 {
+                write_u64_end(&mut sub, 48, note_off, be);
+                write_u64_end(&mut sub, 56, note_sz, be);
+            }
+            if opts.version >= 6 {
+                write_u64_end(&mut sub, 80, s_pfn, be);
+                write_u64_end(&mut sub, 88, e_pfn, be);
+                write_u64_end(&mut sub, 96, opts.max_mapnr, be);
+            }
+        }
+        TestKdumpAbi::I686 => {
+            write_u32_end(&mut sub, 0, opts.phys_base as u32, be);
+            write_u32_end(&mut sub, 4, opts.dump_level, be);
+            if opts.version >= 2 {
+                write_u32_end(&mut sub, 8, split_flag, be);
+                write_u32_end(&mut sub, 12, s_pfn as u32, be);
+                write_u32_end(&mut sub, 16, e_pfn as u32, be);
+            }
+            if opts.version >= 3 {
+                write_u64_end(&mut sub, 20, vmcore_off, be);
+                write_u32_end(&mut sub, 28, vmcore_sz as u32, be);
+            }
+            if opts.version >= 4 {
+                write_u64_end(&mut sub, 32, note_off, be);
+                write_u32_end(&mut sub, 40, note_sz as u32, be);
+            }
+            if opts.version >= 6 {
+                write_u64_end(&mut sub, 56, s_pfn, be);
+                write_u64_end(&mut sub, 64, e_pfn, be);
+                write_u64_end(&mut sub, 72, opts.max_mapnr, be);
+            }
+        }
+        TestKdumpAbi::Armv7 => {
+            write_u32_end(&mut sub, 0, opts.phys_base as u32, be);
+            write_u32_end(&mut sub, 4, opts.dump_level, be);
+            if opts.version >= 2 {
+                write_u32_end(&mut sub, 8, split_flag, be);
+                write_u32_end(&mut sub, 12, s_pfn as u32, be);
+                write_u32_end(&mut sub, 16, e_pfn as u32, be);
+            }
+            if opts.version >= 3 {
+                write_u64_end(&mut sub, 24, vmcore_off, be);
+                write_u32_end(&mut sub, 32, vmcore_sz as u32, be);
+            }
+            if opts.version >= 4 {
+                write_u64_end(&mut sub, 40, note_off, be);
+                write_u32_end(&mut sub, 48, note_sz as u32, be);
+            }
+            if opts.version >= 6 {
+                write_u64_end(&mut sub, 72, s_pfn, be);
+                write_u64_end(&mut sub, 80, e_pfn, be);
+                write_u64_end(&mut sub, 88, opts.max_mapnr, be);
+            }
+        }
+    }
+
+    let mut bm1 = vec![0u8; single_bm_bytes];
+    let mut bm2 = vec![0u8; single_bm_bytes];
+    let mut dumped_pages: Vec<&KdumpPageSpec> = Vec::new();
+    for p in &opts.pages {
+        let byte_idx = (p.pfn >> 3) as usize;
+        let bit = 1u8 << (p.pfn & 7);
+        if p.in_bitmap1 {
+            bm1[byte_idx] |= bit;
+        }
+        if p.in_bitmap2 {
+            bm2[byte_idx] |= bit;
+            if opts
+                .split_range
+                .is_none_or(|(s, e)| p.pfn >= s && p.pfn < e)
+            {
+                dumped_pages.push(p);
+            }
+        }
+    }
+    dumped_pages.sort_by_key(|p| p.pfn);
+
+    let desc_offset = bs * (1 + sub_hdr_blocks as usize + bitmap_blocks as usize);
+    let data_base = desc_offset + dumped_pages.len() * 24;
+    let mut desc_buf = Vec::with_capacity(dumped_pages.len() * 24);
+    let mut data_buf = Vec::new();
+
+    for p in dumped_pages {
+        let mut entry = [0u8; 24];
+        let (off, sz) = if let Some(ov) = p.override_offset {
+            (ov, p.payload.len() as u32)
+        } else {
+            let off = (data_base + data_buf.len()) as u64;
+            data_buf.extend_from_slice(&p.payload);
+            (off, p.payload.len() as u32)
+        };
+        write_u64_end(&mut entry, 0, off, be);
+        write_u32_end(&mut entry, 8, sz, be);
+        write_u32_end(&mut entry, 12, p.flags, be);
+        desc_buf.extend_from_slice(&entry);
+    }
+
+    let mut out = Vec::with_capacity(data_base + data_buf.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&sub);
+    out.extend_from_slice(&bm1);
+    out.extend_from_slice(&bm2);
+    out.extend_from_slice(&desc_buf);
+    out.extend_from_slice(&data_buf);
+    out
+}
+
+fn build_elf_vmcoreinfo_note(text: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let name = b"VMCOREINFO\0";
+    let desc = text.as_bytes();
+    buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(name);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    buf.extend_from_slice(desc);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    buf
+}
+
+#[test]
+fn kdump_v1_through_v6_headers_all_codecs_and_vmcoreinfo() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+    let job = Job::default();
+
+    // 5 pages across PFN 0..5, one for each compression format, with a banner straddling PFN 0 -> PFN 1!
+    let mut p0 = vec![0x11u8; 4096];
+    let mut p1 = vec![0x22u8; 4096];
+    let p2 = vec![0x33u8; 4096];
+    let p3 = vec![0x44u8; 4096];
+    let p4 = vec![0x55u8; 4096];
+    let banner = b"Linux version 6.8.0-kdump-multi (gcc)\0";
+    p0[4086..4096].copy_from_slice(&banner[..10]);
+    p1[0..banner.len() - 10].copy_from_slice(&banner[10..]);
+
+    let make_pages = || {
+        vec![
+            KdumpPageSpec {
+                pfn: 0,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: 0, // raw uncompressed
+                payload: p0.clone(),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 1,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: compress_zlib(&p1),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 2,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_LZO,
+                payload: kdump::encode_lzo1x_literals_only(&p2),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 3,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_SNAPPY,
+                payload: snappy::encode_raw_literals(&p3),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 4,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZSTD,
+                payload: compress_zstd(&p4),
+                override_offset: None,
+            },
+        ]
+    };
+
+    for version in 1..=6u32 {
+        let vmcore_str =
+            format!("OSRELEASE=6.8.0-v{version}\nPAGESIZE=4096\nKERNELOFFSET=100000\n");
+        let elf_note = build_elf_vmcoreinfo_note(&vmcore_str);
+        let bytes = build_kdump(&KdumpBuildOpts {
+            version,
+            abi: TestKdumpAbi::X86_64,
+            block_size: 4096,
+            status: kdump::DUMP_DH_COMPRESSED_ZSTD,
+            dump_level: 0,
+            max_mapnr: 8,
+            split_range: (version == 2).then_some((0, 5)),
+            phys_base: 0x0100_0000,
+            vmcoreinfo: (version >= 3 && version != 4).then_some(vmcore_str.as_str()),
+            elf_notes: (version == 4).then_some(elf_note.as_slice()),
+            pages: make_pages(),
+        });
+        let path = dir.path().join(format!("dump-v{version}.kdump"));
+        fs::write(&path, &bytes)?;
+
+        let img = Image::open(&path, &cache, &job)?;
+        assert_eq!(img.format, "Linux kdump");
+        let k = img.kdump.as_ref().expect("kdump");
+        assert_eq!(k.info.header_version, version);
+        assert_eq!(k.info.dumped_pages, 5);
+
+        // Verify cross-page banner read & scan
+        let mut cross = vec![0u8; banner.len()];
+        img.read(4086, &mut cross)?;
+        assert_eq!(cross, banner);
+        let banners = img.banners(&job)?;
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].0, 4086);
+        assert_eq!(banners[0].1, banner);
+
+        // Verify every codec page
+        for (pfn, expected_byte) in [(2u64, 0x33u8), (3, 0x44), (4, 0x55)] {
+            let mut got = [0u8; 16];
+            img.read(pfn * 4096 + 128, &mut got)?;
+            assert_eq!(got, [expected_byte; 16], "v{version} pfn {pfn}");
+        }
+
+        // Verify VMCOREINFO extraction in v3+ (direct in v3/v5/v6, ELF PT_NOTE fallback in v4)
+        let vm = img.vm_metadata.as_ref().expect("vm_metadata");
+        assert_eq!(vm.architecture.as_deref(), Some("x86_64"));
+        if version >= 3 {
+            assert!(
+                vm.vmcoreinfo
+                    .as_deref()
+                    .unwrap()
+                    .contains(&format!("OSRELEASE=6.8.0-v{version}")),
+                "v{version} vmcoreinfo"
+            );
+        } else {
+            assert!(vm.vmcoreinfo.is_none());
+        }
+
+        // Cache reuse via open_identified
+        let reopened = Image::open_identified(&path, &cache, &job)?;
+        assert_eq!(reopened.format, "Linux kdump");
+        assert_eq!(reopened.banners(&job)?, banners);
+    }
+    Ok(())
+}
+
+#[test]
+fn kdump_bitmap_distinguishes_present_filtered_zero_excluded_holes_and_high_rank()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+    let job = Job::default();
+
+    // Span > 512 PFNs (PFN 0, 1, 2, 3, and PFN 600) to exercise multi-block rank_prefix!
+    let p0 = vec![0xaau8; 4096];
+    let mut p600 = vec![0xbbu8; 4096];
+    p600[0..8].copy_from_slice(b"HIGH_PFN");
+    let pages = vec![
+        KdumpPageSpec {
+            pfn: 0,
+            in_bitmap1: true,
+            in_bitmap2: true,
+            flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+            payload: compress_zlib(&p0),
+            override_offset: None,
+        },
+        KdumpPageSpec {
+            pfn: 1,
+            in_bitmap1: true,
+            in_bitmap2: false, // filtered page
+            flags: 0,
+            payload: Vec::new(),
+            override_offset: None,
+        },
+        // PFN 2: bitmap1=0, bitmap2=0 -> physical memory hole!
+        KdumpPageSpec {
+            pfn: 600,
+            in_bitmap1: true,
+            in_bitmap2: true,
+            flags: kdump::DUMP_DH_COMPRESSED_ZSTD,
+            payload: compress_zstd(&p600),
+            override_offset: None,
+        },
+    ];
+
+    // 1. dump_level == DL_EXCLUDE_ZERO (0x1): PFN 1 is provably a filtered zero page!
+    let zero_only = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZSTD,
+        dump_level: kdump::DL_EXCLUDE_ZERO,
+        max_mapnr: 640,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: pages.clone(),
+    });
+    let path_z = dir.path().join("zero_only.kdump");
+    fs::write(&path_z, &zero_only)?;
+    let img_z = Image::open(&path_z, &cache, &job)?;
+    let info_z = &img_z.kdump.as_ref().unwrap().info;
+    assert_eq!(info_z.ram_pages, 3);
+    assert_eq!(info_z.dumped_pages, 2);
+    assert_eq!(info_z.filtered_zero_pages, 1);
+    assert_eq!(info_z.excluded_pages, 0);
+
+    // PFN 0 + PFN 1 are contiguous readable bytes (0xaa then 0x00)
+    let mut span = [0xffu8; 8];
+    img_z.read(4092, &mut span)?;
+    assert_eq!(span, [0xaa, 0xaa, 0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00]);
+    // PFN 2 is a physical hole -> error!
+    assert!(img_z.read(2 * 4096, &mut span).is_err());
+    // PFN 600 across rank checkpoint reads accurately!
+    let mut hi = [0u8; 8];
+    img_z.read(600 * 4096, &mut hi)?;
+    assert_eq!(&hi, b"HIGH_PFN");
+
+    // 2. dump_level == 0x1f (excludes cache/user/free in addition to zero):
+    // PFN 1 is excluded non-provably-zero -> MUST return an explicit error, NOT zeros!
+    let multi_excl = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZSTD,
+        dump_level: 0x1f,
+        max_mapnr: 640,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages,
+    });
+    let path_e = dir.path().join("excluded.kdump");
+    fs::write(&path_e, &multi_excl)?;
+    let img_e = Image::open(&path_e, &cache, &job)?;
+    let info_e = &img_e.kdump.as_ref().unwrap().info;
+    assert_eq!(info_e.filtered_zero_pages, 0);
+    assert_eq!(info_e.excluded_pages, 1);
+    let err = img_e.read(4096, &mut span).unwrap_err().to_string();
+    assert!(err.contains("过滤排除"), "{err}");
+    // PFN 600 still readable
+    img_e.read(600 * 4096, &mut hi)?;
+    assert_eq!(&hi, b"HIGH_PFN");
+    Ok(())
+}
+
+#[test]
+fn kdump_32bit_x86_arm_and_big_endian_headers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let job = Job::default();
+
+    for (abi, expected_arch, tag) in [
+        (TestKdumpAbi::I686, "x86", "i686"),
+        (TestKdumpAbi::Armv7, "arm", "armv7"),
+        (TestKdumpAbi::S390xBe, "s390x", "s390x-be"),
+    ] {
+        let mut page = vec![0u8; 4096];
+        page[0..8].copy_from_slice(b"ABI_TEST");
+        let vmcore = format!("OSRELEASE=6.6.0-{tag}\nPAGESIZE=4096\n");
+        let bytes = build_kdump(&KdumpBuildOpts {
+            version: 6,
+            abi,
+            block_size: 4096,
+            status: kdump::DUMP_DH_COMPRESSED_ZLIB,
+            dump_level: 0,
+            max_mapnr: 4,
+            split_range: None,
+            phys_base: 0x1000,
+            vmcoreinfo: Some(&vmcore),
+            elf_notes: None,
+            pages: vec![KdumpPageSpec {
+                pfn: 1,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: compress_zlib(&page),
+                override_offset: None,
+            }],
+        });
+        let path = dir.path().join(format!("{tag}.vmcore"));
+        fs::write(&path, &bytes)?;
+        let img = Image::from_file(fs::File::open(&path)?, tag.into())?;
+        assert_eq!(img.format, "Linux kdump");
+        let vm = img.vm_metadata.as_ref().unwrap();
+        assert_eq!(vm.architecture.as_deref(), Some(expected_arch));
+        assert!(vm.vmcoreinfo.as_deref().unwrap().contains(tag));
+        let mut got = [0u8; 8];
+        img.read(4096, &mut got)?;
+        assert_eq!(&got, b"ABI_TEST");
+        assert!(img.read(0, &mut got).is_err());
+        let _ = &job;
+    }
+    Ok(())
+}
+
+#[test]
+fn kdump_corrupt_truncated_incomplete_and_cancelled_diagnostics() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let job = Job::default();
+
+    // 1. Corrupt compressed page + healthy page in the same kdump:
+    // on-demand open succeeds, healthy page reads cleanly, corrupt page emits explicit error!
+    let good = vec![0x77u8; 4096];
+    let mixed = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_ZLIB,
+        dump_level: 0,
+        max_mapnr: 4,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: vec![
+            KdumpPageSpec {
+                pfn: 0,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: compress_zlib(&good),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 1,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB,
+                payload: vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x11], // invalid zlib stream
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 2,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: kdump::DUMP_DH_COMPRESSED_ZLIB | kdump::DUMP_DH_COMPRESSED_ZSTD, // conflicting
+                payload: vec![1, 2, 3, 4],
+                override_offset: None,
+            },
+        ],
+    });
+    let mixed_path = dir.path().join("corrupt_page.kdump");
+    fs::write(&mixed_path, &mixed)?;
+    let img = Image::from_file(fs::File::open(&mixed_path)?, "corrupt".into())?;
+    let mut buf = [0u8; 8];
+    img.read(0, &mut buf)?;
+    assert_eq!(buf, [0x77; 8]);
+    let err_zlib = img.read(4096, &mut buf).unwrap_err().to_string();
+    assert!(
+        err_zlib.contains("zlib") && err_zlib.contains("0x1"),
+        "{err_zlib}"
+    );
+    let err_flags = img.read(8192, &mut buf).unwrap_err().to_string();
+    assert!(err_flags.contains("冲突"), "{err_flags}");
+
+    // 2. Incomplete dump with unwritten page (offset=0, size=0)
+    let incomplete = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: kdump::DUMP_DH_COMPRESSED_INCOMPLETE,
+        dump_level: 0,
+        max_mapnr: 4,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: vec![
+            KdumpPageSpec {
+                pfn: 0,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: 0,
+                payload: good.clone(),
+                override_offset: None,
+            },
+            KdumpPageSpec {
+                pfn: 1,
+                in_bitmap1: true,
+                in_bitmap2: true,
+                flags: 0,
+                payload: Vec::new(),
+                override_offset: Some(0),
+            },
+        ],
+    });
+    let inc_path = dir.path().join("incomplete.kdump");
+    fs::write(&inc_path, &incomplete)?;
+    let img_inc = Image::from_file(fs::File::open(&inc_path)?, "inc".into())?;
+    assert!(img_inc.kdump.as_ref().unwrap().info.incomplete);
+    img_inc.read(0, &mut buf)?;
+    assert_eq!(buf, [0x77; 8]);
+    assert!(img_inc.read(4096, &mut buf).is_err());
+
+    // 3. Invalid header version (7) and inconsistent bitmap2 > bitmap1 and truncated page_desc
+    let mut bad_ver = mixed.clone();
+    bad_ver[8..12].copy_from_slice(&7u32.to_le_bytes());
+    let bad_ver_path = dir.path().join("bad_ver.kdump");
+    fs::write(&bad_ver_path, &bad_ver)?;
+    assert!(Image::from_file(fs::File::open(&bad_ver_path)?, "badv".into()).is_err());
+
+    let bad_bm = build_kdump(&KdumpBuildOpts {
+        version: 6,
+        abi: TestKdumpAbi::X86_64,
+        block_size: 4096,
+        status: 0,
+        dump_level: 0,
+        max_mapnr: 4,
+        split_range: None,
+        phys_base: 0,
+        vmcoreinfo: None,
+        elf_notes: None,
+        pages: vec![KdumpPageSpec {
+            pfn: 0,
+            in_bitmap1: false,
+            in_bitmap2: true, // invalid: dumped bit set in non-RAM hole
+            flags: 0,
+            payload: good,
+            override_offset: None,
+        }],
+    });
+    let bad_bm_path = dir.path().join("bad_bm.kdump");
+    fs::write(&bad_bm_path, &bad_bm)?;
+    assert!(Image::from_file(fs::File::open(&bad_bm_path)?, "badbm".into()).is_err());
+
+    // Truncated page_desc table
+    let trunc_path = dir.path().join("trunc.kdump");
+    fs::write(&trunc_path, &mixed[..4096 * 4 + 10])?;
+    assert!(Image::from_file(fs::File::open(&trunc_path)?, "trunc".into()).is_err());
+
+    // 4. Job cancellation aborts Kdump::parse immediately
+    let cancelled = Job::default();
+    cancelled
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = kdump::Kdump::parse(&fs::File::open(&mixed_path)?, &cancelled)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("取消") || err.contains("cancelled"), "{err}");
+    let _ = &job;
+    Ok(())
+}
+
+// ---------- AFF4 synthetic builders & tests ----------
+
+#[derive(Clone, Copy)]
+enum BevyIndexStyle {
+    U32Offsets,
+    U32OffsetsSentinel,
+    U32Pairs,
+    U64U32Pairs,
+}
+
+fn encode_bevy(
+    chunks: &[&[u8]],
+    codec: aff4::CompressionCodec,
+    style: BevyIndexStyle,
+    force_raw_chunk_idx: Option<usize>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    let mut lengths = Vec::new();
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let off = data.len() as u64;
+        let stored = if force_raw_chunk_idx == Some(idx) {
+            chunk.to_vec()
+        } else {
+            match codec {
+                aff4::CompressionCodec::Stored => chunk.to_vec(),
+                aff4::CompressionCodec::Zlib => compress_zlib(chunk),
+                aff4::CompressionCodec::RawDeflate => compress_raw_deflate(chunk),
+                aff4::CompressionCodec::Snappy => snappy::encode_raw_literals(chunk),
+                aff4::CompressionCodec::Zstd => compress_zstd(chunk),
+            }
+        };
+        offsets.push(off);
+        lengths.push(stored.len() as u32);
+        data.extend_from_slice(&stored);
+    }
+
+    let index = match style {
+        BevyIndexStyle::U32Offsets => {
+            let mut idx = Vec::new();
+            for off in offsets {
+                idx.extend_from_slice(&(off as u32).to_le_bytes());
+            }
+            Some(idx)
+        }
+        BevyIndexStyle::U32OffsetsSentinel => {
+            let mut idx = Vec::new();
+            for off in offsets {
+                idx.extend_from_slice(&(off as u32).to_le_bytes());
+            }
+            idx.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            Some(idx)
+        }
+        BevyIndexStyle::U32Pairs => {
+            let mut idx = Vec::new();
+            for (off, len) in offsets.into_iter().zip(lengths) {
+                idx.extend_from_slice(&(off as u32).to_le_bytes());
+                idx.extend_from_slice(&len.to_le_bytes());
+            }
+            Some(idx)
+        }
+        BevyIndexStyle::U64U32Pairs => {
+            let mut idx = Vec::new();
+            for (off, len) in offsets.into_iter().zip(lengths) {
+                idx.extend_from_slice(&off.to_le_bytes());
+                idx.extend_from_slice(&len.to_le_bytes());
+            }
+            Some(idx)
+        }
+    };
+    (data, index)
+}
+
+fn push_aff4_map_entry(buf: &mut Vec<u8>, mapped: u64, len: u64, target_off: u64, target_id: u32) {
+    buf.extend_from_slice(&mapped.to_le_bytes());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&target_off.to_le_bytes());
+    buf.extend_from_slice(&target_id.to_le_bytes());
+}
+
+fn write_zip_entries(entries: &[(&str, &[u8], zip::CompressionMethod)]) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        for &(name, data, method) in entries {
+            let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn aff4_map_all_codecs_bevies_sparse_zero_symbolic_and_holes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+    let job = Job::default();
+
+    let vol = "aff4://11111111-2222-3333-4444-555555555555";
+    let chunk_size = 1024usize;
+
+    // Stream 0 (Stored, 2 bevies with 2 chunks/bevy = 3 chunks = 3072 bytes):
+    // banner straddles chunk 0 -> chunk 1 boundary!
+    let mut s0_c0 = vec![0x10u8; chunk_size];
+    let mut s0_c1 = vec![0x11u8; chunk_size];
+    let s0_c2 = vec![0x12u8; chunk_size];
+    let banner = b"Linux version 6.8.0-aff4-test (clang)\0";
+    s0_c0[chunk_size - 12..chunk_size].copy_from_slice(&banner[..12]);
+    s0_c1[0..banner.len() - 12].copy_from_slice(&banner[12..]);
+    let (s0_b0, s0_b0_idx) = encode_bevy(
+        &[&s0_c0, &s0_c1],
+        aff4::CompressionCodec::Stored,
+        BevyIndexStyle::U32Offsets,
+        None,
+    );
+    let (s0_b1, s0_b1_idx) = encode_bevy(
+        &[&s0_c2],
+        aff4::CompressionCodec::Stored,
+        BevyIndexStyle::U32Offsets,
+        None,
+    );
+
+    // Stream 1 (Zlib rfc1950, 12-byte u64+u32 AFF4 v1.0a index, chunk 1 raw-incompressible fallback)
+    let s1_c0 = vec![0x21u8; chunk_size];
+    let s1_c1: Vec<u8> = (0..chunk_size).map(|i| ((i * 73) ^ 0x5a) as u8).collect();
+    let (s1_b0, s1_b0_idx) = encode_bevy(
+        &[&s1_c0, &s1_c1],
+        aff4::CompressionCodec::Zlib,
+        BevyIndexStyle::U64U32Pairs,
+        Some(1),
+    );
+
+    // Stream 2 (Raw Deflate rfc1951, 8-byte u32+u32 index)
+    let s2_c0 = vec![0x31u8; chunk_size];
+    let (s2_b0, s2_b0_idx) = encode_bevy(
+        &[&s2_c0],
+        aff4::CompressionCodec::RawDeflate,
+        BevyIndexStyle::U32Pairs,
+        None,
+    );
+
+    // Stream 3 (Snappy, sentinel-terminated u32 offset index)
+    let s3_c0 = vec![0x41u8; chunk_size];
+    let s3_c1 = vec![0x42u8; 512]; // partial tail chunk
+    let (s3_b0, s3_b0_idx) = encode_bevy(
+        &[&s3_c0, &s3_c1],
+        aff4::CompressionCodec::Snappy,
+        BevyIndexStyle::U32OffsetsSentinel,
+        None,
+    );
+
+    // Stream 4 (Zstd, u32 offset index)
+    let s4_c0 = vec![0x51u8; chunk_size];
+    let (s4_b0, s4_b0_idx) = encode_bevy(
+        &[&s4_c0],
+        aff4::CompressionCodec::Zstd,
+        BevyIndexStyle::U32Offsets,
+        None,
+    );
+
+    let turtle = format!(
+        r#"
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix aff4: <http://aff4.org/Schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<{vol}>
+    a aff4:ZipVolume ;
+    aff4:tool "ZeroSyntheticAff4" ;
+    aff4:caseName "Track3Test" .
+
+<{vol}/PhysicalMemory>
+    a aff4:Map, aff4:Image ;
+    aff4:category aff4:memory/physical ;
+    aff4:architecture "x86_64" ;
+    aff4:size 131072 .
+
+<{vol}/s0>
+    a aff4:ImageStream ;
+    aff4:chunkSize {chunk_size} ;
+    aff4:chunksPerSegment 2 ;
+    aff4:compressionMethod aff4:Stored ;
+    aff4:size 3072 .
+
+<{vol}/s1>
+    a aff4:ImageStream ;
+    aff4:chunkSize {chunk_size} ;
+    aff4:chunksPerSegment 4 ;
+    aff4:compressionMethod <https://www.ietf.org/rfc/rfc1950> ;
+    aff4:size 2048 .
+
+<{vol}/s2>
+    a aff4:ImageStream ;
+    aff4:chunkSize {chunk_size} ;
+    aff4:chunksPerSegment 4 ;
+    aff4:compressionMethod <https://www.ietf.org/rfc/rfc1951> ;
+    aff4:size 1024 .
+
+<{vol}/s3>
+    a aff4:ImageStream ;
+    aff4:chunkSize {chunk_size} ;
+    aff4:chunksPerSegment 4 ;
+    aff4:compressionMethod <http://code.google.com/p/snappy/> ;
+    aff4:size 1536 .
+
+<{vol}/s4>
+    a aff4:ImageStream ;
+    aff4:chunkSize {chunk_size} ;
+    aff4:chunksPerSegment 4 ;
+    aff4:compressionMethod <https://facebook.github.io/zstd/> ;
+    aff4:size 1024 .
+
+<{vol}/sym5a>
+    a aff4:SymbolicStream ;
+    aff4:symbol "0x5a" .
+"#
+    );
+
+    let idx_text = format!(
+        "{vol}/s0\n{vol}/s1\n{vol}/s2\n{vol}/s3\n{vol}/s4\nhttp://aff4.org/Schema#Zero\n{vol}/sym5a\nhttp://aff4.org/Schema#UnknownData\n"
+    );
+    // Physical layout:
+    // 0x0000..0x0c00 -> s0 (Stored, 2 bevies)
+    // 0x0c00..0x1400 -> s1 (Zlib + raw fallback)
+    // 0x1400..0x1800 -> s2 (Raw Deflate)
+    // 0x1800..0x1e00 -> s3 (Snappy + tail chunk)
+    // 0x1e00..0x2200 -> s4 (Zstd)
+    // 0x2200..0x3200 -> Zero (sparse 4 KiB zeros)
+    // 0x3200..0x3600 -> sym5a (1 KiB of 0x5a)
+    // 0x4000..0x5000 -> UnknownData (explicit unreadable)
+    // (0x3600..0x4000 is an unmapped PCI hole!)
+    let mut map_bin = Vec::new();
+    push_aff4_map_entry(&mut map_bin, 0x0000, 3072, 0, 0);
+    push_aff4_map_entry(&mut map_bin, 0x0c00, 2048, 0, 1);
+    push_aff4_map_entry(&mut map_bin, 0x1400, 1024, 0, 2);
+    push_aff4_map_entry(&mut map_bin, 0x1800, 1536, 0, 3);
+    push_aff4_map_entry(&mut map_bin, 0x1e00, 1024, 0, 4);
+    push_aff4_map_entry(&mut map_bin, 0x2200, 4096, 0, 5);
+    push_aff4_map_entry(&mut map_bin, 0x3200, 1024, 0, 6);
+    push_aff4_map_entry(&mut map_bin, 0x4000, 4096, 0, 7);
+
+    let stored = zip::CompressionMethod::Stored;
+    let deflated = zip::CompressionMethod::Deflated;
+    let zip_bytes = write_zip_entries(&[
+        ("container.description", vol.as_bytes(), stored),
+        ("version.txt", b"major=1\nminor=0\ntool=ZeroTest\n", stored),
+        ("information.turtle", turtle.as_bytes(), deflated),
+        ("PhysicalMemory/idx", idx_text.as_bytes(), deflated),
+        ("PhysicalMemory/map", &map_bin, deflated),
+        ("s0/00000000", &s0_b0, stored),
+        ("s0/00000000.index", s0_b0_idx.as_deref().unwrap(), stored),
+        ("s0/00000001", &s0_b1, stored),
+        ("s0/00000001.index", s0_b1_idx.as_deref().unwrap(), stored),
+        ("s1/00000000", &s1_b0, stored),
+        ("s1/00000000.index", s1_b0_idx.as_deref().unwrap(), stored),
+        ("s2/00000000", &s2_b0, stored),
+        ("s2/00000000.index", s2_b0_idx.as_deref().unwrap(), stored),
+        ("s3/00000000", &s3_b0, stored),
+        ("s3/00000000.idx", s3_b0_idx.as_deref().unwrap(), stored),
+        ("s4/00000000", &s4_b0, stored),
+        ("s4/00000000.index", s4_b0_idx.as_deref().unwrap(), stored),
+    ]);
+
+    let path = dir.path().join("memory.aff4");
+    fs::write(&path, &zip_bytes)?;
+
+    let img = Image::open(&path, &cache, &job)?;
+    assert_eq!(img.format, "AFF4");
+    let aff4_info = &img.aff4.as_ref().unwrap().info;
+    assert_eq!(aff4_info.volume_urn.as_deref(), Some(vol));
+    assert_eq!(aff4_info.unreadable_ranges, 1);
+    assert_eq!(aff4_info.sparse_fill_bytes, 4096 + 1024);
+
+    // Cross-chunk banner scan & read
+    let banners = img.banners(&job)?;
+    assert_eq!(banners.len(), 1);
+    assert_eq!(banners[0].0, (chunk_size - 12) as u64);
+    assert_eq!(banners[0].1, banner);
+
+    // Cross-bevy read (s0 chunk 1 -> chunk 2)
+    let mut cross_bevy = [0u8; 8];
+    img.read((2 * chunk_size - 4) as u64, &mut cross_bevy)?;
+    assert_eq!(cross_bevy, [0x11, 0x11, 0x11, 0x11, 0x12, 0x12, 0x12, 0x12]);
+
+    // Zlib + raw-fallback chunk
+    let mut got_s1_c0 = [0u8; 16];
+    let mut got_s1_c1 = vec![0u8; chunk_size];
+    img.read(0x0c00, &mut got_s1_c0)?;
+    assert_eq!(got_s1_c0, [0x21; 16]);
+    img.read(0x0c00 + chunk_size as u64, &mut got_s1_c1)?;
+    assert_eq!(got_s1_c1, s1_c1);
+
+    // Raw deflate, Snappy (including tail chunk), Zstd, Zero, Symbolic 0x5a
+    let mut got = [0u8; 16];
+    img.read(0x1400, &mut got)?;
+    assert_eq!(got, [0x31; 16]);
+    img.read(0x1800, &mut got)?;
+    assert_eq!(got, [0x41; 16]);
+    img.read(0x1800 + chunk_size as u64 + 496, &mut got)?;
+    assert_eq!(got, [0x42; 16]);
+    img.read(0x1e00, &mut got)?;
+    assert_eq!(got, [0x51; 16]);
+    img.read(0x2200, &mut got)?;
+    assert_eq!(got, [0x00; 16]);
+    img.read(0x3200, &mut got)?;
+    assert_eq!(got, [0x5a; 16]);
+
+    // Unmapped PCI hole & UnknownData both fail explicitly
+    assert!(img.read(0x3700, &mut got).is_err());
+    let unk_err = img.read(0x4100, &mut got).unwrap_err().to_string();
+    assert!(unk_err.contains("UnknownData"), "{unk_err}");
+
+    // Metadata & open_identified cache reuse
+    let vm = img.vm_metadata.as_ref().unwrap();
+    assert_eq!(vm.architecture.as_deref(), Some("x86_64"));
+    assert!(vm.notes.iter().any(|n| n.contains("Track3Test")));
+    let reopened = Image::open_identified(&path, &cache, &job)?;
+    assert_eq!(reopened.format, "AFF4");
+    assert_eq!(reopened.banners(&job)?, banners);
+    Ok(())
+}
+
+#[test]
+fn aff4_standalone_imagestream_gap_default_zero_and_direct_deflated_member() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache)?;
+    let job = Job::default();
+    let stored = zip::CompressionMethod::Stored;
+    let deflated = zip::CompressionMethod::Deflated;
+
+    // 1. Standalone ImageStream (no Map), percent-encoded URN member, Stored bevy with NO .index!
+    let stream_urn = "aff4://aaaa-bbbb/linear";
+    let mut raw_mem = vec![0x3cu8; 4096];
+    let banner = b"Linux version 6.6.0-aff4-linear (gcc)\0";
+    raw_mem[0x80..0x80 + banner.len()].copy_from_slice(banner);
+    let turtle1 = format!(
+        r#"
+@prefix aff4: <http://aff4.org/Schema#> .
+<{stream_urn}>
+    a aff4:ImageStream ;
+    aff4:category aff4:memory/physical ;
+    aff4:chunkSize 2048 ;
+    aff4:chunksPerSegment 4 ;
+    aff4:size 4096 .
+"#
+    );
+    let zip1 = write_zip_entries(&[
+        ("information.turtle", turtle1.as_bytes(), stored),
+        ("aff4%3A%2F%2Faaaa-bbbb/linear/00000000", &raw_mem, stored),
+    ]);
+    let p1 = dir.path().join("linear.aff4");
+    fs::write(&p1, &zip1)?;
+    let img1 = Image::open(&p1, &cache, &job)?;
+    assert_eq!(img1.format, "AFF4");
+    assert_eq!(img1.banners(&job)?.len(), 1);
+    let mut got = [0u8; 8];
+    img1.read(0x900, &mut got)?;
+    assert_eq!(got, [0x3c; 8]);
+
+    // 2. Map with `aff4:mapGapDefaultStream aff4:Zero` + Direct ZIP-Deflated stream member
+    let vol2 = "aff4://vol-gap";
+    let turtle2 = format!(
+        r#"
+@prefix aff4: <http://aff4.org/Schema#> .
+<{vol2}> a aff4:ZipVolume .
+<{vol2}/Mem>
+    a aff4:Map ;
+    aff4:category aff4:memory/physical ;
+    aff4:mapGapDefaultStream aff4:Zero ;
+    aff4:size 8192 .
+<{vol2}/Mem/flat>
+    a aff4:ImageStream ;
+    aff4:size 1024 .
+"#
+    );
+    let mut map2 = Vec::new();
+    push_aff4_map_entry(&mut map2, 0x1000, 1024, 0, 0);
+    let flat_data = vec![0x99u8; 1024];
+    let zip2 = write_zip_entries(&[
+        ("container.description", vol2.as_bytes(), stored),
+        ("information.turtle", turtle2.as_bytes(), deflated),
+        ("Mem/idx", format!("{vol2}/Mem/flat\n").as_bytes(), stored),
+        ("Mem/map", &map2, stored),
+        ("Mem/flat", &flat_data, deflated),
+    ]);
+    let p2 = dir.path().join("gap_zero.aff4");
+    fs::write(&p2, &zip2)?;
+    let img2 = Image::open(&p2, &cache, &job)?;
+    assert_eq!(img2.format, "AFF4");
+    // Gap before 0x1000 and after 0x1400 is explicitly zero-filled per mapGapDefaultStream!
+    img2.read(0x0, &mut got)?;
+    assert_eq!(got, [0; 8]);
+    img2.read(0x1000, &mut got)?;
+    assert_eq!(got, [0x99; 8]);
+    img2.read(0x1800, &mut got)?;
+    assert_eq!(got, [0; 8]);
+
+    // 3. Outer zstd compression wrapping an AFF4 container still works seamlessly
+    let zst_path = dir.path().join("wrapped.aff4.zst");
+    {
+        let mut enc = zstd::stream::write::Encoder::new(fs::File::create(&zst_path)?, 1)?;
+        enc.write_all(&zip1)?;
+        enc.finish()?;
+    }
+    let img_zst = Image::open(&zst_path, &cache, &job)?;
+    assert_eq!(img_zst.format, "AFF4");
+    assert_eq!(img_zst.banners(&job)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn aff4_malformed_truncated_corrupt_chunks_and_cancellation() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let stored = zip::CompressionMethod::Stored;
+
+    let vol = "aff4://vol-err";
+    let turtle = format!(
+        r#"
+@prefix aff4: <http://aff4.org/Schema#> .
+<{vol}> a aff4:ZipVolume .
+<{vol}/PhysicalMemory>
+    a aff4:Map ;
+    aff4:category aff4:memory/physical ;
+    aff4:size 4096 .
+<{vol}/data>
+    a aff4:ImageStream ;
+    aff4:chunkSize 1024 ;
+    aff4:chunksPerSegment 4 ;
+    aff4:compressionMethod <https://www.ietf.org/rfc/rfc1950> ;
+    aff4:size 2048 .
+"#
+    );
+    let good_chunk = compress_zlib(&[0x66u8; 1024]);
+    let bad_chunk = vec![0xde, 0xad, 0xbe, 0xef, 0x42]; // corrupt zlib
+    let mut bevy_data = Vec::new();
+    let mut bevy_idx = Vec::new();
+    bevy_idx.extend_from_slice(&0u32.to_le_bytes());
+    bevy_data.extend_from_slice(&good_chunk);
+    bevy_idx.extend_from_slice(&(bevy_data.len() as u32).to_le_bytes());
+    bevy_data.extend_from_slice(&bad_chunk);
+
+    let mut map_bin = Vec::new();
+    push_aff4_map_entry(&mut map_bin, 0, 2048, 0, 0);
+
+    let valid_with_corrupt_chunk = write_zip_entries(&[
+        ("information.turtle", turtle.as_bytes(), stored),
+        ("container.description", vol.as_bytes(), stored),
+        (
+            "PhysicalMemory/idx",
+            format!("{vol}/data\n").as_bytes(),
+            stored,
+        ),
+        ("PhysicalMemory/map", &map_bin, stored),
+        ("data/00000000", &bevy_data, stored),
+        ("data/00000000.index", &bevy_idx, stored),
+    ]);
+
+    // 1. Corrupt chunk inside Stored bevy: opens cleanly on-demand, healthy chunk reads,
+    // corrupt chunk returns explicit diagnostic error!
+    let corrupt_path = dir.path().join("corrupt_chunk.aff4");
+    fs::write(&corrupt_path, &valid_with_corrupt_chunk)?;
+    let img = Image::from_file(fs::File::open(&corrupt_path)?, "aff4-corrupt".into())?;
+    assert_eq!(img.format, "AFF4");
+    let mut buf = [0u8; 8];
+    img.read(0, &mut buf)?;
+    assert_eq!(buf, [0x66; 8]);
+    let err = format!("{:#}", img.read(1024, &mut buf).unwrap_err());
+    assert!(err.contains("损坏") && err.contains("Zlib"), "{err}");
+
+    // 2. Truncated AFF4 ZIP (missing Central Directory) must be recognized as AFF4 and fail
+    // explicitly rather than silently falling back to RAW!
+    let trunc_path = dir.path().join("truncated.aff4");
+    fs::write(&trunc_path, &valid_with_corrupt_chunk[..120])?;
+    let trunc_err = Image::from_file(fs::File::open(&trunc_path)?, "trunc".into())
+        .err()
+        .expect("truncated AFF4 must error")
+        .to_string();
+    assert!(trunc_err.contains("AFF4"), "{trunc_err}");
+
+    // 3. Overlapping map entries must fail explicitly
+    let mut overlap_map = Vec::new();
+    push_aff4_map_entry(&mut overlap_map, 0, 1024, 0, 0);
+    push_aff4_map_entry(&mut overlap_map, 512, 1024, 0, 0);
+    let overlap_zip = write_zip_entries(&[
+        ("information.turtle", turtle.as_bytes(), stored),
+        ("container.description", vol.as_bytes(), stored),
+        (
+            "PhysicalMemory/idx",
+            format!("{vol}/data\n").as_bytes(),
+            stored,
+        ),
+        ("PhysicalMemory/map", &overlap_map, stored),
+        ("data/00000000", &bevy_data, stored),
+        ("data/00000000.index", &bevy_idx, stored),
+    ]);
+    let overlap_path = dir.path().join("overlap.aff4");
+    fs::write(&overlap_path, &overlap_zip)?;
+    assert!(Image::from_file(fs::File::open(&overlap_path)?, "overlap".into()).is_err());
+
+    // 4. Truncated / non-28-byte-multiple map must fail explicitly
+    let bad_map_zip = write_zip_entries(&[
+        ("information.turtle", turtle.as_bytes(), stored),
+        ("container.description", vol.as_bytes(), stored),
+        (
+            "PhysicalMemory/idx",
+            format!("{vol}/data\n").as_bytes(),
+            stored,
+        ),
+        ("PhysicalMemory/map", &[0u8; 20], stored),
+        ("data/00000000", &bevy_data, stored),
+        ("data/00000000.index", &bevy_idx, stored),
+    ]);
+    let bad_map_path = dir.path().join("bad_map.aff4");
+    fs::write(&bad_map_path, &bad_map_zip)?;
+    assert!(Image::from_file(fs::File::open(&bad_map_path)?, "badmap".into()).is_err());
+
+    // 5. Job cancellation aborts Aff4::parse immediately
+    let cancelled = Job::default();
+    cancelled
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let cancel_err = aff4::Aff4::parse(&fs::File::open(&corrupt_path)?, &cancelled)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        cancel_err.contains("取消") || cancel_err.contains("cancelled"),
+        "{cancel_err}"
+    );
+    Ok(())
+}
