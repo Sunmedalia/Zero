@@ -337,6 +337,9 @@ enum Command {
         start: Option<u64>,
         #[arg(long, value_parser = zero_tui::dump::parse_address)]
         end: Option<u64>,
+        /// Windows PE/DLL/module reconstruction layout: raw (default), realign (VA=Raw), or unmap (compact FileAlignment).
+        #[arg(long = "pe-layout", value_enum, default_value = "raw")]
+        pe_layout: zero_tui::dump::PeLayout,
         #[arg(long)]
         symbol_choice: Option<String>,
     },
@@ -442,6 +445,9 @@ enum Command {
         start: Option<u64>,
         #[arg(long, value_parser = zero_tui::dump::parse_address)]
         end: Option<u64>,
+        /// Windows PE/DLL/module reconstruction layout: raw (default), realign, or unmap.
+        #[arg(long = "pe-layout", value_enum, default_value = "raw")]
+        pe_layout: zero_tui::dump::PeLayout,
     },
 }
 #[derive(Subcommand)]
@@ -959,6 +965,7 @@ fn main() -> Result<()> {
             dump_dir,
             start,
             end,
+            pe_layout,
             yara_library,
             yara_set,
             yara_var,
@@ -993,6 +1000,7 @@ fn main() -> Result<()> {
                 dump_dir,
                 start,
                 end,
+                pe_layout,
                 selection,
                 yara_vars,
                 yara_tag,
@@ -1007,6 +1015,7 @@ fn main() -> Result<()> {
             output,
             start,
             end,
+            pe_layout,
             symbol_choice,
         }) => Some((
             image,
@@ -1019,6 +1028,7 @@ fn main() -> Result<()> {
             Some(dump_dir),
             start,
             end,
+            pe_layout,
             None,
             std::collections::BTreeMap::new(),
             Vec::new(),
@@ -1036,6 +1046,7 @@ fn main() -> Result<()> {
         dump_dir,
         start,
         end,
+        pe_layout,
         yara_library,
         yara_vars,
         yara_tags,
@@ -1072,10 +1083,14 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Dump 插件必须指定 --dump-dir"))?,
                 start,
                 end,
+                pe_layout,
             })
         } else {
             anyhow::ensure!(
-                dump_dir.is_none() && start.is_none() && end.is_none(),
+                dump_dir.is_none()
+                    && start.is_none()
+                    && end.is_none()
+                    && pe_layout == zero_tui::dump::PeLayout::Raw,
                 "转储参数仅用于 Dump 插件"
             );
             None
@@ -1554,6 +1569,86 @@ mod cli_tests {
             assert!(matches!(cli.command, Some(Command::Dump { mode: m, .. }) if m == expected));
         }
     }
+    #[test]
+    fn cli_parses_pe_layout_and_windows_findevil_aliases() {
+        for (layout_arg, expected) in [
+            ("raw", zero_tui::dump::PeLayout::Raw),
+            ("realign", zero_tui::dump::PeLayout::Realign),
+            ("unmap", zero_tui::dump::PeLayout::Unmap),
+        ] {
+            let cli = Cli::try_parse_from([
+                "zero",
+                "dump",
+                "--image",
+                "memory.raw",
+                "--mode",
+                "pe",
+                "--pid",
+                "42",
+                "--pe-layout",
+                layout_arg,
+                "--dump-dir",
+                "dumps",
+                "--output",
+                "manifest.json",
+            ])
+            .unwrap();
+            assert!(
+                matches!(cli.command, Some(Command::Dump { pe_layout, .. }) if pe_layout == expected)
+            );
+        }
+
+        let analyze_pe = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "memory.raw",
+            "--plugin",
+            "windows.dlldump",
+            "--pid",
+            "42",
+            "--dump-dir",
+            "dumps",
+            "--pe-layout",
+            "realign",
+            "--output",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            analyze_pe.command,
+            Some(Command::Analyze {
+                plugin: Plugin::WinDlldump,
+                pe_layout: zero_tui::dump::PeLayout::Realign,
+                ..
+            })
+        ));
+
+        for name in ["windows.findevil", "windows.pe_sieve"] {
+            let cli = Cli::try_parse_from([
+                "zero",
+                "analyze",
+                "--image",
+                "memory.raw",
+                "--plugin",
+                name,
+                "--pids",
+                "4,1040",
+                "--output",
+                "findevil.json",
+            ])
+            .unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Analyze {
+                    plugin: Plugin::WinFindEvil,
+                    ..
+                })
+            ));
+            assert_eq!(cli.analysis_options().pids, vec![4, 1040]);
+        }
+    }
+
     #[test]
     fn debuginfod_converter_and_callstack_alias_cli_contracts() {
         let cli = Cli::try_parse_from([

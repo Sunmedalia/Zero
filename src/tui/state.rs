@@ -121,6 +121,7 @@ pub(super) enum Dialog {
         cursor: usize,
         selected: bool,
         force: bool,
+        pe_layout: crate::dump::PeLayout,
         error: String,
     },
     Files {

@@ -997,6 +997,7 @@ mod tests {
             directory: dir.path().into(),
             start: None,
             end: None,
+            ..Default::default()
         };
         let r = engine
             .run_dump(
@@ -1191,6 +1192,7 @@ mod tests {
                     directory: dir.path().into(),
                     start: None,
                     end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
                 },
                 &Options {
                     phys_addresses: vec![file_object_phys as u64],
@@ -1227,6 +1229,7 @@ mod tests {
                     directory: dir2.path().into(),
                     start: Some(file_object_va),
                     end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
                 },
                 &Options {
                     name_filter: Some("secret.docx".into()),

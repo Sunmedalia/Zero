@@ -637,6 +637,7 @@ impl App {
                     field,
                     cursor,
                     selected,
+                    pe_layout,
                     error,
                     ..
                 } => {
@@ -676,7 +677,8 @@ impl App {
                             .title("DUMP · Tab 字段 · Ctrl+Enter 运行 · Esc 取消"),
                         popup,
                     );
-                    let hint = match mode {
+                    let pe_hint;
+                    let hint: &str = match mode {
                         Plugin::Lsmod => "导出列表中的模块 ELF；只填写目录，缺页补零保留诊断",
                         Plugin::Fbdev => {
                             "导出注册 framebuffer；Start 留空选全部；PNG 位域转换，FOURCC 保留 RAW"
@@ -687,7 +689,13 @@ impl App {
                         Plugin::ModuleExtract => {
                             "填写 struct module 地址；重建模块 ELF，缺页补零范围写入诊断和元数据"
                         }
-                        Plugin::WinPedump => "指定 PID；按 PE 节表重建可读 PE",
+                        Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump => {
+                            pe_hint = format!(
+                                "PE 节重建模式: {} (F5 切换 raw/realign/unmap；realign/unmap 缺页补零并记录清单)",
+                                pe_layout.as_str()
+                            );
+                            &pe_hint
+                        }
                         Plugin::Elfdump => "指定 PID；导出含 ELF 头的可读映射（不重建磁盘 ELF）",
                         mode if mode.dump_uses_analysis_pid() => {
                             "导出匹配分析筛选的区域；填写 PID 可限定到一个进程，缺页补零保留诊断"

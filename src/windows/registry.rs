@@ -1810,6 +1810,7 @@ mod ownership_tests {
                     directory: dir.path().to_path_buf(),
                     start: Some(K + 0x3000),
                     end: None,
+                    ..Default::default()
                 },
                 &Options::default(),
                 &Job::default(),
@@ -1854,6 +1855,7 @@ mod ownership_tests {
                     directory: filtered.path().into(),
                     start: None,
                     end: None,
+                    ..Default::default()
                 },
                 &Options {
                     name_filter: Some("system".into()),

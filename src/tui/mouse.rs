@@ -371,6 +371,7 @@ impl App {
                 if let Some(Dialog::Dump {
                     mode,
                     fields,
+                    pe_layout,
                     error,
                     ..
                 }) = self.dialog.as_mut()
@@ -385,6 +386,12 @@ impl App {
                     ) {
                         fields[1].clear();
                         fields[2].clear();
+                    }
+                    if !matches!(
+                        plugin,
+                        Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                    ) {
+                        *pe_layout = crate::dump::PeLayout::Raw;
                     }
                     error.clear();
                 }

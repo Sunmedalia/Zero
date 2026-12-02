@@ -292,6 +292,8 @@ pub enum Plugin {
     WinHollowprocesses,
     #[value(name = "windows.suspicious_threads")]
     WinSuspiciousThreads,
+    #[value(name = "windows.findevil", alias = "windows.pe_sieve")]
+    WinFindEvil,
     #[value(name = "linux.check_exec", alias = "check_exec", alias = "check-exec")]
     CheckExec,
     #[value(name = "windows.callbacks")]
@@ -660,6 +662,7 @@ impl Plugin {
                     | Self::WinVadWalk
                     | Self::WinPebMasquerade
                     | Self::WinStrings
+                    | Self::WinFindEvil
                     | Self::WinPslist
                     | Self::WinPstree
                     | Self::WinPsscan

@@ -1321,6 +1321,7 @@ mod tests {
                     directory: dir1.path().to_path_buf(),
                     start: Some(0x12000),
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )
@@ -1342,6 +1343,7 @@ mod tests {
                     directory: dir2.path().to_path_buf(),
                     start: None,
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )
@@ -1368,6 +1370,7 @@ mod tests {
                     directory: dir3.path().to_path_buf(),
                     start: Some(0x12000),
                     end: None,
+                    ..Default::default()
                 }),
                 &Job::default(),
             )
@@ -1525,6 +1528,7 @@ mod tests {
                     directory: dir.path().to_path_buf(),
                     start: None,
                     end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
                 }),
                 &Job::default(),
             )
@@ -1574,6 +1578,7 @@ mod tests {
                     directory: dir_over.path().to_path_buf(),
                     start: None,
                     end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
                 }),
                 &Job::default(),
             )

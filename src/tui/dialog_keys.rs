@@ -596,16 +596,34 @@ impl App {
                 cursor,
                 selected,
                 force,
+                pe_layout,
                 error,
             } = &mut dialog
             else {
                 return;
             };
+            if key.code == KeyCode::F(5)
+                && matches!(
+                    *mode,
+                    Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                )
+            {
+                *pe_layout = pe_layout.next();
+                error.clear();
+                self.dialog = Some(dialog);
+                return;
+            }
             if key.modifiers.contains(KeyModifiers::ALT)
                 && let KeyCode::Char(n @ '1'..='7') = key.code
             {
                 if let Some(plugin) = dump_modes(self.windows).get((n as u8 - b'1') as usize) {
                     *mode = *plugin;
+                    if !matches!(
+                        plugin,
+                        Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                    ) {
+                        *pe_layout = crate::dump::PeLayout::Raw;
+                    }
                     if matches!(
                         plugin,
                         Plugin::Fbdev
@@ -637,6 +655,12 @@ impl App {
                 .get(n as usize - 2)
                 .copied()
                 .unwrap_or(*mode);
+                if !matches!(
+                    *mode,
+                    Plugin::WinPedump | Plugin::WinDlldump | Plugin::WinModdump
+                ) {
+                    *pe_layout = crate::dump::PeLayout::Raw;
+                }
                 if matches!(*mode, Plugin::Elfdump | Plugin::WinPedump) {
                     fields[1].clear();
                     fields[2].clear();
@@ -683,6 +707,7 @@ impl App {
                         directory: store::expand_home(fields[3].trim()),
                         start: address(&fields[1])?,
                         end: address(&fields[2])?,
+                        pe_layout: *pe_layout,
                     };
                     options.validate(*mode)?;
                     Ok((options, filter_pid))

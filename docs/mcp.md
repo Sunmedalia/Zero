@@ -38,7 +38,9 @@ CLI 对应 `--threads`、`--decorate-comm`，详见 [对齐进度](volatility-pa
 
 `zero_symbols_generate` 使用服务端选择的 dwarf2json。可在 MCP 服务的启动环境中将 `ZERO_MCP_DWARF2JSON` 设为受信任的转换器绝对路径。自动生成返回 `needs_candidate: true` 时，从 `candidates` 中选择所需版本和来源，用对应的 `candidate` 序号重试，并省略 `refresh`。
 
-`zero_dump` 要求显式目录和清单路径；进程模式还要求 PID，`module` 模式可省略 PID，`kernel-module` 模式使用 start 指定 struct module 地址且不接受 PID，最多返回 200 条清单行；完整清单见 output，不使用分析快照分页。
+`zero_dump` 要求显式目录和清单路径；进程模式还要求 PID，`module` 模式可省略 PID，`kernel-module` 模式使用 start 指定 struct module 地址且不接受 PID，最多返回 200 条清单行；完整清单见 output，不使用分析快照分页。对于 Windows PE/DLL/模块转储（`mode: "pe" | "dll" | "module"`），支持可选 `pe_layout`（`"raw"` | `"realign"` | `"unmap"`，默认 `"raw"`），用于按虚拟节表重映射或按 `FileAlignment=0x200` 紧凑反映射重建 PE 并在 `kernel_identity.pe_reconstruction` 记录补零范围与 SHA256。
+
+`zero_analyze` 支持 `windows.findevil`（别名 `windows.pe_sieve`，可选 `pid`/`pids`）深度恶意内存检测与 Moneta 降噪分级；`zero_dossier` 与 `zero_triage` 返回按进程与模块实体（`module_entities`）跨插件聚合的多维风险评分、`priority`、`anomaly`、`dimension`、`noise_reason` 及覆盖边界摘要（`summary`），所有线索均为待复核证据而非恶意定性。
 
 ```sh
 cargo test --locked --test native mcp_

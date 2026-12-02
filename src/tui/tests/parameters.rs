@@ -477,6 +477,7 @@ fn framebuffer_dump_is_optional_has_no_pid_and_validates_selector_without_runnin
             directory: "exports".into(),
             start: Some(0x1000),
             end: None,
+            pe_layout: crate::dump::PeLayout::Raw,
         },
     ));
     assert_ne!(list_key, app.request_key());
@@ -814,4 +815,68 @@ fn parameter_fields_8_through_16_accept_keyboard_input_and_paste() {
     app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
     assert!(app.dialog.is_none());
     assert!(app.analysis_options.unresolved);
+}
+
+#[test]
+fn windows_dump_dialog_cycles_pe_layout_and_resets_on_non_pe_modes() {
+    let mut app = app();
+    app.windows = true;
+    app.open_dump(Plugin::WinPedump, false);
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinPedump,
+            pe_layout: crate::dump::PeLayout::Raw,
+            ..
+        })
+    ));
+    // F5 cycles Raw -> Realign -> Unmap -> Raw on PE dump modes.
+    app.dialog_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinPedump,
+            pe_layout: crate::dump::PeLayout::Realign,
+            ..
+        })
+    ));
+    app.dialog_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinPedump,
+            pe_layout: crate::dump::PeLayout::Unmap,
+            ..
+        })
+    ));
+    // Switching to another PE mode (Alt+5 -> WinDlldump) preserves pe_layout;
+    // switching to a non-PE mode (Alt+1 -> WinProcdump) resets to Raw.
+    app.dialog_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinDlldump,
+            pe_layout: crate::dump::PeLayout::Unmap,
+            ..
+        })
+    ));
+    app.dialog_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinProcdump,
+            pe_layout: crate::dump::PeLayout::Raw,
+            ..
+        })
+    ));
+    // F5 is a no-op on non-PE dump modes.
+    app.dialog_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Dump {
+            mode: Plugin::WinProcdump,
+            pe_layout: crate::dump::PeLayout::Raw,
+            ..
+        })
+    ));
 }

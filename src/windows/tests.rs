@@ -336,6 +336,7 @@ fn range_dump_matches_source_and_never_commits_missing_pages() {
         directory: dir.path().into(),
         start: Some(K + 0x3000),
         end: Some(K + 0x4000),
+        ..Default::default()
     };
     let r = engine
         .run_dump(

@@ -959,9 +959,12 @@ impl App {
                     let text = report.render_text();
                     self.open_titled_detail_tab(title, text);
                     self.status = format!(
-                        "PID {} 全景档案已生成 · {} 条线索 · ↑↓ 滚动 · c 复制",
+                        "PID {} 全景档案已生成 · 风险 {} ({}) · {} 条线索 (降噪 {}) · ↑↓ 滚动 · c 复制",
                         report.pid,
-                        report.signals.len()
+                        report.risk_score,
+                        report.max_priority.as_str(),
+                        report.signals.len(),
+                        report.noise_suppressed
                     );
                 }
                 WorkerEvent::Triage(report) => {
@@ -970,8 +973,11 @@ impl App {
                     let text = report.render_text();
                     self.open_titled_detail_tab(title, text);
                     self.status = format!(
-                        "应急初筛完成 · {} 个关联实体 · {} 条内核线索",
+                        "应急初筛完成 · {} 进程实体 (高关注 {}) · {} 模块实体 · 降噪 {} · {} 内核线索",
                         report.entities.len(),
+                        report.summary.high_priority_entities,
+                        report.module_entities.len(),
+                        report.summary.noise_suppressed,
                         report.kernel_signals.len()
                     );
                 }
