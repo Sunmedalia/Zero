@@ -1,0 +1,1499 @@
+{
+  "version": "zero-lsass-2",
+  "identities": {},
+  "builds": {
+    "x64:6001": "nt6_vista_x64",
+    "x64:6002": "nt6_vista_x64",
+    "x64:7600": "nt6_win7_x64",
+    "x64:7601": "nt6_win7_x64",
+    "x64:9200": "nt6_win8_x64",
+    "x64:9600": "nt6_win81_x64",
+    "x64:10240": "nt6_win10_1507_x64",
+    "x64:10586": "nt6_win10_1511_x64",
+    "x64:14393": "nt6_win10_1607_x64",
+    "x64:15063": "nt6_win10_1607_x64",
+    "x64:16299": "nt6_win10_1607_x64",
+    "x64:17134": "nt6_win10_1803_x64",
+    "x64:17763": "nt6_win10_1803_x64",
+    "x64:18362": "nt6_win10_1803_x64",
+    "x64:18363": "nt6_win10_1803_x64",
+    "x64:19041": "nt6_win10_1803_x64",
+    "x64:19042": "nt6_win10_1803_x64",
+    "x64:19043": "nt6_win10_1803_x64",
+    "x64:19044": "nt6_win10_1803_x64",
+    "x64:19045": "nt6_win10_1803_x64",
+    "x64:20348": "nt6_win10_1803_x64",
+    "x64:22000": "nt6_win11_x64",
+    "x64:22621": "nt6_win11_x64",
+    "x64:22631": "nt6_win11_x64",
+    "x64:26100": "nt6_win11_24h2_x64",
+    "x64:26200": "nt6_win11_24h2_x64",
+    "x86:6001": "nt6_vista_x86",
+    "x86:6002": "nt6_vista_x86",
+    "x86:7600": "nt6_win7_x86",
+    "x86:7601": "nt6_win7_x86",
+    "x86:9200": "nt6_win8_x86",
+    "x86:9600": "nt6_win81_x86",
+    "x86:10240": "nt6_win10_1507_x86",
+    "x86:10586": "nt6_win10_1511_x86",
+    "x86:14393": "nt6_win10_1607_x86",
+    "x86:15063": "nt6_win10_1607_x86",
+    "x86:16299": "nt6_win10_1607_x86",
+    "x86:17134": "nt6_win10_1607_x86",
+    "x86:17763": "nt6_win10_1607_x86",
+    "x86:18362": "nt6_win10_1607_x86",
+    "x86:18363": "nt6_win10_1607_x86",
+    "x86:19041": "nt6_win10_1607_x86",
+    "x86:19042": "nt6_win10_1607_x86",
+    "x86:19043": "nt6_win10_1607_x86",
+    "x86:19044": "nt6_win10_1607_x86",
+    "x86:19045": "nt6_win10_1607_x86"
+  },
+  "profiles": {
+    "nt6_vista_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt6-vista-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 28,
+        "tag_offset": 4,
+        "hardkey_offset": 24
+      },
+      "logon_session": {
+        "entry_size": 224,
+        "luid_offset": 112,
+        "session_offset": 188,
+        "logon_type_offset": 184,
+        "logon_time_offset": 192,
+        "username_offset": 128,
+        "domain_offset": 144,
+        "logon_server_offset": 200,
+        "sid_offset": 176,
+        "credentials_offset": 216,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 87,
+          "is_iso_offset": null,
+          "is_nt_offset": 84,
+          "is_lm_offset": 85,
+          "is_sha_offset": 86,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 32,
+          "lm_hash_offset": 48,
+          "sha1_hash_offset": 64,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 312,
+        "luid_offset": 64,
+        "username_offset": 120,
+        "domain_offset": 136,
+        "cred_type_offset": null,
+        "password_offset": 152,
+        "ticket_lists": [
+          232,
+          256,
+          280
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 108,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win7_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt6-win7-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 28,
+        "tag_offset": 4,
+        "hardkey_offset": 24
+      },
+      "logon_session": {
+        "entry_size": 224,
+        "luid_offset": 112,
+        "session_offset": 188,
+        "logon_type_offset": 184,
+        "logon_time_offset": 192,
+        "username_offset": 128,
+        "domain_offset": 144,
+        "logon_server_offset": 200,
+        "sid_offset": 176,
+        "credentials_offset": 216,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 87,
+          "is_iso_offset": null,
+          "is_nt_offset": 84,
+          "is_lm_offset": 85,
+          "is_sha_offset": 86,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 32,
+          "lm_hash_offset": 48,
+          "sha1_hash_offset": 64,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 312,
+        "luid_offset": 64,
+        "username_offset": 120,
+        "domain_offset": 136,
+        "cred_type_offset": null,
+        "password_offset": 152,
+        "ticket_lists": [
+          232,
+          256,
+          280
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 108,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win8_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt6-win8-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 44,
+        "tag_offset": 4,
+        "hardkey_offset": 40
+      },
+      "logon_session": {
+        "entry_size": 256,
+        "luid_offset": 112,
+        "session_offset": 216,
+        "logon_type_offset": 200,
+        "logon_time_offset": 224,
+        "username_offset": 128,
+        "domain_offset": 144,
+        "logon_server_offset": 232,
+        "sid_offset": 192,
+        "credentials_offset": 248,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 87,
+          "is_iso_offset": null,
+          "is_nt_offset": 84,
+          "is_lm_offset": 85,
+          "is_sha_offset": 86,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 32,
+          "lm_hash_offset": 48,
+          "sha1_hash_offset": 64,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 312,
+        "luid_offset": 64,
+        "username_offset": 120,
+        "domain_offset": 136,
+        "cred_type_offset": null,
+        "password_offset": 152,
+        "ticket_lists": [
+          232,
+          256,
+          280
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 108,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win81_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt6-win81-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 272,
+        "luid_offset": 112,
+        "session_offset": 232,
+        "logon_type_offset": 216,
+        "logon_time_offset": 240,
+        "username_offset": 144,
+        "domain_offset": 160,
+        "logon_server_offset": 248,
+        "sid_offset": 208,
+        "credentials_offset": 264,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 87,
+          "is_iso_offset": null,
+          "is_nt_offset": 84,
+          "is_lm_offset": 85,
+          "is_sha_offset": 86,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 32,
+          "lm_hash_offset": 48,
+          "sha1_hash_offset": 64,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 312,
+        "luid_offset": 64,
+        "username_offset": 120,
+        "domain_offset": 136,
+        "cred_type_offset": null,
+        "password_offset": 152,
+        "ticket_lists": [
+          232,
+          256,
+          280
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 108,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win10_1507_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt10-1507-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 272,
+        "luid_offset": 112,
+        "session_offset": 232,
+        "logon_type_offset": 216,
+        "logon_time_offset": 240,
+        "username_offset": 144,
+        "domain_offset": 160,
+        "logon_server_offset": 248,
+        "sid_offset": 208,
+        "credentials_offset": 264,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 90,
+          "is_iso_offset": 32,
+          "is_nt_offset": 33,
+          "is_lm_offset": 34,
+          "is_sha_offset": 35,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 38,
+          "lm_hash_offset": 54,
+          "sha1_hash_offset": 70,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 360,
+        "luid_offset": 72,
+        "username_offset": 136,
+        "domain_offset": 152,
+        "cred_type_offset": null,
+        "password_offset": 176,
+        "ticket_lists": [
+          280,
+          304,
+          328
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 108,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win10_1511_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt10-1511-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 272,
+        "luid_offset": 112,
+        "session_offset": 232,
+        "logon_type_offset": 216,
+        "logon_time_offset": 240,
+        "username_offset": 144,
+        "domain_offset": 160,
+        "logon_server_offset": 248,
+        "sid_offset": 208,
+        "credentials_offset": 264,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 92,
+          "is_iso_offset": 32,
+          "is_nt_offset": 33,
+          "is_lm_offset": 34,
+          "is_sha_offset": 35,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 40,
+          "lm_hash_offset": 56,
+          "sha1_hash_offset": 72,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 360,
+        "luid_offset": 72,
+        "username_offset": 136,
+        "domain_offset": 152,
+        "cred_type_offset": null,
+        "password_offset": 176,
+        "ticket_lists": [
+          280,
+          304,
+          328
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 108,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win10_1607_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt10-1607-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 272,
+        "luid_offset": 112,
+        "session_offset": 232,
+        "logon_type_offset": 216,
+        "logon_time_offset": 240,
+        "username_offset": 144,
+        "domain_offset": 160,
+        "logon_server_offset": 248,
+        "sid_offset": 208,
+        "credentials_offset": 264,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 126,
+          "is_iso_offset": 40,
+          "is_nt_offset": 41,
+          "is_lm_offset": 42,
+          "is_sha_offset": 43,
+          "is_dpapi_offset": 44,
+          "nt_hash_offset": 74,
+          "lm_hash_offset": 90,
+          "sha1_hash_offset": 106,
+          "dpapi_offset": 54
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 376,
+        "luid_offset": 72,
+        "username_offset": 136,
+        "domain_offset": 152,
+        "cred_type_offset": 176,
+        "password_offset": 184,
+        "ticket_lists": [
+          296,
+          320,
+          344
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 112,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win10_1803_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt10-1803-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 272,
+        "luid_offset": 112,
+        "session_offset": 232,
+        "logon_type_offset": 216,
+        "logon_time_offset": 240,
+        "username_offset": 144,
+        "domain_offset": 160,
+        "logon_server_offset": 248,
+        "sid_offset": 208,
+        "credentials_offset": 264,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 126,
+          "is_iso_offset": 40,
+          "is_nt_offset": 41,
+          "is_lm_offset": 42,
+          "is_sha_offset": 43,
+          "is_dpapi_offset": 44,
+          "nt_hash_offset": 74,
+          "lm_hash_offset": 90,
+          "sha1_hash_offset": 106,
+          "dpapi_offset": 54
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 376,
+        "luid_offset": 72,
+        "username_offset": 136,
+        "domain_offset": 152,
+        "cred_type_offset": 176,
+        "password_offset": 184,
+        "ticket_lists": [
+          296,
+          320,
+          344
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 112,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win11_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt11-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 272,
+        "luid_offset": 112,
+        "session_offset": 232,
+        "logon_type_offset": 216,
+        "logon_time_offset": 240,
+        "username_offset": 144,
+        "domain_offset": 160,
+        "logon_server_offset": 248,
+        "sid_offset": 208,
+        "credentials_offset": 264,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 126,
+          "is_iso_offset": 40,
+          "is_nt_offset": 41,
+          "is_lm_offset": 42,
+          "is_sha_offset": 43,
+          "is_dpapi_offset": 44,
+          "nt_hash_offset": 74,
+          "lm_hash_offset": 90,
+          "sha1_hash_offset": 106,
+          "dpapi_offset": 54
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 376,
+        "luid_offset": 72,
+        "username_offset": 136,
+        "domain_offset": 152,
+        "cred_type_offset": 176,
+        "password_offset": 184,
+        "ticket_lists": [
+          296,
+          320,
+          344
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 112,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_win11_24h2_x64": {
+      "pointer_size": 8,
+      "source": "windows-nt11-24h2-x64-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 32,
+        "tag_offset": 4,
+        "key_ptr_offset": 16
+      },
+      "bcrypt_key": {
+        "size": 60,
+        "tag_offset": 4,
+        "hardkey_offset": 56
+      },
+      "logon_session": {
+        "entry_size": 288,
+        "luid_offset": 112,
+        "session_offset": 248,
+        "logon_type_offset": 232,
+        "logon_time_offset": 256,
+        "username_offset": 160,
+        "domain_offset": 176,
+        "logon_server_offset": 264,
+        "sid_offset": 224,
+        "credentials_offset": 280,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 8,
+        "primary_credentials_offset": 16,
+        "primary_next_offset": 0,
+        "primary_name_offset": 8,
+        "primary_blob_offset": 24,
+        "decrypted_primary": {
+          "min_size": 122,
+          "is_iso_offset": 40,
+          "is_nt_offset": 41,
+          "is_lm_offset": 42,
+          "is_sha_offset": 43,
+          "is_dpapi_offset": 44,
+          "nt_hash_offset": 70,
+          "lm_hash_offset": 86,
+          "sha1_hash_offset": 102,
+          "dpapi_offset": 50
+        }
+      },
+      "wdigest": {
+        "entry_size": 96,
+        "luid_offset": 32,
+        "username_offset": 48,
+        "domain_offset": 64,
+        "password_offset": 80
+      },
+      "kerberos": {
+        "avl_payload_offset": 32,
+        "entry_size": 384,
+        "luid_offset": 64,
+        "username_offset": 120,
+        "domain_offset": 136,
+        "cred_type_offset": 160,
+        "password_offset": 168,
+        "ticket_lists": [
+          304,
+          328,
+          352
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 32,
+        "luid_offset": 112,
+        "primary_ptr_offset": 136,
+        "primary_username_offset": 24,
+        "primary_domain_offset": 8,
+        "primary_password_offset": 40
+      },
+      "dpapi": {
+        "entry_size": 120,
+        "luid_offset": 16,
+        "key_guid_offset": 24,
+        "insert_time_offset": 40,
+        "key_size_offset": 48,
+        "key_offset": 52
+      }
+    },
+    "nt6_vista_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt6-vista-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 28,
+        "tag_offset": 4,
+        "hardkey_offset": 24
+      },
+      "logon_session": {
+        "entry_size": 140,
+        "luid_offset": 64,
+        "session_offset": 112,
+        "logon_type_offset": 108,
+        "logon_time_offset": 120,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "logon_server_offset": 128,
+        "sid_offset": 104,
+        "credentials_offset": 136,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 71,
+          "is_iso_offset": null,
+          "is_nt_offset": 68,
+          "is_lm_offset": 69,
+          "is_sha_offset": 70,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 16,
+          "lm_hash_offset": 32,
+          "sha1_hash_offset": 48,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 196,
+        "luid_offset": 36,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "cred_type_offset": null,
+        "password_offset": 96,
+        "ticket_lists": [
+          144,
+          160,
+          176
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 64,
+        "primary_ptr_offset": 80,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    },
+    "nt6_win7_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt6-win7-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 28,
+        "tag_offset": 4,
+        "hardkey_offset": 24
+      },
+      "logon_session": {
+        "entry_size": 140,
+        "luid_offset": 64,
+        "session_offset": 112,
+        "logon_type_offset": 108,
+        "logon_time_offset": 120,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "logon_server_offset": 128,
+        "sid_offset": 104,
+        "credentials_offset": 136,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 71,
+          "is_iso_offset": null,
+          "is_nt_offset": 68,
+          "is_lm_offset": 69,
+          "is_sha_offset": 70,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 16,
+          "lm_hash_offset": 32,
+          "sha1_hash_offset": 48,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 196,
+        "luid_offset": 36,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "cred_type_offset": null,
+        "password_offset": 96,
+        "ticket_lists": [
+          144,
+          160,
+          176
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 64,
+        "primary_ptr_offset": 80,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    },
+    "nt6_win8_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt6-win8-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 36,
+        "tag_offset": 4,
+        "hardkey_offset": 32
+      },
+      "logon_session": {
+        "entry_size": 148,
+        "luid_offset": 64,
+        "session_offset": 124,
+        "logon_type_offset": 116,
+        "logon_time_offset": 128,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "logon_server_offset": 136,
+        "sid_offset": 112,
+        "credentials_offset": 144,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 71,
+          "is_iso_offset": null,
+          "is_nt_offset": 68,
+          "is_lm_offset": 69,
+          "is_sha_offset": 70,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 16,
+          "lm_hash_offset": 32,
+          "sha1_hash_offset": 48,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 196,
+        "luid_offset": 36,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "cred_type_offset": null,
+        "password_offset": 96,
+        "ticket_lists": [
+          144,
+          160,
+          176
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 64,
+        "primary_ptr_offset": 80,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    },
+    "nt6_win81_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt6-win81-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 56,
+        "tag_offset": 4,
+        "hardkey_offset": 52
+      },
+      "logon_session": {
+        "entry_size": 164,
+        "luid_offset": 64,
+        "session_offset": 136,
+        "logon_type_offset": 128,
+        "logon_time_offset": 144,
+        "username_offset": 92,
+        "domain_offset": 100,
+        "logon_server_offset": 152,
+        "sid_offset": 124,
+        "credentials_offset": 160,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 71,
+          "is_iso_offset": null,
+          "is_nt_offset": 68,
+          "is_lm_offset": 69,
+          "is_sha_offset": 70,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 16,
+          "lm_hash_offset": 32,
+          "sha1_hash_offset": 48,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 196,
+        "luid_offset": 36,
+        "username_offset": 80,
+        "domain_offset": 88,
+        "cred_type_offset": null,
+        "password_offset": 96,
+        "ticket_lists": [
+          144,
+          160,
+          176
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 64,
+        "primary_ptr_offset": 80,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    },
+    "nt6_win10_1507_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt10-1507-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 56,
+        "tag_offset": 4,
+        "hardkey_offset": 52
+      },
+      "logon_session": {
+        "entry_size": 164,
+        "luid_offset": 64,
+        "session_offset": 136,
+        "logon_type_offset": 128,
+        "logon_time_offset": 144,
+        "username_offset": 92,
+        "domain_offset": 100,
+        "logon_server_offset": 152,
+        "sid_offset": 124,
+        "credentials_offset": 160,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 74,
+          "is_iso_offset": 16,
+          "is_nt_offset": 17,
+          "is_lm_offset": 18,
+          "is_sha_offset": 19,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 22,
+          "lm_hash_offset": 38,
+          "sha1_hash_offset": 54,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 220,
+        "luid_offset": 40,
+        "username_offset": 88,
+        "domain_offset": 96,
+        "cred_type_offset": null,
+        "password_offset": 108,
+        "ticket_lists": [
+          168,
+          184,
+          200
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 64,
+        "primary_ptr_offset": 80,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    },
+    "nt6_win10_1511_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt10-1511-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 56,
+        "tag_offset": 4,
+        "hardkey_offset": 52
+      },
+      "logon_session": {
+        "entry_size": 164,
+        "luid_offset": 64,
+        "session_offset": 136,
+        "logon_type_offset": 128,
+        "logon_time_offset": 144,
+        "username_offset": 92,
+        "domain_offset": 100,
+        "logon_server_offset": 152,
+        "sid_offset": 124,
+        "credentials_offset": 160,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 76,
+          "is_iso_offset": 16,
+          "is_nt_offset": 17,
+          "is_lm_offset": 18,
+          "is_sha_offset": 19,
+          "is_dpapi_offset": null,
+          "nt_hash_offset": 24,
+          "lm_hash_offset": 40,
+          "sha1_hash_offset": 56,
+          "dpapi_offset": null
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 220,
+        "luid_offset": 40,
+        "username_offset": 88,
+        "domain_offset": 96,
+        "cred_type_offset": null,
+        "password_offset": 108,
+        "ticket_lists": [
+          168,
+          184,
+          200
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 64,
+        "primary_ptr_offset": 80,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    },
+    "nt6_win10_1607_x86": {
+      "pointer_size": 4,
+      "source": "windows-nt10-1607-x86-declarative",
+      "validation": "synthetic",
+      "bcrypt_handle": {
+        "size": 20,
+        "tag_offset": 4,
+        "key_ptr_offset": 12
+      },
+      "bcrypt_key": {
+        "size": 56,
+        "tag_offset": 4,
+        "hardkey_offset": 52
+      },
+      "logon_session": {
+        "entry_size": 164,
+        "luid_offset": 64,
+        "session_offset": 136,
+        "logon_type_offset": 128,
+        "logon_time_offset": 144,
+        "username_offset": 92,
+        "domain_offset": 100,
+        "logon_server_offset": 152,
+        "sid_offset": 124,
+        "credentials_offset": 160,
+        "supports_bucket_count": true
+      },
+      "msv_credentials": {
+        "next_offset": 0,
+        "auth_package_id_offset": 4,
+        "primary_credentials_offset": 8,
+        "primary_next_offset": 0,
+        "primary_name_offset": 4,
+        "primary_blob_offset": 12,
+        "decrypted_primary": {
+          "min_size": 106,
+          "is_iso_offset": 20,
+          "is_nt_offset": 21,
+          "is_lm_offset": 22,
+          "is_sha_offset": 23,
+          "is_dpapi_offset": 24,
+          "nt_hash_offset": 54,
+          "lm_hash_offset": 70,
+          "sha1_hash_offset": 86,
+          "dpapi_offset": 34
+        }
+      },
+      "wdigest": {
+        "entry_size": 56,
+        "luid_offset": 16,
+        "username_offset": 32,
+        "domain_offset": 40,
+        "password_offset": 48
+      },
+      "kerberos": {
+        "avl_payload_offset": 16,
+        "entry_size": 228,
+        "luid_offset": 40,
+        "username_offset": 88,
+        "domain_offset": 96,
+        "cred_type_offset": 108,
+        "password_offset": 112,
+        "ticket_lists": [
+          176,
+          192,
+          208
+        ]
+      },
+      "tspkg": {
+        "avl_payload_offset": 16,
+        "luid_offset": 68,
+        "primary_ptr_offset": 84,
+        "primary_username_offset": 12,
+        "primary_domain_offset": 4,
+        "primary_password_offset": 20
+      },
+      "dpapi": {
+        "entry_size": 112,
+        "luid_offset": 8,
+        "key_guid_offset": 16,
+        "insert_time_offset": 32,
+        "key_size_offset": 40,
+        "key_offset": 44
+      }
+    }
+  }
+}

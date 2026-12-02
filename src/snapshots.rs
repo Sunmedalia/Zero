@@ -16,6 +16,29 @@ use std::{
 };
 
 const STRIDE: usize = 200;
+
+fn forbids_disk_spill(result: &Results) -> bool {
+    result.plugin == crate::analysis::Plugin::WinLsass.name()
+}
+
+fn result_row_bytes(result: &Results) -> usize {
+    result
+        .rows
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Vec<String>>())
+        .saturating_add(
+            result
+                .rows
+                .iter()
+                .map(|row| {
+                    row.capacity()
+                        .saturating_mul(std::mem::size_of::<String>())
+                        .saturating_add(row.iter().map(String::capacity).sum::<usize>())
+                })
+                .sum::<usize>(),
+        )
+}
+
 struct Disk {
     file: tempfile::NamedTempFile,
     offsets: Vec<u64>,
@@ -37,21 +60,8 @@ impl Snapshot {
         job: &Job,
     ) -> Result<Self> {
         job.check()?;
-        let bytes = result
-            .rows
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Vec<String>>())
-            .saturating_add(
-                result
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        row.capacity()
-                            .saturating_mul(std::mem::size_of::<String>())
-                            .saturating_add(row.iter().map(String::capacity).sum::<usize>())
-                    })
-                    .sum::<usize>(),
-            );
+        let no_spill = forbids_disk_spill(&result);
+        let bytes = result_row_bytes(&result);
         let mut snapshot = Snapshot {
             total: result.rows.len(),
             result,
@@ -61,6 +71,10 @@ impl Snapshot {
             yara_sources,
         };
         if bytes > memory_remaining {
+            ensure!(
+                !no_spill,
+                "windows.lsass 凭据结果禁止落盘到临时文件，且超出快照内存预算（{bytes} > {memory_remaining} 字节）"
+            );
             job.report("结果快照落盘");
             let mut file = tempfile::NamedTempFile::new_in(directory)?;
             let mut offsets = Vec::new();
@@ -129,9 +143,29 @@ impl Snapshots {
         self.entries
             .retain(|_, s| now.saturating_duration_since(s.touched) < ttl);
     }
+    fn reclaim_memory_for(&mut self, needed: usize) {
+        if needed > self.limits.snapshot_memory_bytes {
+            return;
+        }
+        while needed > self.memory_remaining() {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(_, s)| s.disk.is_none())
+                .min_by_key(|(_, s)| s.touched)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
     pub fn insert(&mut self, result: Results, job: &Job) -> Result<String> {
         self.expire();
         job.check()?;
+        if forbids_disk_spill(&result) {
+            self.reclaim_memory_for(result_row_bytes(&result));
+        }
         let snapshot = Snapshot::prepare(
             result,
             Vec::new(),
@@ -167,6 +201,9 @@ impl Snapshots {
         let (remaining, directory) = {
             let mut store = shared.lock().map_err(|_| anyhow::anyhow!("快照锁不可用"))?;
             store.expire();
+            if forbids_disk_spill(&result) {
+                store.reclaim_memory_for(result_row_bytes(&result));
+            }
             (store.memory_remaining(), store.directory.path().to_owned())
         };
         let snapshot = Snapshot::prepare(result, yara_sources, remaining, &directory, job)?;
@@ -370,6 +407,63 @@ mod tests {
         let after_expiry = snapshots.entries[&next].touched + Duration::from_secs(1801);
         snapshots.expire_at(after_expiry);
         assert!(snapshots.page(&next, 0, 1, None, &job).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_lsass_snapshot_never_spills_to_disk_under_memory_pressure() -> Result<()> {
+        let lsass_result = || -> Results {
+            serde_json::from_value(json!({
+                "plugin": "windows.lsass",
+                "columns": ["PID", "Credential"],
+                "rows": [["500", "Password=TopSecretPlaintext!"]],
+                "complete": false,
+                "diagnostics": ["synthetic layout"],
+                "banner": "",
+                "symbol": "",
+                "page_table": 0,
+                "historical": false
+            }))
+            .unwrap()
+        };
+        let job = Job::default();
+
+        // 1. When snapshot memory budget is 0, windows.lsass MUST refuse disk spill and leave 0 temp files.
+        let mut tight = Snapshots::new(Limits {
+            snapshot_memory_bytes: 0,
+            snapshot_count: 2,
+            ..Default::default()
+        })?;
+        let err = tight.insert(lsass_result(), &job).unwrap_err();
+        assert!(err.to_string().contains("禁止落盘"), "{err:#}");
+        assert_eq!(std::fs::read_dir(tight.directory.path())?.count(), 0);
+
+        // 2. When memory budget fits windows.lsass (even after evicting an earlier in-memory entry),
+        //    it stays strictly in RAM (`disk.is_none()`) with 0 temp files written.
+        let row_bytes = result_row_bytes(&lsass_result());
+        let mut exact = Snapshots::new(Limits {
+            snapshot_memory_bytes: row_bytes + 64,
+            snapshot_count: 4,
+            ..Default::default()
+        })?;
+        let filler: Results = serde_json::from_value(json!({
+            "plugin": "windows.pslist",
+            "columns": ["PID"],
+            "rows": [["4", "System"]],
+            "complete": true,
+            "diagnostics": [],
+            "banner": "",
+            "symbol": "",
+            "page_table": 0,
+            "historical": false
+        }))
+        .unwrap();
+        let _old_id = exact.insert(filler, &job)?;
+        let lsass_id = exact.insert(lsass_result(), &job)?;
+        assert!(exact.entries[&lsass_id].disk.is_none());
+        assert_eq!(std::fs::read_dir(exact.directory.path())?.count(), 0);
+        let page = exact.page(&lsass_id, 0, 10, None, &job)?;
+        assert_eq!(page["rows"][0][1], "Password=TopSecretPlaintext!");
         Ok(())
     }
 }

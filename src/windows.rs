@@ -42,6 +42,10 @@ pub mod hiber;
 mod hive_scan;
 mod integrity;
 mod legacy_network;
+mod lsass;
+mod lsass_layout;
+#[cfg(test)]
+mod lsass_tests;
 pub(crate) mod malware;
 mod memmap;
 mod memory;
@@ -372,6 +376,7 @@ impl Windows<'_> {
             WinUnhookedSystemCalls => self.unhooked_system_calls(None, job),
             WinDirectSystemCalls | WinIndirectSystemCalls => self.system_calls(p, job),
             WinSkeletonKeyCheck => self.skeleton_key(None, job),
+            WinLsass => self.lsass(options, None, job),
             WinTruecryptPassphrase => self.truecrypt_passphrase(options, job),
             WinStrings => self.strings(options, job),
             WinPESymbols => self.pe_symbols(options, None, job),
@@ -522,7 +527,8 @@ impl Windows<'_> {
             | Pagecache
             | PerfEvents
             | Vmayarascan
-            | LinuxYarascan => bail!("{} 不是 Windows 插件", p.name()),
+            | LinuxYarascan
+            | LinuxContainers => bail!("{} 不是 Windows 插件", p.name()),
         }
     }
     fn system_info(&self) -> Result<Results> {

@@ -1,8 +1,8 @@
 //! Credential-decryption primitives for SAM/LSA secret analysis. Algorithms
 //! stay compatible with Volatility 3's hashdump/lsadump/cachedump lineage.
 use crate::bytes::Checked as _;
-use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
-use anyhow::{Result, ensure};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use anyhow::{Context, Result, ensure};
 use hmac::{Hmac, Mac};
 use md5::Digest;
 
@@ -81,6 +81,92 @@ pub(super) fn des_ecb_decrypt(key: &[u8; 8], block: &mut [u8]) -> Result<()> {
     let cipher = des::Des::new(GenericArray::from_slice(key));
     cipher.decrypt_block(GenericArray::from_mut_slice(block));
     Ok(())
+}
+
+/// AES-128/192/256-CFB128 decrypt in place (matches Windows CNG `BCRYPT_CHAIN_MODE_CFB`
+/// used by `lsasrv!LsaProtectMemory` when ciphertext length is not a multiple of 8).
+pub(super) fn aes_cfb128_decrypt(key: &[u8], iv: &[u8; 16], data: &mut [u8]) -> Result<()> {
+    match key.len() {
+        16 => {
+            let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+            cfb128_decrypt_all(&cipher, iv, data);
+            Ok(())
+        }
+        24 => {
+            let cipher = aes::Aes192::new(GenericArray::from_slice(key));
+            cfb128_decrypt_all(&cipher, iv, data);
+            Ok(())
+        }
+        32 => {
+            let cipher = aes::Aes256::new(GenericArray::from_slice(key));
+            cfb128_decrypt_all(&cipher, iv, data);
+            Ok(())
+        }
+        _ => anyhow::bail!("AES-CFB 密钥长度无效: {}", key.len()),
+    }
+}
+
+fn cfb128_decrypt_all<C: BlockEncrypt>(cipher: &C, iv: &[u8; 16], data: &mut [u8]) {
+    let mut feedback = *iv;
+    for chunk in data.chunks_mut(16) {
+        let mut keystream = feedback;
+        cipher.encrypt_block(GenericArray::from_mut_slice(&mut keystream));
+        let next_feedback = if chunk.len() == 16 {
+            let mut saved = [0u8; 16];
+            saved.copy_from_slice(chunk);
+            Some(saved)
+        } else {
+            None
+        };
+        for (byte, mask) in chunk.iter_mut().zip(keystream.iter()) {
+            *byte ^= *mask;
+        }
+        if let Some(next) = next_feedback {
+            feedback = next;
+        }
+    }
+}
+
+/// 3DES-EDE3-CBC decrypt in place (matches `lsasrv!LsaProtectMemory` when ciphertext
+/// length is a multiple of 8 bytes, using the 24-byte `h3DesKey` and `iv[..8]`).
+pub(super) fn tdes_cbc_decrypt(key: &[u8], iv: &[u8; 8], data: &mut [u8]) -> Result<()> {
+    ensure!(key.len() == 24, "3DES 密钥长度无效: {}", key.len());
+    ensure!(data.len().is_multiple_of(8), "3DES 数据未按 8 字节块对齐");
+    let cipher = des::TdesEde3::new(GenericArray::from_slice(key));
+    let mut prev = *iv;
+    for chunk in data.as_chunks_mut::<8>().0 {
+        let ciphertext = *chunk;
+        cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
+        for (byte, mask) in chunk.iter_mut().zip(prev.iter()) {
+            *byte ^= mask;
+        }
+        prev = ciphertext;
+    }
+    Ok(())
+}
+
+/// Decrypt an LSA-protected memory buffer (`lsasrv!LsaUnprotectMemory`):
+/// - length not divisible by 8 -> AES-CFB128 with full 16-byte IV
+/// - length divisible by 8     -> 3DES-CBC with 24-byte key and `iv[..8]`
+pub(super) fn lsa_unprotect_memory(
+    aes_key: Option<&[u8]>,
+    tdes_key: Option<&[u8]>,
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    if ciphertext.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = ciphertext.to_vec();
+    if !ciphertext.len().is_multiple_of(8) {
+        let key = aes_key.context("缺少 LSA AES 密钥，无法解密非 8 字节对齐凭据块")?;
+        aes_cfb128_decrypt(key, iv, &mut out)?;
+    } else {
+        let key = tdes_key.context("缺少 LSA 3DES 密钥，无法解密 8 字节对齐凭据块")?;
+        let iv8: [u8; 8] = iv.at(..8)?.try_into()?;
+        tdes_cbc_decrypt(key, &iv8, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// Per-RID DES key pair used to unwrap SAM hash blobs.
@@ -193,5 +279,81 @@ mod tests {
         let (first, second) = sid_to_key(500);
         assert_eq!(hex(&first), "f40040000ea00400");
         assert_eq!(hex(&second), "007a00200006d002");
+    }
+
+    #[test]
+    fn aes_cfb128_decrypt_matches_nist_sp800_38a_and_partial_blocks() {
+        // NIST SP 800-38A F.3.14 (CFB128-AES128.Decrypt)
+        let key128 = unhex("2b7e151628aed2a6abf7158809cf4f3c");
+        let iv: [u8; 16] = unhex("000102030405060708090a0b0c0d0e0f")
+            .try_into()
+            .unwrap();
+        let mut ct128 = unhex("3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3a93fcde3cdad9f1ce58b");
+        aes_cfb128_decrypt(&key128, &iv, &mut ct128).unwrap();
+        assert_eq!(
+            hex(&ct128),
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+        );
+        // Partial non-8-byte-aligned trailing length (22 bytes, typical UTF-16 password).
+        let mut partial = unhex("3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3");
+        aes_cfb128_decrypt(&key128, &iv, &mut partial).unwrap();
+        assert_eq!(
+            hex(&partial),
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03"
+        );
+
+        // NIST SP 800-38A F.3.18 (CFB128-AES256.Decrypt)
+        let key256 = unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+        let mut ct256 = unhex("dc7e84bfda79164b7ecd8486985d386039ffed143b28b1c832113c6331e5407b");
+        aes_cfb128_decrypt(&key256, &iv, &mut ct256).unwrap();
+        assert_eq!(
+            hex(&ct256),
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+        );
+        assert!(aes_cfb128_decrypt(&[0u8; 15], &iv, &mut partial).is_err());
+    }
+
+    #[test]
+    fn tdes_cbc_and_lsa_unprotect_dispatch_roundtrip() {
+        let key24 = unhex("0123456789abcdef23456789abcdef01456789abcdef0123");
+        let iv16: [u8; 16] = unhex("1234567890abcdef0102030405060708")
+            .try_into()
+            .unwrap();
+        let iv8: [u8; 8] = iv16[..8].try_into().unwrap();
+        let plain = b"LsaSecret16Bytes".to_vec();
+        // Encrypt with TdesEde3-CBC to build exact vector.
+        let cipher = des::TdesEde3::new(GenericArray::from_slice(&key24));
+        let mut ct = plain.clone();
+        let mut prev = iv8;
+        for chunk in ct.chunks_exact_mut(8) {
+            for (b, p) in chunk.iter_mut().zip(prev.iter()) {
+                *b ^= p;
+            }
+            cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+            prev.copy_from_slice(chunk);
+        }
+        let mut dec = ct.clone();
+        tdes_cbc_decrypt(&key24, &iv8, &mut dec).unwrap();
+        assert_eq!(dec, plain);
+
+        // lsa_unprotect_memory chooses 3DES-CBC when len % 8 == 0, AES-CFB128 otherwise.
+        let aes_key = unhex("2b7e151628aed2a6abf7158809cf4f3c");
+        assert_eq!(
+            lsa_unprotect_memory(Some(&aes_key), Some(&key24), &iv16, &ct).unwrap(),
+            plain
+        );
+        assert!(lsa_unprotect_memory(Some(&aes_key), None, &iv16, &ct).is_err());
+
+        // Non-8-byte-aligned payload dispatches to AES-CFB128.
+        let non_aligned_ct = unhex("3b3fd92eb72dad20333449f8e83cfb4ac8a6");
+        let iv_nist: [u8; 16] = unhex("000102030405060708090a0b0c0d0e0f")
+            .try_into()
+            .unwrap();
+        let dec_aes =
+            lsa_unprotect_memory(Some(&aes_key), None, &iv_nist, &non_aligned_ct).unwrap();
+        assert_eq!(hex(&dec_aes), "6bc1bee22e409f96e93d7e117393172aae2d");
+        assert!(lsa_unprotect_memory(None, Some(&key24), &iv_nist, &non_aligned_ct).is_err());
+        assert!(tdes_cbc_decrypt(&[0u8; 16], &iv8, &mut dec).is_err());
+        assert!(tdes_cbc_decrypt(&key24, &iv8, &mut [0u8; 7]).is_err());
     }
 }

@@ -71,7 +71,7 @@ fn decode(value: u64, last: i64) -> String {
 }
 
 impl Linux<'_> {
-    fn capabilities_last(&self) -> Result<i64> {
+    pub(super) fn capabilities_last(&self) -> Result<i64> {
         if self.isf.data.key("symbols").get("cap_last_cap").is_none() {
             return Ok(NAMES.len() as i64 - 1);
         }
@@ -85,8 +85,12 @@ impl Linux<'_> {
         Ok(value)
     }
 
-    fn capability_value(&self, cred: u64, field: &str) -> Result<u64> {
-        let ty = self.isf.field("cred", field)?["type"]
+    pub(super) fn capability_value(&self, cred: u64, field: &str) -> Result<u64> {
+        let field_type = &self.isf.field("cred", field)?["type"];
+        if field_type["kind"] == "base" {
+            return self.number(cred, "cred", field);
+        }
+        let ty = field_type
             .key("name")
             .as_str()
             .context("能力字段缺少结构类型")?;

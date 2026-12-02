@@ -818,6 +818,90 @@ fn parameter_fields_8_through_16_accept_keyboard_input_and_paste() {
 }
 
 #[test]
+fn lsass_reveal_secrets_and_containers_pid_parameters_work() {
+    let mut app = app();
+    app.select_plugin(Plugin::LinuxContainers);
+    assert_eq!(app.parameter_fields(false), vec![2, 6]);
+
+    app.windows = true;
+    app.select_plugin(Plugin::WinLsass);
+    assert_eq!(app.parameter_fields(false), vec![35, 2, 6]);
+    app.windows_parameters();
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::WindowsParameters { field: 35, .. })
+    ));
+    let before = app.request_key();
+
+    // 1. Typing directly into field 35 via dialog_key must edit the field and clear selection.
+    for ch in "true".chars() {
+        app.dialog_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    match &app.dialog {
+        Some(Dialog::WindowsParameters {
+            fields,
+            field: 35,
+            cursor,
+            selected: false,
+            ..
+        }) => {
+            assert_eq!(fields[35], "true");
+            assert_eq!(*cursor, 4);
+        }
+        _ => panic!("unexpected dialog state after typing field 35"),
+    }
+    // Rendering while editing field 35 (!selected) must place the terminal cursor inside the field.
+    let backend = ratatui::backend::TestBackend::new(120, 34);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let cursor_pos = terminal.get_cursor_position().unwrap();
+    assert!(cursor_pos.x > 0 && cursor_pos.y > 0);
+
+    // Save with Ctrl+Enter and verify analysis_options.reveal_secrets becomes true.
+    app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(app.dialog.is_none());
+    assert!(app.analysis_options.reveal_secrets);
+    assert_ne!(before, app.request_key());
+
+    // 2. Re-open, navigate away and back with Tab/BackTab (cursor tracks field 35 length), then paste "false".
+    app.windows_parameters();
+    app.dialog_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    app.dialog_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    match &app.dialog {
+        Some(Dialog::WindowsParameters {
+            field: 35,
+            cursor,
+            selected: true,
+            ..
+        }) => assert_eq!(*cursor, 4),
+        _ => panic!("unexpected dialog state after Tab/BackTab to field 35"),
+    }
+    app.terminal_size.set(Some((120, 34)));
+    app.paste("false");
+    match &app.dialog {
+        Some(Dialog::WindowsParameters {
+            fields,
+            field: 35,
+            cursor,
+            selected: false,
+            ..
+        }) => {
+            assert_eq!(fields[35], "false");
+            assert_eq!(*cursor, 5);
+        }
+        _ => panic!("unexpected dialog state after pasting field 35"),
+    }
+    app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(app.dialog.is_none());
+    assert!(!app.analysis_options.reveal_secrets);
+
+    // Switching to another plugin clears reveal_secrets by default.
+    app.analysis_options.reveal_secrets = true;
+    app.select_plugin(Plugin::WinPslist);
+    assert!(!app.analysis_options.reveal_secrets);
+}
+
+#[test]
 fn windows_dump_dialog_cycles_pe_layout_and_resets_on_non_pe_modes() {
     let mut app = app();
     app.windows = true;

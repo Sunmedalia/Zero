@@ -142,7 +142,7 @@ pub(super) enum Dialog {
     },
     WindowsParameters {
         advanced: bool,
-        fields: Box<[String; 35]>,
+        fields: Box<[String; 36]>,
         field: usize,
         cursor: usize,
         selected: bool,

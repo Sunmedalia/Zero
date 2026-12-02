@@ -149,6 +149,8 @@ pub struct Options {
     pub strings_file: Option<std::path::PathBuf>,
     /// Signed lower bound for windows.truecrypt.Passphrase lengths.
     pub min_length: Option<i64>,
+    /// Explicitly reveal decrypted credentials in `windows.lsass` instead of redacted summaries.
+    pub reveal_secrets: bool,
     pub pagefiles: Vec<crate::windows::paging::Attachment>,
     pub swapfile: Option<std::path::PathBuf>,
 }
@@ -339,6 +341,10 @@ fn analyze_internal(
     ensure!(
         options.min_length.is_none() || request.plugin == Plugin::WinTruecryptPassphrase,
         "min-length 仅用于 windows.truecrypt.Passphrase"
+    );
+    ensure!(
+        !options.reveal_secrets || request.plugin == Plugin::WinLsass,
+        "reveal-secrets 仅用于 windows.lsass"
     );
     ensure!(
         options.pid.is_none()

@@ -39,8 +39,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-// Add windows.findevil deep PE-sieve/Moneta anomaly detection, realign/unmap PE dump reconstruction, and FindEvil cross-plugin triage scoring.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-139");
+// Add linux.containers cloud-native container forensics and windows.lsass offline credential analysis with --reveal-secrets.
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-140");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

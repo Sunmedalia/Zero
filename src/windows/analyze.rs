@@ -177,7 +177,7 @@ pub(crate) fn analyze_resolved(
             &image.digest,
             &isf.digest,
             &format!(
-                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:tid={:?}:maxsize={:?}:filter={:?}:corrupt={}",
+                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:tid={:?}:maxsize={:?}:filter={:?}:corrupt={}:reveal={}",
                 request.plugin.name(),
                 options.pid,
                 options.hive,
@@ -195,7 +195,8 @@ pub(crate) fn analyze_resolved(
                 options.tid,
                 options.maxsize,
                 options.plugin_filter,
-                options.include_corrupt
+                options.include_corrupt,
+                options.reveal_secrets
             ),
         )
     };
@@ -210,6 +211,7 @@ pub(crate) fn analyze_resolved(
                 | Plugin::WinDebugRegisters
                 | Plugin::WinUnhookedSystemCalls
                 | Plugin::WinSkeletonKeyCheck
+                | Plugin::WinLsass
                 | Plugin::WinTruecryptPassphrase
                 | Plugin::WinStrings
                 | Plugin::WinDirectSystemCalls
@@ -272,6 +274,8 @@ pub(crate) fn analyze_resolved(
         engine.unhooked_system_calls(Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinSkeletonKeyCheck {
         engine.skeleton_key(Some((request.cache, request.network)), job)?
+    } else if request.plugin == Plugin::WinLsass {
+        engine.lsass(options, Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinPESymbols {
         engine.pe_symbols(options, Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinDriverIrp {
@@ -327,6 +331,7 @@ pub(crate) fn analyze_resolved(
                 | Plugin::WinDebugRegisters
                 | Plugin::WinUnhookedSystemCalls
                 | Plugin::WinSkeletonKeyCheck
+                | Plugin::WinLsass
                 | Plugin::WinTruecryptPassphrase
                 | Plugin::WinStrings
                 | Plugin::WinDirectSystemCalls

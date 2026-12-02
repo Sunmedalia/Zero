@@ -276,6 +276,7 @@ impl App {
                         "YARA 规则文件或目录（.yar/.yara；可选）",
                         "内联 YARA 规则源码（可选）",
                         "TID（可选，筛选指定线程）",
+                        "完整解密 LSASS 凭据 true / false",
                     ];
                     let mut lines = vec![Line::raw(if self.windows {
                         "Ctrl+T 展开／收起 Windows 高级配置"
@@ -510,7 +511,8 @@ impl App {
                             (2u16).min(inner.height.saturating_sub(top)),
                         );
                         self.hits.borrow_mut().dump_fields.push((rect, index));
-                        if index == *field && index < 35 && !selected && row + 1 >= offset {
+                        if index == *field && index < fields.len() && !selected && row + 1 >= offset
+                        {
                             let x = inner.x
                                 + (Span::raw(escaped(fields.get(index).map_or("", |text| {
                                     text.get(..(*cursor).min(text.len())).unwrap_or(text)

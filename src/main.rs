@@ -109,7 +109,14 @@ struct Cli {
         allow_hyphen_values = true
     )]
     min_length: Option<i64>,
-    /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VmaYaraScan / VadRegExScan / VadYaraScan / VadWalk / PsCallStack / PebMasquerade / windows.callstack and other multi-PID plugins (comma-separated or repeated).
+    /// Output full decrypted LSASS credentials instead of redacted summaries (windows.lsass).
+    #[arg(
+        help_heading = "Windows plugins",
+        long = "reveal-secrets",
+        global = true
+    )]
+    reveal_secrets: bool,
+    /// PID list for PsList / PsAux / Envars / Capabilities / Containers / Strings / VmaRegExScan / VmaYaraScan / VadRegExScan / VadYaraScan / VadWalk / PsCallStack / PebMasquerade / windows.callstack and other multi-PID plugins (comma-separated or repeated).
     #[arg(
         help_heading = "Process selection",
         long,
@@ -1199,6 +1206,7 @@ impl Cli {
             yara_tags: Vec::new(),
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
+            reveal_secrets: self.reveal_secrets,
             pids: self.pids.clone(),
             tid: self.tid,
             maxsize: self.maxsize,
@@ -1569,6 +1577,52 @@ mod cli_tests {
             assert!(matches!(cli.command, Some(Command::Dump { mode: m, .. }) if m == expected));
         }
     }
+    #[test]
+    fn cli_parses_containers_pids_and_lsass_reveal_secrets() {
+        let containers = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "linux.raw",
+            "--plugin",
+            "linux.containers",
+            "--pids",
+            "1,42",
+            "--output",
+            "containers.json",
+        ])
+        .unwrap();
+        assert_eq!(containers.pids, [1, 42]);
+        assert!(matches!(
+            containers.command,
+            Some(Command::Analyze {
+                plugin: Plugin::LinuxContainers,
+                ..
+            })
+        ));
+        let lsass = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "win.raw",
+            "--plugin",
+            "windows.lsass",
+            "--reveal-secrets",
+            "--output",
+            "lsass.json",
+        ])
+        .unwrap();
+        assert!(lsass.reveal_secrets);
+        assert!(lsass.analysis_options().reveal_secrets);
+        assert!(matches!(
+            lsass.command,
+            Some(Command::Analyze {
+                plugin: Plugin::WinLsass,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn cli_parses_pe_layout_and_windows_findevil_aliases() {
         for (layout_arg, expected) in [

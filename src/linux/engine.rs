@@ -253,6 +253,7 @@ impl Linux<'_> {
             LinuxKmsg => self.kmsg(job),
             LinuxMalfind => self.linux_malfind(&Default::default(), None, job),
             LinuxMountinfo => self.linux_mountinfo(&Default::default(), job),
+            LinuxContainers => self.linux_containers(&Default::default(), job),
             LinuxPagecacheFiles => self.linux_pagecache_files(&Default::default(), job),
             LinuxPagecacheInodePages => {
                 self.linux_pagecache_inode_pages(&Default::default(), None, job)
@@ -361,6 +362,7 @@ impl Linux<'_> {
             }
             WinTruecryptPassphrase
             | WinSkeletonKeyCheck
+            | WinLsass
             | WinStrings
             | WinDirectSystemCalls
             | WinIndirectSystemCalls => Err(unrouted(plugin)),

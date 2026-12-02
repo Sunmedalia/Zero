@@ -62,3 +62,5 @@ cargo test --locked --test native mcp_
 数值丢失 64 位精度。列表最多 4096 项；两者同时提供时名称优先。
 
 `zero_analyze` 的 YARA 扫描插件（`linux.yarascan`、`windows.yarascan`、`linux.vmayarascan`、`windows.vadyarascan`）支持 `pattern`、`yara_file`、`yara_rules`、`yara_library`／`yara_sets` 四选一输入。规则模式下还支持 `yara_vars`（对象，值为字符串／整数／布尔，传入 `define_global`）与 `yara_tags`（标签名数组，匹配任一标签即保留），并在返回结果的 `kernel_identity.yara_rule_metadata` 中附带命中规则的 `tags` 与 `meta`。`linux.vmayarascan` 与 `windows.vadyarascan` 同时接受 `pid` 与 `pids` 进程列表。本地规则库可通过 `zero_yara_library_list`、`zero_yara_library_add`、`zero_yara_library_remove`、`zero_yara_library_set_enabled` 与 `zero_yara_library_check` 管理。
+
+`zero_analyze` 的 `linux.containers` 支持 `pid` / `pids` 筛选进程并返回容器命名空间、cgroup v1/v2、OverlayFS 与待复核逃逸线索（容器聚合摘要位于 `kernel_identity.containers.by_container`）。`windows.lsass` 默认返回脱敏摘要视图；传入 `reveal_secrets: true`（仅允许用于 `windows.lsass`）可显式输出完整解密凭据。

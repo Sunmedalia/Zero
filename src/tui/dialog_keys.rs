@@ -155,6 +155,12 @@ impl App {
                         } else {
                             None
                         },
+                        reveal_secrets: self.plugin == Plugin::WinLsass
+                            && fields
+                                .at(35)?
+                                .trim()
+                                .parse::<bool>()
+                                .context("完整解密 LSASS 凭据应为 true/false")?,
                         pe: if self.plugin == Plugin::WinPESymbols {
                             let pe = crate::analysis::PEQuery {
                                 source: Some(
@@ -499,14 +505,14 @@ impl App {
                     )
                     .copied()
                     .unwrap_or(*field);
-                *cursor = if *field != 6 && *field < 35 {
+                *cursor = if *field != 6 && *field < fields.len() {
                     fields.get(*field).map_or(0, String::len)
                 } else {
                     0
                 };
                 *selected = true;
             } else if *field != 6
-                && *field < 35
+                && *field < fields.len()
                 && let Some(text) = fields.get_mut(*field)
             {
                 edit_input(text, cursor, selected, key);

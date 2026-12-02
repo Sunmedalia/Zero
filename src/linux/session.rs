@@ -434,6 +434,7 @@ impl Session {
                         | Plugin::LinuxBash
                         | Plugin::LinuxElfs
                         | Plugin::LinuxLibraryList
+                        | Plugin::LinuxContainers
                         | Plugin::ProcessSpoofing
                 ) =>
                 {
@@ -549,6 +550,8 @@ impl Session {
             engine.kmsg(job)?
         } else if request.plugin == Plugin::LinuxMountinfo {
             engine.linux_mountinfo(options, job)?
+        } else if request.plugin == Plugin::LinuxContainers {
+            engine.linux_containers(options, job)?
         } else if request.plugin == Plugin::LinuxPagecacheFiles {
             engine.linux_pagecache_files(options, job)?
         } else if request.plugin == Plugin::LinuxBash {

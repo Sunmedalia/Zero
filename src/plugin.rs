@@ -590,6 +590,10 @@ pub enum Plugin {
         alias = "linux.yarascan.YaraScan"
     )]
     LinuxYarascan,
+    #[value(name = "linux.containers", alias = "containers")]
+    LinuxContainers,
+    #[value(name = "windows.lsass", alias = "windows.lsass.Lsass")]
+    WinLsass,
 }
 mod catalog;
 pub use catalog::PLUGINS;
@@ -698,6 +702,7 @@ impl Plugin {
                     | Self::LinuxBash
                     | Self::LinuxElfs
                     | Self::LinuxLibraryList
+                    | Self::LinuxContainers
             )
     }
     // DESCRIPTOR_INDEX is proven complete and in range at compile time.
