@@ -39,8 +39,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-// Integrate pure-Rust yara-x engine, add physical yarascan, and add Rule/Component columns to VMA/VAD YARA scans.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-134");
+// Add pure-Rust Windows cross-architecture stack unwinder (windows.callstack) and DUMP_HEADER fault context extraction.
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

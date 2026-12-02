@@ -319,6 +319,8 @@ pub enum Plugin {
     WinSvcscan,
     #[value(name = "windows.crashinfo")]
     WinCrashinfo,
+    #[value(name = "windows.callstack", alias = "windows.callstack.CallStack")]
+    WinCallstack,
     #[value(name = "windows.autoruns")]
     WinAutoruns,
     #[value(name = "windows.envars")]
@@ -651,6 +653,7 @@ impl Plugin {
             || matches!(
                 self,
                 Self::PsCallStack
+                    | Self::WinCallstack
                     | Self::WinVadWalk
                     | Self::WinPebMasquerade
                     | Self::WinStrings

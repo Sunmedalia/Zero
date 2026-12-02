@@ -130,6 +130,10 @@ impl App {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
                 self.analysis_options.yara_rules.clone().unwrap_or_default(),
+                self.analysis_options
+                    .tid
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
             ]),
             field: if matches!(
                 self.plugin,
@@ -711,7 +715,7 @@ impl App {
                 cursor,
                 selected,
                 ..
-            }) if *field != 6 && *field < 34 => {
+            }) if *field != 6 && *field < 35 => {
                 if *selected {
                     if let Some(text) = fields.get_mut(*field) {
                         text.clear();

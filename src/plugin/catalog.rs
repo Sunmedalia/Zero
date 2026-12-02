@@ -136,6 +136,9 @@ catalog! {
     WinCrashinfo, "windows.crashinfo", "crashinfo", System,
         "读取转储容器故障信息，无需完整内核符号",
         ["Key", "Value"], [0, 0];
+    WinCallstack, "windows.callstack", "callstack", Process,
+        "跨架构精确展开崩溃转储、minidump 与活动线程调用栈（.pdata/帧链/栈扫描）",
+        ["PID", "Process", "TID", "Frame", "IP", "SP", "Module", "Symbol", "Trust", "Details"], [7, 18, 7, 5, 18, 18, 22, 0, 14, 0];
     WinAutoruns, "windows.autoruns", "autoruns", Integrity,
         "查看注册表自启动配置",
         ["Hive", "Key", "Kind", "Name", "Type", "Data", "LastWriteTime"], [0, 0, 0, 0, 0, 0, 0];

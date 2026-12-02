@@ -12,22 +12,26 @@ const RT_VERSION: u32 = 16;
 #[derive(Debug, PartialEq)]
 pub(super) struct Header {
     pub wide: bool,
+    pub machine: u16,
     pub size: u32,
-    /// (RVA, size) of the export, import and resource data directories.
+    /// (RVA, size) of the export, import, resource, exception and debug data directories.
     pub exports: (u32, u32),
     pub imports: (u32, u32),
     pub resources: (u32, u32),
+    pub exceptions: (u32, u32),
+    pub debug: (u32, u32),
 }
 
 pub(super) fn parse_header(bytes: &[u8]) -> Result<Header> {
     ensure!(bytes.len() >= 0x40 && bytes.at(..2)? == b"MZ", "缺少 MZ 头");
     let at = u32::from_le_bytes(bytes.at(0x3c..0x40)?.try_into()?) as usize;
-    let nt = bytes.get(at..at + 24).context("PE 头越界")?;
+    let optional = at.checked_add(24).context("PE 头越界")?;
+    let nt = bytes.get(at..optional).context("PE 头越界")?;
     ensure!(nt.at(..4)? == b"PE\0\0", "缺少 PE 签名");
-    let optional = at + 24;
+    let machine = u16::from_le_bytes(nt.at(4..6)?.try_into()?);
     let magic = u16::from_le_bytes(
         bytes
-            .get(optional..optional + 2)
+            .get(optional..optional.checked_add(2).context("可选头越界")?)
             .context("可选头越界")?
             .try_into()?,
     );
@@ -37,11 +41,10 @@ pub(super) fn parse_header(bytes: &[u8]) -> Result<Header> {
         _ => bail!("可选头 magic 无效: {magic:#x}"),
     };
     let u32_at = |offset: usize| -> Result<u32> {
+        let start = optional.checked_add(offset).context("可选头越界")?;
+        let end = start.checked_add(4).context("可选头越界")?;
         Ok(u32::from_le_bytes(
-            bytes
-                .get(optional + offset..optional + offset + 4)
-                .context("可选头越界")?
-                .try_into()?,
+            bytes.get(start..end).context("可选头越界")?.try_into()?,
         ))
     };
     let directories = if wide { 112 } else { 96 };
@@ -50,15 +53,20 @@ pub(super) fn parse_header(bytes: &[u8]) -> Result<Header> {
         if index >= count {
             return Ok((0, 0));
         }
-        let offset = directories + index as usize * 8;
+        let offset = directories
+            .checked_add((index as usize).checked_mul(8).context("可选头目录溢出")?)
+            .context("可选头目录溢出")?;
         Ok((u32_at(offset)?, u32_at(offset + 4)?))
     };
     Ok(Header {
         wide,
+        machine,
         size: u32_at(56)?,
         exports: directory(0)?,
         imports: directory(1)?,
         resources: directory(2)?,
+        exceptions: directory(3)?,
+        debug: directory(6)?,
     })
 }
 
@@ -377,13 +385,19 @@ mod tests {
         b[..2].copy_from_slice(b"MZ");
         b[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x84..0x86].copy_from_slice(&(if wide { 0x8664u16 } else { 0x14c }).to_le_bytes());
         let optional = 0x98;
         b[optional..optional + 2]
             .copy_from_slice(&(if wide { 0x20bu16 } else { 0x10b }).to_le_bytes());
         b[optional + 56..optional + 60].copy_from_slice(&0x5000u32.to_le_bytes());
         let directories = optional + if wide { 112 } else { 96 };
         b[directories - 4..directories].copy_from_slice(&16u32.to_le_bytes());
-        for (index, rva, size) in [(1usize, 0x2000u32, 40u32), (2, 0x3000, 0x100)] {
+        for (index, rva, size) in [
+            (1usize, 0x2000u32, 40u32),
+            (2, 0x3000, 0x100),
+            (3, 0x4000, 0x30),
+            (6, 0x4800, 28),
+        ] {
             let at = directories + index * 8;
             b[at..at + 4].copy_from_slice(&rva.to_le_bytes());
             b[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
@@ -398,10 +412,13 @@ mod tests {
                 parse_header(&pe(wide)).unwrap(),
                 Header {
                     wide,
+                    machine: if wide { 0x8664 } else { 0x14c },
                     size: 0x5000,
                     exports: (0, 0),
                     imports: (0x2000, 40),
-                    resources: (0x3000, 0x100)
+                    resources: (0x3000, 0x100),
+                    exceptions: (0x4000, 0x30),
+                    debug: (0x4800, 28),
                 }
             );
         }

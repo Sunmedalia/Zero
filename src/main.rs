@@ -109,7 +109,7 @@ struct Cli {
         allow_hyphen_values = true
     )]
     min_length: Option<i64>,
-    /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VadRegExScan / VadWalk / PsCallStack / PebMasquerade (comma-separated or repeated).
+    /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VadRegExScan / VadWalk / PsCallStack / PebMasquerade / windows.callstack (comma-separated or repeated).
     #[arg(
         help_heading = "Process selection",
         long,
@@ -117,6 +117,9 @@ struct Cli {
         value_delimiter = ','
     )]
     pids: Vec<u32>,
+    /// Thread ID filter for windows.callstack.
+    #[arg(help_heading = "Process selection", long, global = true)]
+    tid: Option<u32>,
     /// Include unresolved nonzero saved stack words in PsCallStack.
     #[arg(help_heading = "Process selection", long, global = true)]
     unresolved: bool,
@@ -1078,6 +1081,7 @@ impl Cli {
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
             pids: self.pids.clone(),
+            tid: self.tid,
             maxsize: self.maxsize,
             unresolved: self.unresolved,
             include_threads: self.include_threads,
