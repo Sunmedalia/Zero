@@ -714,7 +714,7 @@ impl App {
                 cursor,
                 selected,
                 ..
-            }) if *field != 6 && *field < 34 => {
+            }) if *field != 6 && *field < fields.len() => {
                 if *selected {
                     if let Some(text) = fields.get_mut(*field) {
                         text.clear();

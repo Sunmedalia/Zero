@@ -500,7 +500,8 @@ impl App {
                             (2u16).min(inner.height.saturating_sub(top)),
                         );
                         self.hits.borrow_mut().dump_fields.push((rect, index));
-                        if index == *field && index < 34 && !selected && row + 1 >= offset {
+                        if index == *field && index < fields.len() && !selected && row + 1 >= offset
+                        {
                             let x = inner.x
                                 + (Span::raw(escaped(fields.get(index).map_or("", |text| {
                                     text.get(..(*cursor).min(text.len())).unwrap_or(text)

@@ -122,6 +122,7 @@ struct SyntheticLsass {
     nt_hash: [u8; 16],
     lm_hash: [u8; 16],
     sha1_hash: [u8; 20],
+    dpapi_prot: [u8; 16],
     dpapi_mk: [u8; 64],
 }
 
@@ -276,43 +277,44 @@ fn build_synthetic_lsass(is_iso: bool, include_lsaiso: bool) -> SyntheticLsass {
         write_synthetic_pe(&mut b, u2p(base), 0x1000, pdb, guid_bytes);
     }
 
-    // Write cached exact module ISFs into tempdir.
+    // Write cached exact module ISFs into tempdir using REAL Microsoft public PDB C++ mangled
+    // global variable names (as preserved by `windows_symbols::public_symbol_name`).
     let cache = tempfile::tempdir().unwrap();
     write_module_isf(
         cache.path(),
         "lsasrv.pdb",
         "11111111111111111111111111111111",
         &[
-            ("InitializationVector", 0x500),
-            ("h3DesKey", 0x520),
-            ("hAesKey", 0x530),
-            ("LogonSessionListCount", 0x540),
-            ("LogonSessionList", 0x550),
+            ("?InitializationVector@@3PAEA", 0x500),
+            ("?h3DesKey@@3PEAXEA", 0x520),
+            ("?hAesKey@@3PEAXEA", 0x530),
+            ("?LogonSessionListCount@@3KA", 0x540),
+            ("?LogonSessionList@@3PAU_LIST_ENTRY@@A", 0x550),
         ],
     );
     write_module_isf(
         cache.path(),
         "wdigest.pdb",
         "22222222222222222222222222222222",
-        &[("l_LogSessList", 0x500)],
+        &[("?l_LogSessList@@3U_LIST_ENTRY@@A", 0x500)],
     );
     write_module_isf(
         cache.path(),
         "kerberos.pdb",
         "33333333333333333333333333333333",
-        &[("KerbLogonSessionList", 0x500)],
+        &[("?KerbGlobalLogonSessionTable@@3U_RTL_AVL_TABLE@@A", 0x500)],
     );
     write_module_isf(
         cache.path(),
         "tspkg.pdb",
         "44444444444444444444444444444444",
-        &[("TSGlobalCredTable", 0x500)],
+        &[("?TSGlobalCredTable@@3PEAU_RTL_AVL_TABLE@@EA", 0x500)],
     );
     write_module_isf(
         cache.path(),
         "dpapisrv.pdb",
         "55555555555555555555555555555555",
-        &[("g_MasterKeyCacheList", 0x500)],
+        &[("?g_MasterKeyCacheList@@3U_LIST_ENTRY@@A", 0x500)],
     );
 
     // LSA cryptographic key material:
@@ -332,48 +334,55 @@ fn build_synthetic_lsass(is_iso: bool, include_lsaiso: bool) -> SyntheticLsass {
 
     // Write IV into lsasrv.dll + 0x500.
     b[u2p(0x11500)..u2p(0x11510)].copy_from_slice(&iv);
-    // h3DesKey handle at 0x16000 -> key81 at 0x16100 (hardkey at +60).
-    put(&mut b, u2p(0x11520), 0x16000);
-    put32(&mut b, u2p(0x16004), 0x5255_5555); // "UUUR"
+    // Real Windows x64 KIWI_BCRYPT_HANDLE_KEY (LE bytes b"RUUU" at +4, key ptr at +0x10)
+    // -> KIWI_BCRYPT_KEY81 (LE bytes b"KSSM" at +4, KIWI_HARD_KEY at +0x38 = 56).
+    put(&mut b, u2p(0x11520), 0x16000); // h3DesKey
+    b[u2p(0x16004)..u2p(0x16008)].copy_from_slice(b"RUUU");
     put(&mut b, u2p(0x16010), 0x16100);
-    put32(&mut b, u2p(0x16104), 0x4b53_534d); // "MSSK"
-    put32(&mut b, u2p(0x16100 + 60), 24);
-    b[u2p(0x16100 + 64)..u2p(0x16100 + 64 + 24)].copy_from_slice(&tdes_key);
-    // hAesKey handle at 0x16200 -> key81 at 0x16300 (hardkey at +60).
-    put(&mut b, u2p(0x11530), 0x16200);
-    put32(&mut b, u2p(0x16204), 0x5255_5555); // "UUUR"
+    b[u2p(0x16104)..u2p(0x16108)].copy_from_slice(b"KSSM");
+    put32(&mut b, u2p(0x16100 + 0x38), 24);
+    b[u2p(0x16100 + 0x3c)..u2p(0x16100 + 0x3c + 24)].copy_from_slice(&tdes_key);
+
+    put(&mut b, u2p(0x11530), 0x16200); // hAesKey
+    b[u2p(0x16204)..u2p(0x16208)].copy_from_slice(b"RUUU");
     put(&mut b, u2p(0x16210), 0x16300);
-    put32(&mut b, u2p(0x16304), 0x4b53_534d); // "MSSK"
-    put32(&mut b, u2p(0x16300 + 60), 16);
-    b[u2p(0x16300 + 64)..u2p(0x16300 + 64 + 16)].copy_from_slice(&aes_key);
+    b[u2p(0x16304)..u2p(0x16308)].copy_from_slice(b"KSSM");
+    put32(&mut b, u2p(0x16300 + 0x38), 16);
+    b[u2p(0x16300 + 0x3c)..u2p(0x16300 + 0x3c + 16)].copy_from_slice(&aes_key);
 
-    // LogonSessionListCount = 1, LogonSessionList -> bucket array at 0x17000 -> entry at 0x17100.
+    // Inline LogonSessionList[2] at lsasrv+0x550 (VA 0x11550):
+    //   bucket[0] at 0x11550 is empty (self-linked)
+    //   bucket[1] at 0x11560 links to KIWI_MSV1_0_LIST_63 entry at 0x17100.
     let luid: u64 = 0x0000_0000_0003_e700;
-    put32(&mut b, u2p(0x11540), 1);
-    put(&mut b, u2p(0x11550), 0x17000);
-    put(&mut b, u2p(0x17000), 0x17100); // bucket[0].Flink
-    put(&mut b, u2p(0x17008), 0x17100); // bucket[0].Blink
-    put(&mut b, u2p(0x17100), 0x17000); // entry.Flink -> head
-    put(&mut b, u2p(0x17108), 0x17000); // entry.Blink -> head
+    put32(&mut b, u2p(0x11540), 2);
+    put(&mut b, u2p(0x11550), 0x11550); // bucket[0].Flink = self
+    put(&mut b, u2p(0x11558), 0x11550); // bucket[0].Blink = self
+    put(&mut b, u2p(0x11560), 0x17100); // bucket[1].Flink -> entry
+    put(&mut b, u2p(0x11568), 0x17100); // bucket[1].Blink -> entry
+    put(&mut b, u2p(0x17100), 0x11560); // entry.Flink -> bucket[1]
+    put(&mut b, u2p(0x17108), 0x11560); // entry.Blink -> bucket[1]
 
-    // Populate MSV1_0_LIST entry using declared nt6_win10_1803_x64 offsets.
-    let layout = lsass_layout::select_layout(Architecture::X64, 19041, None)
-        .unwrap()
-        .layout;
-    let ls = &layout.logon_session;
-    put(&mut b, u2p(0x17100 + ls.luid_offset as u64), luid);
-    put32(&mut b, u2p(0x17100 + ls.session_offset as u64), 1);
-    put32(&mut b, u2p(0x17100 + ls.logon_type_offset as u64), 2); // Interactive
-    put(
-        &mut b,
-        u2p(0x17100 + ls.logon_time_offset as u64),
-        133_500_000_000_000_000,
-    );
+    // Independent hardcoded Windows 10 x64 KIWI_MSV1_0_LIST_63 offsets (NO select_layout!):
+    //   +0x70 (112): LocallyUniqueIdentifier
+    //   +0x78 (120): SecondaryLocallyUniqueIdentifier (distinct sentinel 0xdead_beef to prove session != +0x78!)
+    //   +0x90 (144): UserName
+    //   +0xa0 (160): Domaine
+    //   +0xd0 (208): pSid
+    //   +0xd8 (216): LogonType
+    //   +0xe8 (232): Session
+    //   +0xf0 (240): LogonTime
+    //   +0xf8 (248): LogonServer
+    //   +0x108 (264): Credentials
+    put(&mut b, u2p(0x17100 + 0x70), luid);
+    put(&mut b, u2p(0x17100 + 0x78), 0x0000_0000_dead_beef);
+    put32(&mut b, u2p(0x17100 + 0xd8), 2); // Interactive
+    put32(&mut b, u2p(0x17100 + 0xe8), 7); // Session ID = 7
+    put(&mut b, u2p(0x17100 + 0xf0), 133_500_000_000_000_000);
     let user_u16 = utf16_bytes("alice");
     b[u2p(0x17400)..u2p(0x17400) + user_u16.len()].copy_from_slice(&user_u16);
     write_unicode_string(
         &mut b,
-        u2p(0x17100 + ls.username_offset as u64),
+        u2p(0x17100 + 0x90),
         user_u16.len() as u16,
         user_u16.len() as u16,
         0x17400,
@@ -382,139 +391,139 @@ fn build_synthetic_lsass(is_iso: bool, include_lsaiso: bool) -> SyntheticLsass {
     b[u2p(0x17440)..u2p(0x17440) + dom_u16.len()].copy_from_slice(&dom_u16);
     write_unicode_string(
         &mut b,
-        u2p(0x17100 + ls.domain_offset as u64),
+        u2p(0x17100 + 0xa0),
         dom_u16.len() as u16,
         dom_u16.len() as u16,
         0x17440,
     );
 
-    // MSV credentials chain -> MSV1_0_CREDENTIALS at 0x17500 -> Primary at 0x17540.
-    let mc = &layout.msv_credentials;
-    let dp = &mc.decrypted_primary;
-    put(&mut b, u2p(0x17100 + ls.credentials_offset as u64), 0x17500);
-    put(
-        &mut b,
-        u2p(0x17500 + mc.primary_credentials_offset as u64),
-        0x17540,
-    );
+    // MSV credentials chain -> KIWI_MSV1_0_CREDENTIALS at 0x17500 -> Primary at 0x17540.
+    put(&mut b, u2p(0x17100 + 0x108), 0x17500);
+    put(&mut b, u2p(0x17500 + 0x10), 0x17540);
     b[u2p(0x175a0)..u2p(0x175a7)].copy_from_slice(b"Primary");
-    write_unicode_string(
-        &mut b,
-        u2p(0x17540 + mc.primary_name_offset as u64),
-        7,
-        8,
-        0x175a0,
-    );
+    write_unicode_string(&mut b, u2p(0x17540 + 0x08), 7, 8, 0x175a0);
 
+    // Independent hardcoded Windows 10 1607+ MSV1_0_PRIMARY_CREDENTIAL_10_1607 offsets:
+    //   +0x28 (40): isIso
+    //   +0x29 (41): isNtOwfPassword
+    //   +0x2a (42): isLmOwfPassword
+    //   +0x2b (43): isShaOwPassword
+    //   +0x2c (44): isDPAPIProtected
+    //   +0x36 (54): DPAPIProtected[16]
+    //   +0x4a (74): NtOwfPassword[16]
+    //   +0x5a (90): LmOwfPassword[16]
+    //   +0x6a (106): ShaOwPassword[20]
     let nt_hash: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
     let lm_hash: [u8; 16] = core::array::from_fn(|i| 0xb0 + i as u8);
     let sha1_hash: [u8; 20] = core::array::from_fn(|i| 0xc0 + i as u8);
-    // 120 bytes (multiple of 8 -> 3DES-CBC encrypted!)
-    let mut msv_plain = vec![0u8; 120];
+    let dpapi_prot: [u8; 16] = core::array::from_fn(|i| 0xd0 + i as u8);
+    // 128 bytes (>= 126 and multiple of 8 -> 3DES-CBC encrypted!)
+    let mut msv_plain = vec![0u8; 128];
     if is_iso {
-        msv_plain[dp.is_iso_offset.unwrap()] = 1;
+        msv_plain[0x28] = 1;
     } else {
-        msv_plain[dp.is_nt_offset] = 1;
-        msv_plain[dp.is_lm_offset] = 1;
-        msv_plain[dp.is_sha_offset] = 1;
-        msv_plain[dp.nt_hash_offset..dp.nt_hash_offset + 16].copy_from_slice(&nt_hash);
-        msv_plain[dp.lm_hash_offset..dp.lm_hash_offset + 16].copy_from_slice(&lm_hash);
-        msv_plain[dp.sha1_hash_offset..dp.sha1_hash_offset + 20].copy_from_slice(&sha1_hash);
+        msv_plain[0x29] = 1;
+        msv_plain[0x2a] = 1;
+        msv_plain[0x2b] = 1;
+        msv_plain[0x2c] = 1;
+        msv_plain[0x36..0x36 + 16].copy_from_slice(&dpapi_prot);
+        msv_plain[0x4a..0x4a + 16].copy_from_slice(&nt_hash);
+        msv_plain[0x5a..0x5a + 16].copy_from_slice(&lm_hash);
+        msv_plain[0x6a..0x6a + 20].copy_from_slice(&sha1_hash);
     }
     let msv_enc = tdes_cbc_encrypt(&tdes_key, &iv8, &msv_plain);
     b[u2p(0x17600)..u2p(0x17600) + msv_enc.len()].copy_from_slice(&msv_enc);
     write_unicode_string(
         &mut b,
-        u2p(0x17540 + mc.primary_blob_offset as u64),
+        u2p(0x17540 + 0x18),
         msv_enc.len() as u16,
         msv_enc.len() as u16,
         0x17600,
     );
 
-    // WDigest entry at 0x18000 (AES-CFB128 encrypted 22-byte UTF-16LE password "Summer2026!").
-    let wd = &layout.wdigest;
+    // WDigest entry at 0x18000 (x64: LUID=+0x20, User=+0x30, Domain=+0x40, Password=+0x50).
     put(&mut b, u2p(0x12500), 0x18000);
     put(&mut b, u2p(0x12508), 0x18000);
     put(&mut b, u2p(0x18000), 0x12500);
     put(&mut b, u2p(0x18008), 0x12500);
-    put(&mut b, u2p(0x18000 + wd.luid_offset as u64), luid);
+    put(&mut b, u2p(0x18000 + 0x20), luid);
     let wd_plain = utf16_bytes("Summer2026!");
     assert_eq!(wd_plain.len() % 8, 6); // exercises AES-CFB128 path!
     let wd_enc = aes128_cfb128_encrypt(&aes_key, &iv, &wd_plain);
     b[u2p(0x18200)..u2p(0x18200) + wd_enc.len()].copy_from_slice(&wd_enc);
     write_unicode_string(
         &mut b,
-        u2p(0x18000 + wd.password_offset as u64),
+        u2p(0x18000 + 0x50),
         wd_enc.len() as u16,
         wd_enc.len() as u16,
         0x18200,
     );
 
-    // Kerberos RTL_AVL_TABLE at 0x13500 -> RightChild (+16) = node at 0x19000.
-    let kb = &layout.kerberos;
-    put(&mut b, u2p(0x13500 + 16), 0x19000);
-    let kb_payload = 0x19000 + kb.avl_payload_offset as u64;
-    put(&mut b, u2p(kb_payload + kb.luid_offset as u64), luid);
-    b[u2p(0x19200)..u2p(0x19200) + wd_enc.len()].copy_from_slice(&wd_enc);
+    // Kerberos RTL_AVL_TABLE at 0x13500 -> BalancedRoot.Parent = self, RightChild (+0x10) = AVL node at 0x19000.
+    // AVL node +0x20 (OrderedPointer) -> PKIWI_KERBEROS_LOGON_SESSION_10_1607 at 0x19100:
+    //   +0x48 (72): LUID, +0x88 (136): User, +0x98 (152): Domain, +0xb0 (176): type=2 (normal),
+    //   +0xb8 (184): Password, +0x128 (296) / +0x140 (320) / +0x158 (344): ticket lists.
+    put(&mut b, u2p(0x13500), 0x13500); // BalancedRoot.Parent = self
+    put(&mut b, u2p(0x13500 + 0x10), 0x19000);
+    put(&mut b, u2p(0x19000 + 0x20), 0x19100); // AVL OrderedPointer -> Kerberos session struct
+    put(&mut b, u2p(0x19100 + 72), luid);
+    put32(&mut b, u2p(0x19100 + 176), 2); // normal (non-ISO) credential
+    b[u2p(0x19400)..u2p(0x19400) + wd_enc.len()].copy_from_slice(&wd_enc);
     write_unicode_string(
         &mut b,
-        u2p(kb_payload + kb.password_offset as u64),
+        u2p(0x19100 + 184),
         wd_enc.len() as u16,
         wd_enc.len() as u16,
-        0x19200,
+        0x19400,
     );
-    // Attach 1 cached ticket node at ticket_lists[0] -> 0x19300
-    let t_head = kb_payload + kb.ticket_lists[0] as u64;
-    put(&mut b, u2p(t_head), 0x19300);
-    put(&mut b, u2p(t_head + 8), 0x19300);
-    put(&mut b, u2p(0x19300), t_head);
-    put(&mut b, u2p(0x19308), t_head);
+    // Attach 1 cached ticket at Tickets_1 (+296) and self-link empty Tickets_2 (+320) and Tickets_3 (+344).
+    let t1_head = 0x19100 + 296;
+    put(&mut b, u2p(t1_head), 0x19500);
+    put(&mut b, u2p(t1_head + 8), 0x19500);
+    put(&mut b, u2p(0x19500), t1_head);
+    put(&mut b, u2p(0x19508), t1_head);
+    for t_empty in [0x19100 + 320, 0x19100 + 344] {
+        put(&mut b, u2p(t_empty), t_empty);
+        put(&mut b, u2p(t_empty + 8), t_empty);
+    }
 
-    // TSPkg RTL_AVL_TABLE at 0x14500 -> RightChild (+16) = node at 0x1a000 -> primary 0x1a200.
-    let ts = &layout.tspkg;
-    put(&mut b, u2p(0x14500 + 16), 0x1a000);
-    let ts_payload = 0x1a000 + ts.avl_payload_offset as u64;
-    put(&mut b, u2p(ts_payload + ts.luid_offset as u64), luid);
-    put(
-        &mut b,
-        u2p(ts_payload + ts.primary_ptr_offset as u64),
-        0x1a200,
-    );
+    // TSPkg: tspkg!TSGlobalCredTable at 0x14500 is a PRTL_AVL_TABLE POINTER -> heap RTL_AVL_TABLE at 0x1a000!
+    //   0x1a000.RightChild (+0x10) -> AVL node at 0x1a100
+    //   0x1a100.OrderedPointer (+0x20) -> KIWI_TS_CREDENTIAL_1607 at 0x1a200 (LUID=+112, pTsPrimary=+136)
+    //   pTsPrimary -> KIWI_TS_PRIMARY_CREDENTIAL at 0x1a400 (Domain=+8, UserName=+24, Password=+40).
+    put(&mut b, u2p(0x14500), 0x1a000); // PRTL_AVL_TABLE pointer dereference!
+    put(&mut b, u2p(0x1a000), 0x1a000); // BalancedRoot.Parent = self
+    put(&mut b, u2p(0x1a000 + 0x10), 0x1a100);
+    put(&mut b, u2p(0x1a100 + 0x20), 0x1a200); // AVL OrderedPointer -> KIWI_TS_CREDENTIAL_1607
+    put(&mut b, u2p(0x1a200 + 112), luid);
+    put(&mut b, u2p(0x1a200 + 136), 0x1a400);
     let ts_plain = utf16_bytes("Admin123"); // 16 bytes -> 3DES-CBC!
     let ts_enc = tdes_cbc_encrypt(&tdes_key, &iv8, &ts_plain);
-    b[u2p(0x1a300)..u2p(0x1a300) + ts_enc.len()].copy_from_slice(&ts_enc);
+    b[u2p(0x1a500)..u2p(0x1a500) + ts_enc.len()].copy_from_slice(&ts_enc);
     write_unicode_string(
         &mut b,
-        u2p(0x1a200 + ts.primary_password_offset as u64),
+        u2p(0x1a400 + 40),
         ts_enc.len() as u16,
         ts_enc.len() as u16,
-        0x1a300,
+        0x1a500,
     );
 
-    // DPAPI MasterKey cache entry at 0x1b000 (64-byte MasterKey encrypted with 3DES-CBC).
-    let dpapi = &layout.dpapi;
+    // DPAPI MasterKey cache entry at 0x1b000 (x64: LUID=+16, GUID=+24, Time=+40, Size=+48, Key=+52).
     put(&mut b, u2p(0x15500), 0x1b000);
     put(&mut b, u2p(0x15508), 0x1b000);
     put(&mut b, u2p(0x1b000), 0x15500);
     put(&mut b, u2p(0x1b008), 0x15500);
-    put(&mut b, u2p(0x1b000 + dpapi.luid_offset as u64), luid);
+    put(&mut b, u2p(0x1b000 + 16), luid);
     let guid_raw: [u8; 16] = [
         0x44, 0x33, 0x22, 0x11, 0x66, 0x55, 0x88, 0x77, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
         0x00,
     ];
-    b[u2p(0x1b000 + dpapi.key_guid_offset as u64)
-        ..u2p(0x1b000 + dpapi.key_guid_offset as u64) + 16]
-        .copy_from_slice(&guid_raw);
-    put(
-        &mut b,
-        u2p(0x1b000 + dpapi.insert_time_offset as u64),
-        133_500_000_000_000_999,
-    );
+    b[u2p(0x1b000 + 24)..u2p(0x1b000 + 40)].copy_from_slice(&guid_raw);
+    put(&mut b, u2p(0x1b000 + 40), 133_500_000_000_000_999);
     let dpapi_mk: [u8; 64] = core::array::from_fn(|i| 0x40 + i as u8);
     let dpapi_enc = tdes_cbc_encrypt(&tdes_key, &iv8, &dpapi_mk);
-    put32(&mut b, u2p(0x1b000 + dpapi.key_size_offset as u64), 64);
-    b[u2p(0x1b000 + dpapi.key_offset as u64)..u2p(0x1b000 + dpapi.key_offset as u64) + 64]
-        .copy_from_slice(&dpapi_enc);
+    put32(&mut b, u2p(0x1b000 + 48), 64);
+    b[u2p(0x1b000 + 52)..u2p(0x1b000 + 52 + 64)].copy_from_slice(&dpapi_enc);
 
     SyntheticLsass {
         bytes: b,
@@ -523,6 +532,7 @@ fn build_synthetic_lsass(is_iso: bool, include_lsaiso: bool) -> SyntheticLsass {
         nt_hash,
         lm_hash,
         sha1_hash,
+        dpapi_prot,
         dpapi_mk,
     }
 }
@@ -554,12 +564,15 @@ fn lsass_redacts_by_default_and_decrypts_all_packages_when_revealed() {
     assert_eq!(redacted.rows.len(), 5, "{:?}", redacted.diagnostics);
     let packages: Vec<&str> = redacted.rows.iter().map(|r| r[6].as_str()).collect();
     assert_eq!(packages, ["MSV", "WDigest", "Kerberos", "TSPkg", "DPAPI"]);
+    // Session must come from KIWI_MSV1_0_LIST_63 +0xe8 (7), NOT +0x78 (0xdead_beef SecondaryLUID).
+    assert_eq!(redacted.rows[0][2], "7");
     assert_eq!(redacted.rows[0][3], "alice");
     assert_eq!(redacted.rows[0][4], "CORP");
     assert_eq!(redacted.rows[0][5], "Interactive");
     assert_eq!(redacted.rows[0][9], "PPL(Lsa)");
     assert_eq!(redacted.rows[0][10], "AES-128(ok)+3DES(ok)");
     assert!(redacted.rows[0][8].contains("NT=<redacted:16B>"));
+    assert!(redacted.rows[0][8].contains("DPAPI=<redacted:16B>"));
     assert!(redacted.rows[1][8].contains("Password=<redacted:11chars>"));
     assert!(redacted.rows[2][8].contains("CachedTickets=1"));
     assert!(redacted.rows[3][8].contains("Password=<redacted:8chars>"));
@@ -568,6 +581,7 @@ fn lsass_redacts_by_default_and_decrypts_all_packages_when_revealed() {
     // Verify NO raw secret material leaks in redacted mode (neither rows nor kernel_identity).
     let serialized = serde_json::to_string(&redacted).unwrap();
     assert!(!serialized.contains(&hex_str(&syn.nt_hash)));
+    assert!(!serialized.contains(&hex_str(&syn.dpapi_prot)));
     assert!(!serialized.contains("Summer2026!"));
     assert!(!serialized.contains("Admin123"));
     assert!(!serialized.contains(&hex_str(&syn.dpapi_mk)));
@@ -592,6 +606,7 @@ fn lsass_redacts_by_default_and_decrypts_all_packages_when_revealed() {
     assert!(revealed.rows[0][8].contains(&format!("NT={}", hex_str(&syn.nt_hash))));
     assert!(revealed.rows[0][8].contains(&format!("LM={}", hex_str(&syn.lm_hash))));
     assert!(revealed.rows[0][8].contains(&format!("SHA1={}", hex_str(&syn.sha1_hash))));
+    assert!(revealed.rows[0][8].contains(&format!("DPAPI={}", hex_str(&syn.dpapi_prot))));
     assert_eq!(revealed.rows[1][8], "Password=Summer2026!");
     assert_eq!(revealed.rows[2][8], "Password=Summer2026! CachedTickets=1");
     assert_eq!(revealed.rows[3][8], "Password=Admin123");
@@ -805,12 +820,16 @@ fn lsass_supports_x86_win7_layout_and_aes256_cfb128() {
     b[0xa044] = 1; // ProtectedProcess = 1
 
     let u2p = |va: u64| -> usize { (va - 0x10000 + 0x30000) as usize };
-    let layout = lsass_layout::select_layout(Architecture::X86, 7601, None)
-        .unwrap()
-        .layout;
-    // AES-256 key (32 bytes) + IV
+    // Independent hardcoded Windows 7 x86 offsets (NO select_layout used to construct fixture!):
+    //   KIWI_BCRYPT_HANDLE_KEY x86: tag=+4 (b"RUUU"), key ptr=+12
+    //   KIWI_BCRYPT_KEY x86 (Win7): tag=+4 (b"KSSM"), hardkey (cbSecret + data)=+24 (0x18)
+    //   KIWI_WDIGEST_LIST_ENTRY x86: LUID=+16, UserName=+32, Domain=+40, Password=+48
+    //   KIWI_MASTERKEY_CACHE_ENTRY x86 (in lsasrv!g_MasterKeyCacheList on Win7):
+    //     LUID=+8, KeyGuid=+16, InsertTime=+32, KeySize=+40, Key=+44
     let iv: [u8; 16] = [0x05; 16];
+    let iv8: [u8; 8] = [0x05; 8];
     let aes256: [u8; 32] = core::array::from_fn(|i| 0x60 + i as u8);
+    let tdes_key: [u8; 24] = core::array::from_fn(|i| 0x10 + i as u8);
     let cipher = aes::Aes256::new(GenericArray::from_slice(&aes256));
     let mut wd_enc = utf16_bytes("Win7x86Pwd!"); // 22 bytes -> AES-256-CFB128
     let mut fb = iv;
@@ -825,59 +844,58 @@ fn lsass_supports_x86_win7_layout_and_aes256_cfb128() {
         }
     }
 
-    // Write IV + hAesKey (Win7 x86 BCRYPT_KEY hardkey at +28) into lsasrv.dll (VA 0x11000)
+    // Write IV + h3DesKey + hAesKey (Win7 x86 KIWI_BCRYPT_KEY hardkey at +24 = 0x18) into lsasrv.dll
     b[u2p(0x11500)..u2p(0x11510)].copy_from_slice(&iv);
+    put32(&mut b, u2p(0x11520), 0x16200); // h3DesKey -> handle
+    b[u2p(0x16204)..u2p(0x16208)].copy_from_slice(b"RUUU");
+    put32(&mut b, u2p(0x1620c), 0x16300); // key_ptr at +12
+    b[u2p(0x16304)..u2p(0x16308)].copy_from_slice(b"KSSM");
+    put32(&mut b, u2p(0x16300 + 24), 24);
+    b[u2p(0x16300 + 28)..u2p(0x16300 + 28 + 24)].copy_from_slice(&tdes_key);
+
     put32(&mut b, u2p(0x11530), 0x16000); // hAesKey -> handle
-    put32(&mut b, u2p(0x16004), 0x5255_5555); // UUUR
+    b[u2p(0x16004)..u2p(0x16008)].copy_from_slice(b"RUUU");
     put32(&mut b, u2p(0x1600c), 0x16100); // key_ptr at +12
-    put32(&mut b, u2p(0x16104), 0x4b53_534d); // MSSK
-    put32(&mut b, u2p(0x16100 + 28), 32);
-    b[u2p(0x16100 + 32)..u2p(0x16100 + 32 + 32)].copy_from_slice(&aes256);
+    b[u2p(0x16104)..u2p(0x16108)].copy_from_slice(b"KSSM");
+    put32(&mut b, u2p(0x16100 + 24), 32);
+    b[u2p(0x16100 + 28)..u2p(0x16100 + 28 + 32)].copy_from_slice(&aes256);
 
     // Inline LogonSessionList (supports_bucket_count = false) at 0x11550 -> empty (self-linked)
     put32(&mut b, u2p(0x11550), 0x11550);
     put32(&mut b, u2p(0x11554), 0x11550);
 
-    // WDigest list at 0x12500 -> entry at 0x18000
-    let wd = &layout.wdigest;
+    // Win7 DPAPI MasterKey cache lives inside lsasrv!g_MasterKeyCacheList (0x11580) -> entry at 0x19000.
+    let dpapi_mk_x86: [u8; 64] = core::array::from_fn(|i| 0x80 + i as u8);
+    let dpapi_enc_x86 = tdes_cbc_encrypt(&tdes_key, &iv8, &dpapi_mk_x86);
+    put32(&mut b, u2p(0x11580), 0x19000);
+    put32(&mut b, u2p(0x11584), 0x19000);
+    put32(&mut b, u2p(0x19000), 0x11580);
+    put32(&mut b, u2p(0x19004), 0x11580);
+    put(&mut b, u2p(0x19000 + 8), 0x3e7); // LUID at +8
+    let guid_raw_x86: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88,
+    ];
+    b[u2p(0x19000 + 16)..u2p(0x19000 + 32)].copy_from_slice(&guid_raw_x86);
+    put(&mut b, u2p(0x19000 + 32), 130_000_000_000_000_000);
+    put32(&mut b, u2p(0x19000 + 40), 64);
+    b[u2p(0x19000 + 44)..u2p(0x19000 + 44 + 64)].copy_from_slice(&dpapi_enc_x86);
+
+    // WDigest list at 0x12500 -> entry at 0x18000 (x86: LUID=+16, User=+32, Domain=+40, Password=+48)
     put32(&mut b, u2p(0x12500), 0x18000);
     put32(&mut b, u2p(0x12504), 0x18000);
     put32(&mut b, u2p(0x18000), 0x12500);
     put32(&mut b, u2p(0x18004), 0x12500);
-    put(&mut b, u2p(0x18000 + wd.luid_offset as u64), 0x3e7);
+    put(&mut b, u2p(0x18000 + 16), 0x3e7);
     let user_u16 = utf16_bytes("bob");
     b[u2p(0x18100)..u2p(0x18100) + user_u16.len()].copy_from_slice(&user_u16);
-    put16(
-        &mut b,
-        u2p(0x18000 + wd.username_offset as u64),
-        user_u16.len() as u16,
-    );
-    put16(
-        &mut b,
-        u2p(0x18000 + wd.username_offset as u64 + 2),
-        user_u16.len() as u16,
-    );
-    put32(
-        &mut b,
-        u2p(0x18000 + wd.username_offset as u64 + 4),
-        0x18100,
-    );
+    put16(&mut b, u2p(0x18000 + 32), user_u16.len() as u16);
+    put16(&mut b, u2p(0x18000 + 34), user_u16.len() as u16);
+    put32(&mut b, u2p(0x18000 + 36), 0x18100);
     b[u2p(0x18200)..u2p(0x18200) + wd_enc.len()].copy_from_slice(&wd_enc);
-    put16(
-        &mut b,
-        u2p(0x18000 + wd.password_offset as u64),
-        wd_enc.len() as u16,
-    );
-    put16(
-        &mut b,
-        u2p(0x18000 + wd.password_offset as u64 + 2),
-        wd_enc.len() as u16,
-    );
-    put32(
-        &mut b,
-        u2p(0x18000 + wd.password_offset as u64 + 4),
-        0x18200,
-    );
+    put16(&mut b, u2p(0x18000 + 48), wd_enc.len() as u16);
+    put16(&mut b, u2p(0x18000 + 50), wd_enc.len() as u16);
+    put32(&mut b, u2p(0x18000 + 52), 0x18200);
 
     let img = image(&b);
     let engine = Windows {
@@ -893,7 +911,13 @@ fn lsass_supports_x86_win7_layout_and_aes256_cfb128() {
         &serde_json::to_vec(&json!({
             "base_types": {"pointer": {"size": 4}},
             "metadata": {"windows": {"pdb": {"database": "lsasrv.pdb", "GUID": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "age": 1, "machine_type": 0x14c}}},
-            "symbols": {"InitializationVector": {"address": 0x500}, "hAesKey": {"address": 0x530}, "LogonSessionList": {"address": 0x550}},
+            "symbols": {
+                "?InitializationVector@@3PAEA": {"address": 0x500},
+                "?h3DesKey@@3PAXA": {"address": 0x520},
+                "?hAesKey@@3PAXA": {"address": 0x530},
+                "?LogonSessionList@@3U_LIST_ENTRY@@A": {"address": 0x550},
+                "?g_MasterKeyCacheList@@3U_LIST_ENTRY@@A": {"address": 0x580}
+            },
             "user_types": {}
         })).unwrap(),
         "lsasrv-x86.json".into(),
@@ -902,7 +926,7 @@ fn lsass_supports_x86_win7_layout_and_aes256_cfb128() {
         &serde_json::to_vec(&json!({
             "base_types": {"pointer": {"size": 4}},
             "metadata": {"windows": {"pdb": {"database": "wdigest.pdb", "GUID": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "age": 1, "machine_type": 0x14c}}},
-            "symbols": {"l_LogSessList": {"address": 0x500}},
+            "symbols": {"?l_LogSessList@@3U_LIST_ENTRY@@A": {"address": 0x500}},
             "user_types": {}
         })).unwrap(),
         "wdigest-x86.json".into(),
@@ -956,10 +980,183 @@ fn lsass_supports_x86_win7_layout_and_aes256_cfb128() {
             &Job::default(),
         )
         .unwrap();
-    assert_eq!(result.rows.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.rows.len(), 2, "{:?}", result.diagnostics);
     assert_eq!(result.rows[0][3], "bob");
     assert_eq!(result.rows[0][6], "WDigest");
     assert_eq!(result.rows[0][8], "Password=Win7x86Pwd!");
     assert_eq!(result.rows[0][9], "Protected");
-    assert_eq!(result.rows[0][10], "AES-256(ok)+3DES(missing)");
+    assert_eq!(result.rows[0][10], "AES-256(ok)+3DES(ok)");
+    // Win7 DPAPI fallback to lsasrv!g_MasterKeyCacheList
+    assert_eq!(result.rows[1][6], "DPAPI");
+    assert!(result.rows[1][8].contains("{12345678-9abc-def0-1122-334455667788}"));
+    assert!(result.rows[1][8].contains(&format!("MasterKey={}", hex_str(&dpapi_mk_x86))));
+}
+
+#[test]
+fn lsass_reports_missing_symbols_ambiguous_mangling_and_package_read_errors() {
+    // 1. Bare + unambiguous MSVC mangled resolution, plus rejection of ambiguous MSVC mangled matches.
+    let isf = Isf::parse(
+        &serde_json::to_vec(&json!({
+            "base_types": {"pointer": {"size": 8}},
+            "metadata": {"windows": {"pdb": {"database": "test.pdb", "GUID": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", "age": 1, "machine_type": 0x8664}}},
+            "symbols": {
+                "BareOnly": {"address": 0x100},
+                "?KerbGlobalLogonSessionTable@@3U_RTL_AVL_TABLE@@A": {"address": 0x200},
+                "?AmbiguousSym@@3PEAXEA": {"address": 0x300},
+                "?AmbiguousSym@@3PAXA": {"address": 0x308},
+                "?SameAddrAlias@@3PEAXEA": {"address": 0x400},
+                "?SameAddrAlias@@3PAXA": {"address": 0x400}
+            },
+            "user_types": {}
+        }))
+        .unwrap(),
+        "mangling.json".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        lsass::resolve_module_symbol(&isf, &["BareOnly"]).unwrap(),
+        0x100
+    );
+    assert_eq!(
+        lsass::resolve_module_symbol(&isf, &["KerbGlobalLogonSessionTable"]).unwrap(),
+        0x200
+    );
+    assert_eq!(
+        lsass::resolve_module_symbol(&isf, &["SameAddrAlias"]).unwrap(),
+        0x400
+    );
+    let ambig = lsass::resolve_module_symbol(&isf, &["AmbiguousSym"]).unwrap_err();
+    assert!(ambig.to_string().contains("歧义"), "{ambig:#}");
+    assert!(lsass::resolve_module_symbol(&isf, &["Missing"]).is_err());
+
+    // 2. Missing package symbols and paged-out package buffers emit explicit partial diagnostics
+    //    instead of being silently swallowed.
+    let mut syn = build_synthetic_lsass(false, false);
+    // Replace kerberos.pdb ISF with one that has ONLY legacy NT5 KerbLogonSessionList (missing KerbGlobalLogonSessionTable).
+    write_module_isf(
+        syn.cache.path(),
+        "kerberos.pdb",
+        "33333333333333333333333333333333",
+        &[("KerbLogonSessionList", 0x500)],
+    );
+    // Point tspkg!TSGlobalCredTable to an unmapped user VA (0x500000) so PRTL_AVL_TABLE dereference fails.
+    let u2p = |va: u64| -> usize { (va - 0x10000 + 0x30000) as usize };
+    put(&mut syn.bytes, u2p(0x14500), 0x500000);
+    // Point WDigest password buffer to an unmapped user VA so password read fails.
+    write_unicode_string(&mut syn.bytes, u2p(0x18000 + 0x50), 22, 22, 0x500000);
+
+    let img = image(&syn.bytes);
+    let engine = Windows {
+        vm: Memory::new(&img, 0x1000, &syn.isf, None),
+        base: K,
+        pdb: PdbIdentity::from_isf(&syn.isf).unwrap(),
+    };
+    let res = engine
+        .lsass(
+            &Options::default(),
+            Some((syn.cache.path(), false)),
+            &Job::default(),
+        )
+        .unwrap();
+    assert!(!res.complete);
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.contains("KerbGlobalLogonSessionTable")),
+        "missing KerbGlobalLogonSessionTable diagnostic: {:?}",
+        res.diagnostics
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.contains("TSGlobalCredTable")),
+        "missing TSGlobalCredTable read diagnostic: {:?}",
+        res.diagnostics
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.contains("WDigest password")),
+        "missing WDigest password read diagnostic: {:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn windows_analyze_lsass_with_use_cache_never_writes_result_cache() {
+    let syn = build_synthetic_lsass(false, false);
+    let work = tempfile::tempdir().unwrap();
+    let img_path = work.path().join("lsass-mem.raw");
+    std::fs::write(&img_path, &syn.bytes).unwrap();
+    let sym_dir = work.path().join("syms");
+    std::fs::create_dir_all(&sym_dir).unwrap();
+    std::fs::write(
+        sym_dir.join("ntkrnlmp.json"),
+        serde_json::to_vec(&syn.isf.data).unwrap(),
+    )
+    .unwrap();
+
+    let open_cache = work.path().join("open_cache");
+    std::fs::create_dir_all(&open_cache).unwrap();
+    let img = Image::open(&img_path, &open_cache, &Job::default()).unwrap();
+    assert!(
+        !img.digest.is_empty(),
+        "file-backed image must carry a non-empty digest so cache paths are exercised"
+    );
+
+    let req = crate::linux::Request {
+        image: &img_path,
+        symbols: &sym_dir,
+        choice: None,
+        plugin: Plugin::WinLsass,
+        cache: syn.cache.path(),
+        use_cache: true,
+        network: false,
+    };
+    let opts = Options {
+        reveal_secrets: true,
+        ..Default::default()
+    };
+
+    for run_idx in 0..2 {
+        let job = Job::default();
+        let outcome = crate::windows::analyze(&img, &req, None, &opts, &job).unwrap();
+        let Outcome::Ready(res) = outcome else {
+            panic!("expected Outcome::Ready on run {run_idx}");
+        };
+        assert!(
+            !job.served_from_cache(),
+            "windows.lsass must never serve cached results (run {run_idx})"
+        );
+        assert_eq!(res.rows.len(), 5, "{:?}", res.diagnostics);
+        assert_eq!(res.rows[1][8], "Password=Summer2026!");
+    }
+
+    // Walk the entire cache directory: ONLY pre-populated `symbols/` entries and the empty
+    // `cache.lock` file (acquired by module symbol lookup) may exist. No result cache files
+    // (`results/`, `partial/`, `.json`, `.zst`, or any file containing secrets) may be written.
+    let mut unexpected_files = Vec::new();
+    let mut stack = vec![syn.cache.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("symbols") {
+                    stack.push(path);
+                }
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("cache.lock")
+                && std::fs::metadata(&path).unwrap().len() == 0
+            {
+                continue;
+            } else {
+                unexpected_files.push(path);
+            }
+        }
+    }
+    assert!(
+        unexpected_files.is_empty(),
+        "windows.lsass with use_cache=true must not write disk cache files: {unexpected_files:?}"
+    );
+    assert!(!syn.cache.path().join("results").exists());
+    assert!(!syn.cache.path().join("partial").exists());
 }

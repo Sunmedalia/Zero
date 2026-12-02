@@ -1308,7 +1308,7 @@ zero --offline analyze --image memory.raw --symbols /path/to/exact.json.xz \
 
 `windows.lsass`（别名 `windows.lsass.Lsass`）定位活动 `lsass.exe` 进程及其核心安全模块（`lsasrv.dll`、`wdigest.dll`、`kerberos.dll`、`tspkg.dll`、`dpapisrv.dll`），检查 `_EPROCESS.Protection`（PPL 保护级别与签名者）、Credential Guard（`LsaIso.exe` 与 MSV `isIso` 隔离标记）以及模块换页驻留状态。
 
-结构偏移严格来自声明式版本/架构布局表（`src/windows/lsass_layouts.json`，覆盖 NT6+ Vista/2008 至 Windows 11/Server 2025 x86/x64），按精确 OS build、架构与模块 PE/PDB 身份校验；未知构建或未声明架构（如 Server 2003、ARM64）明确报不支持，绝不猜测偏移。模块全局符号（`LogonSessionList`、`LogonSessionListCount`、`InitializationVector`、`h3DesKey`、`hAesKey`、`l_LogSessList`、`KerbLogonSessionList`、`TSGlobalCredTable`、`g_MasterKeyCacheList`）通过精确模块 PDB/ISF 解析，复用内置 AES-CFB128 与 3DES-CBC 引擎解密 LSA 保护内存块。
+结构偏移严格来自声明式版本/架构布局表（`src/windows/lsass_layouts.json`，覆盖 NT6+ Vista/2008 至 Windows 11/Server 2025 x86/x64），按精确 OS build、架构与模块 PE/PDB 身份校验；未知构建或未声明架构（如 Server 2003、ARM64）明确报不支持，绝不猜测偏移。模块全局符号（`LogonSessionList`、`LogonSessionListCount`、`InitializationVector`、`h3DesKey`、`hAesKey`、`l_LogSessList`、`KerbGlobalLogonSessionTable`、`TSGlobalCredTable`、`g_MasterKeyCacheList`，支持裸名与微软公共 PDB 的 C++ 修饰名）通过精确模块 PDB/ISF 解析，复用内置 AES-CFB128 与 3DES-CBC 引擎解密 LSA 保护内存块。
 
 ```sh
 # 默认脱敏/摘要取证视图（不暴露原始哈希、口令与 MasterKey）

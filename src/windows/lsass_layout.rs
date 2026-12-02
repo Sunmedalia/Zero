@@ -51,7 +51,7 @@ pub(super) struct DecryptedPrimaryLayout {
     pub is_nt_offset: usize,
     pub is_lm_offset: usize,
     pub is_sha_offset: usize,
-    pub is_dpapi_offset: usize,
+    pub is_dpapi_offset: Option<usize>,
     pub nt_hash_offset: usize,
     pub lm_hash_offset: usize,
     pub sha1_hash_offset: usize,
@@ -85,6 +85,8 @@ pub(super) struct KerberosLayout {
     pub luid_offset: usize,
     pub username_offset: usize,
     pub domain_offset: usize,
+    #[serde(default)]
+    pub cred_type_offset: Option<usize>,
     pub password_offset: usize,
     pub ticket_lists: [usize; 3],
 }
@@ -194,7 +196,7 @@ impl LsassLayout {
                 && dp.is_nt_offset < dp.min_size
                 && dp.is_lm_offset < dp.min_size
                 && dp.is_sha_offset < dp.min_size
-                && dp.is_dpapi_offset < dp.min_size
+                && dp.is_dpapi_offset.is_none_or(|o| o < dp.min_size)
                 && dp.is_iso_offset.is_none_or(|o| o < dp.min_size)
                 && dp.nt_hash_offset + 16 <= dp.min_size
                 && dp.lm_hash_offset + 16 <= dp.min_size
@@ -218,6 +220,7 @@ impl LsassLayout {
                 && kb.luid_offset + 8 <= kb.entry_size
                 && kb.username_offset + ustr <= kb.entry_size
                 && kb.domain_offset + ustr <= kb.entry_size
+                && kb.cred_type_offset.is_none_or(|o| o + 4 <= kb.entry_size)
                 && kb.password_offset + ustr <= kb.entry_size
                 && kb
                     .ticket_lists
@@ -328,5 +331,81 @@ mod tests {
         assert!(select_layout(Architecture::X64, 3790, None).is_err());
         assert!(select_layout(Architecture::X86, 3790, None).is_err());
         assert!(select_layout(Architecture::Arm64, 22621, None).is_err());
+
+        // Independent real Windows C-struct offset assertions (mimikatz/pypykatz verified):
+        let win7_64 = select_layout(Architecture::X64, 7601, None).unwrap().layout;
+        assert_eq!(win7_64.bcrypt_key.hardkey_offset, 24); // KIWI_BCRYPT_KEY x64 = 0x18
+        assert_eq!(win7_64.logon_session.luid_offset, 112); // LIST_61 x64 = 0x70
+        assert_eq!(win7_64.logon_session.sid_offset, 176); // 0xb0
+        assert_eq!(win7_64.logon_session.logon_type_offset, 184); // 0xb8
+        assert_eq!(win7_64.logon_session.session_offset, 188); // 0xbc
+
+        let win8_64 = select_layout(Architecture::X64, 9200, None).unwrap().layout;
+        assert_eq!(win8_64.bcrypt_key.hardkey_offset, 40); // KIWI_BCRYPT_KEY8 x64 = 0x28
+        assert_eq!(win8_64.logon_session.sid_offset, 192); // LIST_62 x64 = 0xc0
+        assert_eq!(win8_64.logon_session.logon_type_offset, 200); // 0xc8
+        assert_eq!(win8_64.logon_session.session_offset, 216); // 0xd8
+
+        let win10_1507_64 = select_layout(Architecture::X64, 10240, None)
+            .unwrap()
+            .layout;
+        assert_eq!(
+            win10_1507_64
+                .msv_credentials
+                .decrypted_primary
+                .is_iso_offset,
+            Some(32)
+        );
+        assert_eq!(
+            win10_1507_64
+                .msv_credentials
+                .decrypted_primary
+                .nt_hash_offset,
+            38
+        );
+
+        let win10_19041_64 = select_layout(Architecture::X64, 19041, None)
+            .unwrap()
+            .layout;
+        assert_eq!(win10_19041_64.bcrypt_key.hardkey_offset, 56); // KIWI_BCRYPT_KEY81 x64 = 0x38
+        assert_eq!(win10_19041_64.logon_session.luid_offset, 112); // 0x70
+        assert_eq!(win10_19041_64.logon_session.username_offset, 144); // 0x90
+        assert_eq!(win10_19041_64.logon_session.domain_offset, 160); // 0xa0
+        assert_eq!(win10_19041_64.logon_session.sid_offset, 208); // 0xd0
+        assert_eq!(win10_19041_64.logon_session.logon_type_offset, 216); // 0xd8
+        assert_eq!(win10_19041_64.logon_session.session_offset, 232); // 0xe8
+        assert_eq!(win10_19041_64.logon_session.logon_time_offset, 240); // 0xf0
+        assert_eq!(win10_19041_64.logon_session.logon_server_offset, 248); // 0xf8
+        assert_eq!(win10_19041_64.logon_session.credentials_offset, 264); // 0x108
+        let dp1607 = &win10_19041_64.msv_credentials.decrypted_primary;
+        assert_eq!(dp1607.min_size, 126);
+        assert_eq!(dp1607.is_iso_offset, Some(40));
+        assert_eq!(dp1607.is_dpapi_offset, Some(44));
+        assert_eq!(dp1607.dpapi_offset, Some(54)); // 0x36
+        assert_eq!(dp1607.nt_hash_offset, 74); // 0x4a
+        assert_eq!(dp1607.lm_hash_offset, 90); // 0x5a
+        assert_eq!(dp1607.sha1_hash_offset, 106); // 0x6a
+        assert_eq!(win10_19041_64.kerberos.luid_offset, 72);
+        assert_eq!(win10_19041_64.kerberos.password_offset, 184);
+        assert_eq!(win10_19041_64.tspkg.luid_offset, 112);
+        assert_eq!(win10_19041_64.tspkg.primary_ptr_offset, 136);
+        assert_eq!(win10_19041_64.tspkg.primary_domain_offset, 8);
+        assert_eq!(win10_19041_64.tspkg.primary_username_offset, 24);
+        assert_eq!(win10_19041_64.tspkg.primary_password_offset, 40);
+
+        let win7_86 = select_layout(Architecture::X86, 7601, None).unwrap().layout;
+        assert_eq!(win7_86.bcrypt_key.hardkey_offset, 24);
+        assert_eq!(win7_86.wdigest.luid_offset, 16);
+        assert_eq!(win7_86.wdigest.username_offset, 32);
+        assert_eq!(win7_86.wdigest.password_offset, 48);
+
+        let win10_86 = select_layout(Architecture::X86, 19041, None)
+            .unwrap()
+            .layout;
+        assert_eq!(win10_86.bcrypt_key.hardkey_offset, 52); // KIWI_BCRYPT_KEY81 x86 = 0x34
+        assert_eq!(win10_86.logon_session.luid_offset, 64);
+        assert_eq!(win10_86.logon_session.sid_offset, 124);
+        assert_eq!(win10_86.logon_session.logon_type_offset, 128);
+        assert_eq!(win10_86.logon_session.session_offset, 136);
     }
 }

@@ -359,6 +359,25 @@ fn format_namespaces(ns: &Namespaces, host: Option<&Namespaces>) -> String {
     .join(" ")
 }
 
+fn overlay_matches_container(overlay: &OverlayMount, container_id: &str) -> bool {
+    if parse_overlay_runtime_hints(overlay)
+        .and_then(|(_, cid)| cid)
+        .is_some_and(|cid| cid.eq_ignore_ascii_case(container_id))
+    {
+        return true;
+    }
+    let cid_lower = container_id.to_ascii_lowercase();
+    [
+        Some(overlay.merged.as_str()),
+        overlay.upperdir.as_deref(),
+        overlay.workdir.as_deref(),
+        overlay.lowerdir.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| text.to_ascii_lowercase().contains(&cid_lower))
+}
+
 fn format_overlays(overlays: &[OverlayMount]) -> String {
     if overlays.is_empty() {
         return "-".into();
@@ -442,7 +461,12 @@ fn evaluate_anomaly_clues(
         clues.push("UNCONTAINED_PID_NAMESPACE".into());
     }
 
-    if (is_container || any_non_root_ns) && !high_risk_caps.is_empty() {
+    let check_caps = if identity.is_conmon {
+        any_non_root_ns
+    } else {
+        is_container || any_non_root_ns
+    };
+    if check_caps && !high_risk_caps.is_empty() {
         clues.push(format!(
             "NON_ROOT_NS_HIGH_RISK_CAPS({})",
             high_risk_caps.join(",")
@@ -452,7 +476,7 @@ fn evaluate_anomaly_clues(
         }
     }
 
-    if (is_container || non_root_mnt)
+    if ((is_container && !identity.is_conmon) || non_root_mnt)
         && let Some(mount_info) = mount_info
     {
         for clue in &mount_info.host_root_clues {
@@ -728,36 +752,66 @@ impl Linux<'_> {
         Ok(out)
     }
 
-    fn read_overlay_config(&self, sb: u64) -> (Option<String>, Option<String>, Option<String>) {
+    fn read_overlay_config(
+        &self,
+        sb: u64,
+        issues: &mut Vec<String>,
+        job: &Job,
+    ) -> Result<(Option<String>, Option<String>, Option<String>)> {
+        job.check()?;
         if self.isf.field("super_block", "s_fs_info").is_err()
             || self.isf.field("ovl_fs", "config").is_err()
         {
-            return (None, None, None);
+            return Ok((None, None, None));
         }
-        let Ok(fs_info) = self.number(sb, "super_block", "s_fs_info") else {
-            return (None, None, None);
+        let fs_info = match self.number(sb, "super_block", "s_fs_info") {
+            Ok(v) => v,
+            Err(e) => {
+                job.check()?;
+                issues.push(format!("overlay s_fs_info @ {}: {e:#}", hex(sb)));
+                return Ok((None, None, None));
+            }
         };
         if fs_info == 0 {
-            return (None, None, None);
+            return Ok((None, None, None));
         }
-        let Ok(config) = self.field_address(fs_info, "ovl_fs", "config") else {
-            return (None, None, None);
+        let config = match self.field_address(fs_info, "ovl_fs", "config") {
+            Ok(v) => v,
+            Err(e) => {
+                job.check()?;
+                issues.push(format!("ovl_fs.config @ {}: {e:#}", hex(fs_info)));
+                return Ok((None, None, None));
+            }
         };
-        let read_opt = |field: &str| -> Option<String> {
+        let mut read_opt = |field: &str| -> Result<Option<String>> {
+            job.check()?;
             if self.isf.field("ovl_config", field).is_err() {
-                return None;
+                return Ok(None);
             }
-            let ptr = self.number(config, "ovl_config", field).ok()?;
+            let ptr = match self.number(config, "ovl_config", field) {
+                Ok(p) => p,
+                Err(e) => {
+                    job.check()?;
+                    issues.push(format!("ovl_config.{field} @ {}: {e:#}", hex(config)));
+                    return Ok(None);
+                }
+            };
             if ptr == 0 {
-                return None;
+                return Ok(None);
             }
-            self.kernel_text(ptr, 4096).ok().filter(|s| !s.is_empty())
+            match self.kernel_text(ptr, 4096) {
+                Ok(text) => Ok((!text.is_empty()).then_some(text)),
+                Err(e) => {
+                    job.check()?;
+                    issues.push(format!("ovl_config.{field} 字符串 @ {}: {e:#}", hex(ptr)));
+                    Ok(None)
+                }
+            }
         };
-        (
-            read_opt("upperdir"),
-            read_opt("workdir"),
-            read_opt("lowerdir"),
-        )
+        let upper = read_opt("upperdir")?;
+        let work = read_opt("workdir")?;
+        let lower = read_opt("lowerdir")?;
+        Ok((upper, work, lower))
     }
 
     fn mount_inspection_supported(&self) -> bool {
@@ -784,10 +838,12 @@ impl Linux<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn inspect_mount_ns(
         &self,
         mnt_ns: u64,
-        is_host_mnt_ns: bool,
+        check_non_host_clues: bool,
+        ovl_supported: bool,
         host_root_sb: Option<u64>,
         host_root_dev: Option<u64>,
         cache: &mut HashMap<u64, MountNsInspection>,
@@ -876,6 +932,7 @@ impl Linux<'_> {
         };
 
         info.mount_count = entries.len();
+        let mut noted_missing_ovl = false;
         for (mount_id, sb, vfs, mnt_root, dev_ptr, mnt_flags) in entries {
             job.check()?;
             let fstype = match self
@@ -885,20 +942,48 @@ impl Linux<'_> {
             {
                 Ok(v) => v,
                 Err(e) => {
+                    job.check()?;
                     info.issues
                         .push(format!("mount {mount_id} fstype @ {}: {e:#}", hex(sb)));
                     continue;
                 }
             };
-            let mount_point = self
-                .resolve_path(mnt_root, vfs, None, job)
-                .unwrap_or_else(|_| "[unresolved]".into());
-            let root_path = self.dentry_path(mnt_root).unwrap_or_else(|_| "/".into());
+            let mount_point = match self.resolve_path(mnt_root, vfs, None, job) {
+                Ok(p) => p,
+                Err(e) => {
+                    job.check()?;
+                    info.issues.push(format!(
+                        "mount {mount_id} mount_point @ {}: {e:#}",
+                        hex(mnt_root)
+                    ));
+                    "[unresolved]".into()
+                }
+            };
+            let root_path: Option<String> = match self.dentry_path(mnt_root) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    job.check()?;
+                    info.issues.push(format!(
+                        "mount {mount_id} dentry_path @ {}: {e:#}",
+                        hex(mnt_root)
+                    ));
+                    None
+                }
+            };
             let devname = if dev_ptr == 0 {
                 "none".into()
             } else {
-                self.kernel_text(dev_ptr, 4096)
-                    .unwrap_or_else(|_| "[unreadable]".into())
+                match self.kernel_text(dev_ptr, 4096) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        job.check()?;
+                        info.issues.push(format!(
+                            "mount {mount_id} devname @ {}: {e:#}",
+                            hex(dev_ptr)
+                        ));
+                        "[unreadable]".into()
+                    }
+                }
             };
             let s_dev = self.number(sb, "super_block", "s_dev").ok();
             let sb_flags = self.number(sb, "super_block", "s_flags").ok();
@@ -910,7 +995,18 @@ impl Linux<'_> {
             }
 
             if fstype == "overlay" || fstype == "overlayfs" {
-                let (upperdir, workdir, lowerdir) = self.read_overlay_config(sb);
+                let (upperdir, workdir, lowerdir) = if ovl_supported {
+                    self.read_overlay_config(sb, &mut info.issues, job)?
+                } else {
+                    if !noted_missing_ovl {
+                        info.issues.push(
+                            "发现 overlay 挂载但 ISF 缺少 super_block.s_fs_info 或 ovl_fs.config，无法解析 upperdir/workdir/lowerdir"
+                                .into(),
+                        );
+                        noted_missing_ovl = true;
+                    }
+                    (None, None, None)
+                };
                 info.overlays.push(OverlayMount {
                     mount_id,
                     merged: mount_point.clone(),
@@ -922,11 +1018,11 @@ impl Linux<'_> {
                 });
             }
 
-            if !is_host_mnt_ns {
+            if check_non_host_clues {
                 if sensitive_host_mount_target(&mount_point) {
                     info.host_root_clues
                         .push(format!("SENSITIVE_HOST_MOUNT({mount_point})"));
-                } else if root_path == "/" && is_rw {
+                } else if root_path.as_deref() == Some("/") && is_rw {
                     let matches_host_sb = host_root_sb.is_some_and(|hsb| hsb != 0 && hsb == sb);
                     let matches_host_dev = host_root_dev.is_some_and(|hd| {
                         hd != 0
@@ -1071,35 +1167,67 @@ impl Linux<'_> {
         // Establish host baseline namespaces from init_nsproxy -> init_task.nsproxy -> PID 1.
         let mut host_source = "unavailable";
         let mut host_issues = Vec::new();
-        let host_ns: Option<Namespaces> = if let Ok(addr) = self.isf.address("init_nsproxy") {
-            host_source = "init_nsproxy";
+        let mut host_ns: Option<Namespaces> = None;
+        let has_any_ns = |ns: &Namespaces| {
+            ns.mnt.is_some()
+                || ns.pid.is_some()
+                || ns.net.is_some()
+                || ns.uts.is_some()
+                || ns.ipc.is_some()
+                || ns.cgroup.is_some()
+        };
+        if let Ok(addr) = self.isf.address("init_nsproxy") {
             match self.read_nsproxy(addr, pid_field, has_cgroup_ns, &mut host_issues) {
-                Ok(ns) => Some(ns),
-                Err(e) => {
-                    partial(&mut result, "host baseline init_nsproxy", e);
-                    None
+                Ok(ns) if has_any_ns(&ns) => {
+                    host_source = "init_nsproxy";
+                    host_ns = Some(ns);
                 }
+                Ok(_) => partial(
+                    &mut result,
+                    "host baseline init_nsproxy",
+                    anyhow::anyhow!("init_nsproxy 中未读取到有效 namespace inum"),
+                ),
+                Err(e) => partial(&mut result, "host baseline init_nsproxy", e),
             }
-        } else if let Ok(init_task) = self.isf.address("init_task") {
-            host_source = "init_task.nsproxy";
+        }
+        if host_ns.is_none()
+            && let Ok(init_task) = self.isf.address("init_task")
+        {
             match self
                 .number(init_task, "task_struct", "nsproxy")
                 .and_then(|p| self.read_nsproxy(p, pid_field, has_cgroup_ns, &mut host_issues))
             {
-                Ok(ns) => Some(ns),
-                Err(e) => {
-                    partial(&mut result, "host baseline init_task", e);
-                    None
+                Ok(ns) if has_any_ns(&ns) => {
+                    host_source = "init_task.nsproxy";
+                    host_ns = Some(ns);
                 }
+                Ok(_) => partial(
+                    &mut result,
+                    "host baseline init_task",
+                    anyhow::anyhow!("init_task.nsproxy 中未读取到有效 namespace inum"),
+                ),
+                Err(e) => partial(&mut result, "host baseline init_task", e),
             }
-        } else {
-            tasks.iter().find(|t| t.pid == "1").and_then(|t| {
-                host_source = "pid_1.nsproxy";
-                self.number(t.address, "task_struct", "nsproxy")
-                    .and_then(|p| self.read_nsproxy(p, pid_field, has_cgroup_ns, &mut host_issues))
-                    .ok()
-            })
-        };
+        }
+        if host_ns.is_none()
+            && let Some(pid1) = tasks.iter().find(|t| t.pid == "1")
+        {
+            match self
+                .number(pid1.address, "task_struct", "nsproxy")
+                .and_then(|p| self.read_nsproxy(p, pid_field, has_cgroup_ns, &mut host_issues))
+            {
+                Ok(ns) if has_any_ns(&ns) => {
+                    host_source = "pid_1.nsproxy";
+                    host_ns = Some(ns);
+                }
+                Ok(_) => partial(
+                    &mut result,
+                    "host baseline pid 1",
+                    anyhow::anyhow!("PID 1 nsproxy 中未读取到有效 namespace inum"),
+                ),
+                Err(e) => partial(&mut result, "host baseline pid 1", e),
+            }
+        }
         for issue in host_issues {
             partial(
                 &mut result,
@@ -1117,11 +1245,23 @@ impl Linux<'_> {
 
         let mut mount_cache: HashMap<u64, MountNsInspection> = HashMap::new();
         let mut cgroup_cache: HashMap<u64, CachedCgroups> = HashMap::new();
+        let mut reported_mount_issues: HashSet<u64> = HashSet::new();
         let (host_root_sb, host_root_dev) = if mount_supported
             && let Some(host_mnt_ptr) = host_ns.as_ref().map(|h| h.mnt_ptr).filter(|&p| p != 0)
         {
-            match self.inspect_mount_ns(host_mnt_ptr, true, None, None, &mut mount_cache, job) {
+            match self.inspect_mount_ns(
+                host_mnt_ptr,
+                false,
+                ovl_supported,
+                None,
+                None,
+                &mut mount_cache,
+                job,
+            ) {
                 Ok(info) => {
+                    if !info.issues.is_empty() {
+                        reported_mount_issues.insert(host_mnt_ptr);
+                    }
                     for issue in info.issues {
                         partial(&mut result, "host mnt_ns", anyhow::anyhow!(issue));
                     }
@@ -1138,7 +1278,6 @@ impl Linux<'_> {
         };
 
         let mut by_container: BTreeMap<String, ContainerSummary> = BTreeMap::new();
-        let mut reported_mount_issues: HashSet<u64> = HashSet::new();
         let mut reported_cgroup_issues: HashSet<u64> = HashSet::new();
         let mut total_anomalies = 0usize;
 
@@ -1257,10 +1396,12 @@ impl Linux<'_> {
             let is_host_mnt = host_ns
                 .as_ref()
                 .is_some_and(|h| h.mnt_ptr != 0 && h.mnt_ptr == ns.mnt_ptr);
+            let non_host_mnt = host_ns.is_some() && !is_host_mnt;
             let mount_info = if mount_supported && ns.mnt_ptr != 0 {
                 match self.inspect_mount_ns(
                     ns.mnt_ptr,
-                    is_host_mnt,
+                    non_host_mnt,
+                    ovl_supported,
                     host_root_sb,
                     host_root_dev,
                     &mut mount_cache,
@@ -1288,13 +1429,13 @@ impl Linux<'_> {
                 None
             };
 
-            // Correlate OverlayFS runtime hints to refine generic "kubernetes"/"unknown"/"host" runtime.
-            if let Some(info) = &mount_info {
+            // Only backfill runtime/container_id from OverlayFS mounts inside a verified non-host
+            // mount namespace; the host mnt_ns on containerd/Docker nodes mounts every container's
+            // rootfs and must never reclassify host daemons as containers.
+            if non_host_mnt && let Some(info) = &mount_info {
                 for overlay in &info.overlays {
                     if let Some((ovl_runtime, ovl_cid)) = parse_overlay_runtime_hints(overlay) {
-                        if matches!(identity.runtime.as_str(), "kubernetes" | "unknown")
-                            || (identity.runtime == "host" && !is_host_mnt)
-                        {
+                        if matches!(identity.runtime.as_str(), "kubernetes" | "unknown" | "host") {
                             identity.runtime = ovl_runtime.into();
                         }
                         if identity.container_id.is_none()
@@ -1305,6 +1446,20 @@ impl Linux<'_> {
                     }
                 }
             }
+
+            let relevant_overlays: Vec<OverlayMount> = match &mount_info {
+                Some(info) if non_host_mnt => info.overlays.clone(),
+                Some(info) => match identity.container_id.as_deref() {
+                    Some(cid) => info
+                        .overlays
+                        .iter()
+                        .filter(|ovl| overlay_matches_container(ovl, cid))
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            };
 
             // 4. Capabilities
             let (cap_mask, high_risk_caps, cap_cell) =
@@ -1366,10 +1521,7 @@ impl Linux<'_> {
                     pod_uid: identity.pod_uid.clone(),
                     qos_class: identity.qos_class.clone(),
                     cgroup_version: cgroup_version.clone(),
-                    overlays: mount_info
-                        .as_ref()
-                        .map(|m| m.overlays.clone())
-                        .unwrap_or_default(),
+                    overlays: relevant_overlays.clone(),
                     namespaces: Some(ns.clone()),
                     ..Default::default()
                 });
@@ -1389,10 +1541,7 @@ impl Linux<'_> {
                 }
             }
 
-            let overlays_cell = mount_info
-                .as_ref()
-                .map(|m| format_overlays(&m.overlays))
-                .unwrap_or_else(|| "-".into());
+            let overlays_cell = format_overlays(&relevant_overlays);
             result.rows.push(vec![
                 task.pid,
                 ppid,
@@ -1966,5 +2115,144 @@ mod tests {
         );
         assert_eq!(legacy_res.rows[1][6], "v1");
         assert!(legacy_res.rows[1][8].contains("cgroup:N/A"));
+    }
+
+    #[test]
+    fn host_mnt_ns_containerd_overlays_and_conmon_do_not_misclassify_host_processes() {
+        let (mut b, mut isf) = container_fixture();
+        // Mount a containerd OverlayFS entry directly inside the HOST mnt_ns (0x10300),
+        // mirroring a real Kubernetes/containerd node where host mnt_ns holds every container rootfs.
+        // Host mnt_ns list head at 0x10310: mount 1 (ext4 "/" at 0x11000) <-> mount 2 (overlay at 0x17000)
+        put(&mut b, 0x11018, 0x17018); // mount1.next -> overlay_host
+        put(&mut b, 0x10318, 0x17018); // head.prev -> overlay_host
+        put(&mut b, 0x17000, 0x17200); // mnt_root
+        put(&mut b, 0x17008, 0x11000); // mnt_parent = host root
+        put(&mut b, 0x17010, 0x17280); // mnt_mountpoint
+        put(&mut b, 0x17018, 0x10310); // list.next -> host head
+        put(&mut b, 0x17020, 0x11018); // list.prev -> mount1
+        put(&mut b, 0x17028, 99);
+        put(&mut b, 0x17030, 0x15300); // reuse overlay super_block (upperdir=/var/lib/containerd/...)
+        put(&mut b, 0x17038, 0x15400);
+        put(&mut b, 0x17040, 0);
+        put(&mut b, 0x17200, 0x17200);
+        // dentry chain for /run/containerd/k8s.io/<cid>/rootfs -> name containing container ID
+        put(&mut b, 0x17280, 0x11200); // d_parent = host root
+        let host_ovl_seg =
+            "containerd-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        put(&mut b, 0x17288, host_ovl_seg.len() as u64);
+        put(&mut b, 0x17290, 0x17300);
+        put_str(&mut b, 0x17300, host_ovl_seg);
+
+        let img = image(&b);
+        let linux = engine(&img, &isf);
+        let result = linux
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(result.complete, "{:?}", result.diagnostics);
+
+        // PID 1 (host process in host mnt_ns) MUST stay "host", ContainerID="-", OverlayFS="-", Clues="-"!
+        let host_row = &result.rows[0];
+        assert_eq!(host_row[0], "1");
+        assert_eq!(host_row[3], "host");
+        assert_eq!(host_row[4], "-");
+        assert_eq!(host_row[9], "-");
+        assert_eq!(host_row[11], "-");
+        assert_eq!(result.kernel_identity["containers"]["container_count"], 1);
+
+        // Verify Podman conmon in host namespaces with high-risk caps does NOT trigger container cap clues.
+        let conmon_id = parse_cgroup_path(
+            "/machine.slice/libpod-conmon-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.scope",
+        );
+        assert!(conmon_id.is_conmon);
+        let host_ns = Namespaces {
+            mnt: Some(100),
+            pid: Some(101),
+            net: Some(102),
+            uts: Some(103),
+            ipc: Some(104),
+            cgroup: Some(105),
+            ..Default::default()
+        };
+        let conmon_clues = evaluate_anomaly_clues(
+            &conmon_id,
+            &host_ns,
+            Some(&host_ns),
+            &["sys_admin"],
+            PRIVILEGED_CORE_MASK,
+            None,
+        );
+        assert!(conmon_clues.is_empty(), "{conmon_clues:?}");
+
+        // Verify host_ns == None reports host_baseline_source="unavailable" and NEVER misclassifies host PID 1!
+        // Remove init_nsproxy and point both init_task (0x9000) and PID 1 (0xa000) nsproxy to unmapped VA
+        // so init_task.nsproxy and PID 1 fallback both fail while task list traversal still succeeds.
+        isf.data["symbols"]
+            .as_object_mut()
+            .unwrap()
+            .remove("init_nsproxy");
+        put(&mut b, 0x9048, 0x90000); // init_task.nsproxy unmapped
+        put(&mut b, 0xa048, 0x90000); // PID 1 nsproxy unmapped -> fallback fails!
+        let img2 = image(&b);
+        let linux2 = engine(&img2, &isf);
+        let no_base = linux2
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(!no_base.complete);
+        assert_eq!(
+            no_base.kernel_identity["containers"]["host_baseline_source"],
+            "unavailable"
+        );
+        assert_eq!(no_base.rows[0][3], "host");
+        assert_eq!(no_base.rows[0][4], "-");
+    }
+
+    #[test]
+    fn dentry_path_missing_page_and_missing_ovl_fields_emit_partial_without_false_host_root() {
+        // 1. Corrupt mnt_root dentry on mount 2 (/mnt_data) so dentry_path fails:
+        //    must record diagnostic and NOT fabricate "/" -> NO false HOST_ROOT_MOUNT_VISIBLE!
+        let (mut b, isf) = container_fixture();
+        put_str(&mut b, 0x152b0, "mnt_data");
+        put(&mut b, 0x15288, 8);
+        put(&mut b, 0x15100, 0x90000); // unmapped mnt_root dentry -> dentry_path & resolve_path fail
+        // Isolate PID/Net and drop caps so only mount clues could fire.
+        put(&mut b, 0x13018, 0x13200);
+        put(&mut b, 0x13020, 0x13200);
+        put(&mut b, 0x14800, 0);
+        put(&mut b, 0x14808, 0);
+
+        let img = image(&b);
+        let linux = engine(&img, &isf);
+        let res = linux
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(!res.complete);
+        assert!(
+            res.diagnostics.iter().any(|d| d.contains("dentry_path")),
+            "{:?}",
+            res.diagnostics
+        );
+        assert!(
+            !res.rows[1][11].contains("HOST_ROOT_MOUNT_VISIBLE"),
+            "{}",
+            res.rows[1][11]
+        );
+
+        // 2. Remove ovl_fs from ISF while an overlay mount exists -> explicit partial diagnostic.
+        let (b2, mut isf2) = container_fixture();
+        isf2.data["user_types"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ovl_fs");
+        let img2 = image(&b2);
+        let linux2 = engine(&img2, &isf2);
+        let res2 = linux2
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(!res2.complete);
+        assert!(
+            res2.diagnostics.iter().any(|d| d.contains("ovl_fs.config")),
+            "{:?}",
+            res2.diagnostics
+        );
     }
 }

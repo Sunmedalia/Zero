@@ -11,8 +11,8 @@ const MAX_LSASS_ENTRIES: usize = 4096;
 const MAX_CRED_CHAIN: usize = 64;
 const MAX_BUCKETS: u32 = 64;
 const MAX_BLOB_BYTES: usize = 65536;
-const BCRYPT_HANDLE_TAG: u32 = 0x5255_5555; // "UUUR"
-const BCRYPT_KEY_TAG: u32 = 0x4b53_534d; // "MSSK"
+const BCRYPT_HANDLE_TAG: u32 = 0x5555_5552; // MSVC 'UUUR', little-endian bytes b"RUUU"
+const BCRYPT_KEY_TAG: u32 = 0x4d53_534b; // MSVC 'MSSK', little-endian bytes b"KSSM"
 const CORE_MODULES: [&str; 5] = [
     "lsasrv.dll",
     "wdigest.dll",
@@ -291,6 +291,52 @@ fn in_module_range(addr: u64, base: u64, size: u64) -> bool {
     base != 0 && addr >= base && base.checked_add(size).is_some_and(|end| addr < end)
 }
 
+/// Resolve a security module global data symbol by bare name or unambiguous MSVC C++
+/// global-data mangling (`?<name>@@3...`), refusing ambiguous multiple matches.
+pub(super) fn resolve_module_symbol(isf: &Isf, candidates: &[&str]) -> Result<u64> {
+    for &name in candidates {
+        if let Ok(rva) = isf.raw_address(name) {
+            return Ok(rva);
+        }
+    }
+    if let Some(symbols) = isf.data.key("symbols").as_object() {
+        for &name in candidates {
+            let prefix = format!("?{name}@@3");
+            let mut matched: Vec<(&str, u64)> = Vec::new();
+            for (sym, value) in symbols {
+                if sym.starts_with(&prefix)
+                    && let Some(addr) = value.key("address").as_u64()
+                {
+                    matched.push((sym.as_str(), addr));
+                }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let first = matched.at(0)?.1;
+            if matched.iter().all(|(_, addr)| *addr == first) {
+                return Ok(first);
+            }
+            let names: Vec<&str> = matched.into_iter().map(|(s, _)| s).collect();
+            bail!("符号 {name} 存在多个歧义 MSVC 修饰候选，拒绝猜测: {names:?}");
+        }
+    }
+    bail!("ISF 缺少符号 {}", candidates.join(" / "))
+}
+
+fn resolve_module_symbol_va(isf: &Isf, candidates: &[&str], st: &ModuleStatus) -> Result<u64> {
+    let rva = resolve_module_symbol(isf, candidates)?;
+    let addr = add(st.base, rva)?;
+    ensure!(
+        in_module_range(addr, st.base, st.size),
+        "符号 {} 地址 {} 超出 {} 映射范围",
+        candidates.join(" / "),
+        hex(addr),
+        st.name
+    );
+    Ok(addr)
+}
+
 fn walk_list_entries(
     vm: &Memory<'_>,
     head: u64,
@@ -472,7 +518,7 @@ impl Windows<'_> {
         arch: Architecture,
         resources: Option<(&std::path::Path, bool)>,
         job: &Job,
-    ) -> (ModuleStatus, Option<Isf>) {
+    ) -> Result<(ModuleStatus, Option<Isf>)> {
         let (name, base, size, path) = module;
         let mut status = ModuleStatus {
             name: name.to_owned(),
@@ -494,9 +540,7 @@ impl Windows<'_> {
         if let Some(step) = total_pages.checked_div(sample_count).map(|s| s.max(1)) {
             let mut probe = [0u8; 1];
             for i in 0..sample_count {
-                if job.check().is_err() {
-                    break;
-                }
+                job.check()?;
                 let page_off = (i * step) as u64 * 4096;
                 if let Ok(addr) = add(base, page_off)
                     && vm.read(addr, &mut probe).is_ok()
@@ -505,6 +549,7 @@ impl Windows<'_> {
                 }
             }
         }
+        job.check()?;
         let mut header = [0u8; 4096];
         if vm.read(base, &mut header).is_ok() {
             status.header_readable = true;
@@ -532,12 +577,13 @@ impl Windows<'_> {
                                             && Architecture::from_isf(&isf).ok() == Some(arch);
                                         if valid {
                                             status.symbols_loaded = true;
-                                            return (status, Some(isf));
+                                            return Ok((status, Some(isf)));
                                         }
                                         status.symbol_error =
                                             Some("模块 PDB 身份或架构校验不匹配".into());
                                     }
                                     Err(e) => {
+                                        job.check()?;
                                         status.symbol_error = Some(format!("{e:#}"));
                                     }
                                 }
@@ -552,12 +598,13 @@ impl Windows<'_> {
                         }
                     }
                     Err(e) => {
+                        job.check()?;
                         status.symbol_error = Some(format!("PE 调试目录 RSDS/PDB 不可用: {e:#}"));
                     }
                 }
             }
         }
-        (status, None)
+        Ok((status, None))
     }
 
     pub(super) fn lsass(
@@ -642,33 +689,45 @@ impl Windows<'_> {
 
         // Collect loaded modules from both PEB and VADs so paged-out PEB still discovers core DLLs.
         let mut discovered: BTreeMap<String, (u64, u64, String)> = BTreeMap::new();
-        if let Ok(dlls) = self.dlls_partial(process, job, Some(&mut result)) {
-            for (base, size, path, _) in dlls {
-                let short = path
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&path)
-                    .to_ascii_lowercase();
-                if CORE_MODULES.contains(&short.as_str()) {
-                    discovered.entry(short).or_insert((base, size, path));
+        match self.dlls_partial(process, job, Some(&mut result)) {
+            Ok(dlls) => {
+                for (base, size, path, _) in dlls {
+                    let short = path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or(&path)
+                        .to_ascii_lowercase();
+                    if CORE_MODULES.contains(&short.as_str()) {
+                        discovered.entry(short).or_insert((base, size, path));
+                    }
                 }
             }
+            Err(e) => {
+                job.check()?;
+                Self::issue(&mut result, format!("PID {} PEB 模块列表", process.pid), e);
+            }
         }
-        if let Ok(vads) = self.tagged_vads_with_paths(process, &mut result, job) {
-            for vad in vads {
-                let short = vad
-                    .path
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&vad.path)
-                    .to_ascii_lowercase();
-                if CORE_MODULES.contains(&short.as_str()) {
-                    discovered.entry(short).or_insert((
-                        vad.start,
-                        vad.end.saturating_sub(vad.start),
-                        vad.path,
-                    ));
+        match self.tagged_vads_with_paths(process, &mut result, job) {
+            Ok(vads) => {
+                for vad in vads {
+                    let short = vad
+                        .path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or(&vad.path)
+                        .to_ascii_lowercase();
+                    if CORE_MODULES.contains(&short.as_str()) {
+                        discovered.entry(short).or_insert((
+                            vad.start,
+                            vad.end.saturating_sub(vad.start),
+                            vad.path,
+                        ));
+                    }
                 }
+            }
+            Err(e) => {
+                job.check()?;
+                Self::issue(&mut result, format!("PID {} VAD 模块映射", process.pid), e);
             }
         }
 
@@ -683,7 +742,7 @@ impl Windows<'_> {
                     arch,
                     resources,
                     job,
-                );
+                )?;
                 if !status.header_readable {
                     Self::issue(
                         &mut result,
@@ -702,13 +761,15 @@ impl Windows<'_> {
                 }
                 if let Some(isf) = isf {
                     module_isfs.insert(name.to_owned(), isf);
-                } else if name != "lsasrv.dll"
-                    && let Some(err) = &status.symbol_error
-                {
+                } else if let Some(err) = &status.symbol_error {
                     Self::issue(
                         &mut result,
                         name,
-                        format!("模块已加载但缺少精确符号，跳过该认证包解析: {err}"),
+                        if name == "lsasrv.dll" {
+                            format!("核心模块 lsasrv.dll 符号不可用: {err}")
+                        } else {
+                            format!("模块已加载但缺少精确符号，跳过该认证包解析: {err}")
+                        },
                     );
                 }
                 module_statuses.insert(name.to_owned(), status);
@@ -787,51 +848,29 @@ impl Windows<'_> {
         let lsasrv_isf = module_isfs.get("lsasrv.dll");
         if let (Some(st), Some(isf)) = (lsasrv_status.filter(|s| s.found), lsasrv_isf) {
             keys.source = "pdb";
-            if let Ok(rva) = isf.raw_address("InitializationVector")
-                && let Ok(addr) = add(st.base, rva)
-                && in_module_range(addr, st.base, st.size)
-            {
-                let mut iv = [0u8; 16];
-                match vm.read(addr, &mut iv) {
-                    Ok(()) => keys.iv = Some(iv),
-                    Err(e) => Self::issue(result, "lsasrv!InitializationVector", e),
+            match resolve_module_symbol_va(isf, &["InitializationVector"], st) {
+                Ok(addr) => {
+                    let mut iv = [0u8; 16];
+                    match vm.read(addr, &mut iv) {
+                        Ok(()) => keys.iv = Some(iv),
+                        Err(e) => Self::issue(result, "lsasrv!InitializationVector", e),
+                    }
                 }
-            } else {
-                Self::issue(
-                    result,
-                    "lsasrv!InitializationVector",
-                    "符号缺失或地址超出 lsasrv.dll 范围",
-                );
+                Err(e) => Self::issue(result, "lsasrv!InitializationVector", e),
             }
-            if let Ok(rva) = isf.raw_address("h3DesKey")
-                && let Ok(addr) = add(st.base, rva)
-                && in_module_range(addr, st.base, st.size)
-            {
-                match read_bcrypt_secret(vm, addr, layout, &[24]) {
+            match resolve_module_symbol_va(isf, &["h3DesKey"], st) {
+                Ok(addr) => match read_bcrypt_secret(vm, addr, layout, &[24]) {
                     Ok(k) => keys.tdes_key = Some(k),
                     Err(e) => Self::issue(result, "lsasrv!h3DesKey", e),
-                }
-            } else {
-                Self::issue(
-                    result,
-                    "lsasrv!h3DesKey",
-                    "符号缺失或地址超出 lsasrv.dll 范围",
-                );
+                },
+                Err(e) => Self::issue(result, "lsasrv!h3DesKey", e),
             }
-            if let Ok(rva) = isf.raw_address("hAesKey")
-                && let Ok(addr) = add(st.base, rva)
-                && in_module_range(addr, st.base, st.size)
-            {
-                match read_bcrypt_secret(vm, addr, layout, &[16, 24, 32]) {
+            match resolve_module_symbol_va(isf, &["hAesKey"], st) {
+                Ok(addr) => match read_bcrypt_secret(vm, addr, layout, &[16, 24, 32]) {
                     Ok(k) => keys.aes_key = Some(k),
                     Err(e) => Self::issue(result, "lsasrv!hAesKey", e),
-                }
-            } else {
-                Self::issue(
-                    result,
-                    "lsasrv!hAesKey",
-                    "符号缺失或地址超出 lsasrv.dll 范围",
-                );
+                },
+                Err(e) => Self::issue(result, "lsasrv!hAesKey", e),
             }
         } else {
             Self::issue(
@@ -846,48 +885,40 @@ impl Windows<'_> {
         let mut sessions_by_luid: BTreeMap<u64, SessionMeta> = BTreeMap::new();
         let mut pkg_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
-        // 2. Walk lsasrv!LogonSessionList and parse MSV1_0 primary credential chains.
+        // 2. Walk lsasrv!LogonSessionList (inline LIST_ENTRY[LogonSessionListCount]) and parse MSV1_0 chains.
         if let (Some(st), Some(isf)) = (lsasrv_status.filter(|s| s.found), lsasrv_isf) {
-            match isf
-                .raw_address("LogonSessionList")
-                .and_then(|rva| add(st.base, rva))
-            {
-                Ok(list_sym) if in_module_range(list_sym, st.base, st.size) => {
+            match resolve_module_symbol_va(isf, &["LogonSessionList"], st) {
+                Ok(list_sym) => {
                     let mut heads = Vec::new();
-                    if layout.logon_session.supports_bucket_count
-                        && let Ok(cnt_rva) = isf.raw_address("LogonSessionListCount")
-                        && let Ok(cnt_addr) = add(st.base, cnt_rva)
-                        && in_module_range(cnt_addr, st.base, st.size)
-                    {
-                        match vm.uint(cnt_addr, 4) {
-                            Ok(raw_cnt) => {
-                                let count = u32::try_from(raw_cnt).unwrap_or(0);
-                                if (1..=MAX_BUCKETS).contains(&count) {
-                                    match read_ptr(vm, list_sym, layout.pointer_size) {
-                                        Ok(array_base) if array_base != 0 => {
-                                            let stride = (layout.pointer_size * 2) as u64;
-                                            for i in 0..u64::from(count) {
-                                                heads.push(add(array_base, i * stride)?);
-                                            }
+                    let stride = (layout.pointer_size * 2) as u64;
+                    if layout.logon_session.supports_bucket_count {
+                        match resolve_module_symbol_va(isf, &["LogonSessionListCount"], st) {
+                            Ok(cnt_addr) => match vm.uint(cnt_addr, 4) {
+                                Ok(raw_cnt) => {
+                                    let count = u32::try_from(raw_cnt).unwrap_or(0);
+                                    if (1..=MAX_BUCKETS).contains(&count) {
+                                        for i in 0..u64::from(count) {
+                                            heads.push(add(list_sym, i * stride)?);
                                         }
-                                        Ok(_) => {
-                                            Self::issue(
-                                                result,
-                                                "LogonSessionList",
-                                                "LogonSessionList 桶数组指针为空",
-                                            );
-                                        }
-                                        Err(e) => Self::issue(result, "LogonSessionList", e),
+                                    } else {
+                                        Self::issue(
+                                            result,
+                                            "LogonSessionListCount",
+                                            format!(
+                                                "桶数量 {count} 超出安全范围 (1..={MAX_BUCKETS})"
+                                            ),
+                                        );
                                     }
-                                } else {
-                                    Self::issue(
-                                        result,
-                                        "LogonSessionListCount",
-                                        format!("桶数量 {count} 超出安全范围 (1..={MAX_BUCKETS})"),
-                                    );
                                 }
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(result, "LogonSessionListCount", e);
+                                    heads.push(list_sym);
+                                }
+                            },
+                            Err(_) => {
+                                heads.push(list_sym);
                             }
-                            Err(e) => Self::issue(result, "LogonSessionListCount", e),
                         }
                     } else {
                         heads.push(list_sym);
@@ -1019,12 +1050,22 @@ impl Windows<'_> {
                                             break;
                                         }
                                     };
-                                    let prim_name = read_lsa_ansi(
+                                    let prim_name = match read_lsa_ansi(
                                         vm,
                                         add(cur_prim, mc.primary_name_offset as u64)?,
                                         layout.pointer_size,
-                                    )
-                                    .unwrap_or_default();
+                                    ) {
+                                        Ok(name) => name,
+                                        Err(e) => {
+                                            job.check()?;
+                                            Self::issue(
+                                                result,
+                                                format!("MSV primary name {}", hex(cur_prim)),
+                                                e,
+                                            );
+                                            String::new()
+                                        }
+                                    };
                                     let blob = match read_lsa_bytes(
                                         vm,
                                         add(cur_prim, mc.primary_blob_offset as u64)?,
@@ -1088,7 +1129,9 @@ impl Windows<'_> {
                                                             )
                                                         })
                                                         .flatten();
-                                                    let dpapi_k = flag(dp.is_dpapi_offset)
+                                                    let dpapi_k = dp
+                                                        .is_dpapi_offset
+                                                        .is_some_and(flag)
                                                         .then(|| {
                                                             dp.dpapi_offset
                                                                 .and_then(|o| plain.get(o..o + 16))
@@ -1169,11 +1212,6 @@ impl Windows<'_> {
                         }
                     }
                 }
-                Ok(_) => Self::issue(
-                    result,
-                    "lsasrv!LogonSessionList",
-                    "符号地址超出 lsasrv.dll 映射范围",
-                ),
                 Err(e) => Self::issue(result, "lsasrv!LogonSessionList", e),
             }
         }
@@ -1182,353 +1220,543 @@ impl Windows<'_> {
         if let (Some(st), Some(isf)) = (
             module_statuses.get("wdigest.dll").filter(|s| s.found),
             module_isfs.get("wdigest.dll"),
-        ) && let Ok(rva) = isf.raw_address("l_LogSessList")
-            && let Ok(head) = add(st.base, rva)
-            && in_module_range(head, st.base, st.size)
-        {
-            let wd = &layout.wdigest;
-            let (entries, issues) = walk_list_entries(vm, head, layout.pointer_size, job)?;
-            for issue in issues {
-                Self::issue(result, "wdigest!l_LogSessList", issue);
-            }
-            for entry in entries {
-                job.check()?;
-                let luid = match vm.uint(add(entry, wd.luid_offset as u64)?, 8) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        Self::issue(result, format!("WDigest {}", hex(entry)), e);
-                        continue;
+        ) {
+            match resolve_module_symbol_va(isf, &["l_LogSessList"], st) {
+                Ok(head) => {
+                    let wd = &layout.wdigest;
+                    let (entries, issues) = walk_list_entries(vm, head, layout.pointer_size, job)?;
+                    for issue in issues {
+                        Self::issue(result, "wdigest!l_LogSessList", issue);
                     }
-                };
-                let user = read_lsa_utf16(
-                    vm,
-                    add(entry, wd.username_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let domain = read_lsa_utf16(
-                    vm,
-                    add(entry, wd.domain_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let enc = match read_lsa_bytes(
-                    vm,
-                    add(entry, wd.password_offset as u64)?,
-                    layout.pointer_size,
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        Self::issue(result, format!("WDigest password {}", hex(entry)), e);
-                        continue;
+                    for entry in entries {
+                        job.check()?;
+                        let luid = match vm.uint(add(entry, wd.luid_offset as u64)?, 8) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(result, format!("WDigest {}", hex(entry)), e);
+                                continue;
+                            }
+                        };
+                        let user = match read_lsa_utf16(
+                            vm,
+                            add(entry, wd.username_offset as u64)?,
+                            layout.pointer_size,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(result, format!("WDigest UserName {}", hex(entry)), e);
+                                String::new()
+                            }
+                        };
+                        let domain = match read_lsa_utf16(
+                            vm,
+                            add(entry, wd.domain_offset as u64)?,
+                            layout.pointer_size,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(result, format!("WDigest Domain {}", hex(entry)), e);
+                                String::new()
+                            }
+                        };
+                        let enc = match read_lsa_bytes(
+                            vm,
+                            add(entry, wd.password_offset as u64)?,
+                            layout.pointer_size,
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(result, format!("WDigest password {}", hex(entry)), e);
+                                continue;
+                            }
+                        };
+                        if enc.is_empty() {
+                            continue;
+                        }
+                        let cred_text = match keys.decrypt(&enc) {
+                            Ok(plain) => format_secret_text(&plain, reveal_secrets),
+                            Err(e) => {
+                                Self::issue(
+                                    result,
+                                    format!("WDigest 解密 {}", format_luid(luid)),
+                                    e,
+                                );
+                                format!("Encrypted({}B)", enc.len())
+                            }
+                        };
+                        let meta = sessions_by_luid.get(&luid);
+                        result.rows.push(vec![
+                            pid_str.clone(),
+                            format_luid(luid),
+                            meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
+                            if user.is_empty() {
+                                meta.map_or_else(String::new, |m| m.user.clone())
+                            } else {
+                                user
+                            },
+                            if domain.is_empty() {
+                                meta.map_or_else(String::new, |m| m.domain.clone())
+                            } else {
+                                domain
+                            },
+                            meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
+                            "WDigest".into(),
+                            "Password".into(),
+                            cred_text,
+                            protection.summary(),
+                            key_status.clone(),
+                            meta.map_or_else(String::new, |m| m.logon_time.clone()),
+                        ]);
+                        *pkg_counts.entry("wdigest").or_default() += 1;
                     }
-                };
-                if enc.is_empty() {
-                    continue;
                 }
-                let cred_text = match keys.decrypt(&enc) {
-                    Ok(plain) => format_secret_text(&plain, reveal_secrets),
-                    Err(e) => {
-                        Self::issue(result, format!("WDigest 解密 {}", format_luid(luid)), e);
-                        format!("Encrypted({}B)", enc.len())
-                    }
-                };
-                let meta = sessions_by_luid.get(&luid);
-                result.rows.push(vec![
-                    pid_str.clone(),
-                    format_luid(luid),
-                    meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
-                    if user.is_empty() {
-                        meta.map_or_else(String::new, |m| m.user.clone())
-                    } else {
-                        user
-                    },
-                    if domain.is_empty() {
-                        meta.map_or_else(String::new, |m| m.domain.clone())
-                    } else {
-                        domain
-                    },
-                    meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
-                    "WDigest".into(),
-                    "Password".into(),
-                    cred_text,
-                    protection.summary(),
-                    key_status.clone(),
-                    meta.map_or_else(String::new, |m| m.logon_time.clone()),
-                ]);
-                *pkg_counts.entry("wdigest").or_default() += 1;
+                Err(e) => Self::issue(result, "wdigest!l_LogSessList", e),
             }
         }
 
-        // 4. Kerberos (`kerberos!KerbLogonSessionList` RTL_AVL_TABLE)
+        // 4. Kerberos (`kerberos!KerbGlobalLogonSessionTable` RTL_AVL_TABLE; AVL node payload is PKIWI_KERBEROS_LOGON_SESSION)
         if let (Some(st), Some(isf)) = (
             module_statuses.get("kerberos.dll").filter(|s| s.found),
             module_isfs.get("kerberos.dll"),
-        ) && let Ok(rva) = isf.raw_address("KerbLogonSessionList")
-            && let Ok(table) = add(st.base, rva)
-            && in_module_range(table, st.base, st.size)
-        {
-            let kb = &layout.kerberos;
-            let (nodes, issues) = walk_rtl_avl_table(vm, table, layout.pointer_size, job)?;
-            for issue in issues {
-                Self::issue(result, "kerberos!KerbLogonSessionList", issue);
-            }
-            for node in nodes {
-                job.check()?;
-                let payload = add(node, kb.avl_payload_offset as u64)?;
-                let luid = match vm.uint(add(payload, kb.luid_offset as u64)?, 8) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        Self::issue(result, format!("Kerberos node {}", hex(node)), e);
-                        continue;
+        ) {
+            match resolve_module_symbol_va(isf, &["KerbGlobalLogonSessionTable"], st) {
+                Ok(table) => {
+                    let kb = &layout.kerberos;
+                    let (nodes, issues) = walk_rtl_avl_table(vm, table, layout.pointer_size, job)?;
+                    for issue in issues {
+                        Self::issue(result, "kerberos!KerbGlobalLogonSessionTable", issue);
                     }
-                };
-                let user = read_lsa_utf16(
-                    vm,
-                    add(payload, kb.username_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let domain = read_lsa_utf16(
-                    vm,
-                    add(payload, kb.domain_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let enc = read_lsa_bytes(
-                    vm,
-                    add(payload, kb.password_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let mut ticket_count = 0usize;
-                for &t_off in &kb.ticket_lists {
-                    if let Ok(head) = add(payload, t_off as u64)
-                        && let Ok((t_entries, _)) =
-                            walk_list_entries(vm, head, layout.pointer_size, job)
-                    {
-                        ticket_count += t_entries.len();
-                    }
-                }
-                if enc.is_empty() && ticket_count == 0 {
-                    continue;
-                }
-                let mut parts = Vec::new();
-                if !enc.is_empty() {
-                    match keys.decrypt(&enc) {
-                        Ok(plain) => parts.push(format_secret_text(&plain, reveal_secrets)),
-                        Err(e) => {
-                            Self::issue(result, format!("Kerberos 解密 {}", format_luid(luid)), e);
-                            parts.push(format!("Encrypted({}B)", enc.len()));
+                    for node in nodes {
+                        job.check()?;
+                        let session_ptr = match read_ptr(
+                            vm,
+                            add(node, kb.avl_payload_offset as u64)?,
+                            layout.pointer_size,
+                        ) {
+                            Ok(p) if p != 0 => p,
+                            Ok(_) => continue,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(
+                                    result,
+                                    format!("Kerberos AVL 节点指针 {}", hex(node)),
+                                    e,
+                                );
+                                continue;
+                            }
+                        };
+                        let luid = match vm.uint(add(session_ptr, kb.luid_offset as u64)?, 8) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(
+                                    result,
+                                    format!("Kerberos 会话 {}", hex(session_ptr)),
+                                    e,
+                                );
+                                continue;
+                            }
+                        };
+                        let user = match read_lsa_utf16(
+                            vm,
+                            add(session_ptr, kb.username_offset as u64)?,
+                            layout.pointer_size,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(
+                                    result,
+                                    format!("Kerberos UserName {}", hex(session_ptr)),
+                                    e,
+                                );
+                                String::new()
+                            }
+                        };
+                        let domain = match read_lsa_utf16(
+                            vm,
+                            add(session_ptr, kb.domain_offset as u64)?,
+                            layout.pointer_size,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                job.check()?;
+                                Self::issue(
+                                    result,
+                                    format!("Kerberos Domain {}", hex(session_ptr)),
+                                    e,
+                                );
+                                String::new()
+                            }
+                        };
+                        let is_iso_cred = match kb.cred_type_offset {
+                            Some(off) => match vm.uint(add(session_ptr, off as u64)?, 4) {
+                                Ok(t) => t == 1,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("Kerberos cred type {}", hex(session_ptr)),
+                                        e,
+                                    );
+                                    false
+                                }
+                            },
+                            None => false,
+                        };
+                        let enc = if is_iso_cred {
+                            Vec::new()
+                        } else {
+                            match read_lsa_bytes(
+                                vm,
+                                add(session_ptr, kb.password_offset as u64)?,
+                                layout.pointer_size,
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("Kerberos password {}", hex(session_ptr)),
+                                        e,
+                                    );
+                                    Vec::new()
+                                }
+                            }
+                        };
+                        let mut ticket_count = 0usize;
+                        for (idx, &t_off) in kb.ticket_lists.iter().enumerate() {
+                            job.check()?;
+                            let head = add(session_ptr, t_off as u64)?;
+                            let (t_entries, t_issues) =
+                                walk_list_entries(vm, head, layout.pointer_size, job)?;
+                            for issue in t_issues {
+                                Self::issue(
+                                    result,
+                                    format!("Kerberos ticket_list[{idx}] {}", format_luid(luid)),
+                                    issue,
+                                );
+                            }
+                            ticket_count += t_entries.len();
                         }
+                        if !is_iso_cred && enc.is_empty() && ticket_count == 0 {
+                            continue;
+                        }
+                        let mut parts = Vec::new();
+                        if is_iso_cred {
+                            protection.credential_guard = true;
+                            parts.push("LsaIso isolated credential".into());
+                        } else if !enc.is_empty() {
+                            match keys.decrypt(&enc) {
+                                Ok(plain) => parts.push(format_secret_text(&plain, reveal_secrets)),
+                                Err(e) => {
+                                    Self::issue(
+                                        result,
+                                        format!("Kerberos 解密 {}", format_luid(luid)),
+                                        e,
+                                    );
+                                    parts.push(format!("Encrypted({}B)", enc.len()));
+                                }
+                            }
+                        }
+                        if ticket_count > 0 {
+                            parts.push(format!("CachedTickets={ticket_count}"));
+                        }
+                        let meta = sessions_by_luid.get(&luid);
+                        let cred_kind = if is_iso_cred {
+                            "Isolated(CredGuard)".into()
+                        } else if enc.is_empty() {
+                            "TicketCache".into()
+                        } else {
+                            "Password/Tickets".into()
+                        };
+                        result.rows.push(vec![
+                            pid_str.clone(),
+                            format_luid(luid),
+                            meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
+                            if user.is_empty() {
+                                meta.map_or_else(String::new, |m| m.user.clone())
+                            } else {
+                                user
+                            },
+                            if domain.is_empty() {
+                                meta.map_or_else(String::new, |m| m.domain.clone())
+                            } else {
+                                domain
+                            },
+                            meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
+                            "Kerberos".into(),
+                            cred_kind,
+                            parts.join(" "),
+                            protection.summary(),
+                            key_status.clone(),
+                            meta.map_or_else(String::new, |m| m.logon_time.clone()),
+                        ]);
+                        *pkg_counts.entry("kerberos").or_default() += 1;
                     }
                 }
-                if ticket_count > 0 {
-                    parts.push(format!("CachedTickets={ticket_count}"));
-                }
-                let meta = sessions_by_luid.get(&luid);
-                result.rows.push(vec![
-                    pid_str.clone(),
-                    format_luid(luid),
-                    meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
-                    if user.is_empty() {
-                        meta.map_or_else(String::new, |m| m.user.clone())
-                    } else {
-                        user
-                    },
-                    if domain.is_empty() {
-                        meta.map_or_else(String::new, |m| m.domain.clone())
-                    } else {
-                        domain
-                    },
-                    meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
-                    "Kerberos".into(),
-                    if enc.is_empty() {
-                        "TicketCache".into()
-                    } else {
-                        "Password/Tickets".into()
-                    },
-                    parts.join(" "),
-                    protection.summary(),
-                    key_status.clone(),
-                    meta.map_or_else(String::new, |m| m.logon_time.clone()),
-                ]);
-                *pkg_counts.entry("kerberos").or_default() += 1;
+                Err(e) => Self::issue(result, "kerberos!KerbGlobalLogonSessionTable", e),
             }
         }
 
-        // 5. TSPkg (`tspkg!TSGlobalCredTable` RTL_AVL_TABLE)
+        // 5. TSPkg (`tspkg!TSGlobalCredTable` PRTL_AVL_TABLE; dereference pointer, then AVL OrderedPointer -> KIWI_TS_CREDENTIAL)
         if let (Some(st), Some(isf)) = (
             module_statuses.get("tspkg.dll").filter(|s| s.found),
             module_isfs.get("tspkg.dll"),
-        ) && let Ok(rva) = isf.raw_address("TSGlobalCredTable")
-            && let Ok(table) = add(st.base, rva)
-            && in_module_range(table, st.base, st.size)
-        {
-            let ts = &layout.tspkg;
-            let (nodes, issues) = walk_rtl_avl_table(vm, table, layout.pointer_size, job)?;
-            for issue in issues {
-                Self::issue(result, "tspkg!TSGlobalCredTable", issue);
-            }
-            for node in nodes {
-                job.check()?;
-                let payload = add(node, ts.avl_payload_offset as u64)?;
-                let luid = match vm.uint(add(payload, ts.luid_offset as u64)?, 8) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        Self::issue(result, format!("TSPkg node {}", hex(node)), e);
-                        continue;
+        ) {
+            match resolve_module_symbol_va(isf, &["TSGlobalCredTable"], st) {
+                Ok(table_sym) => match read_ptr(vm, table_sym, layout.pointer_size) {
+                    Ok(table) if table != 0 => {
+                        let ts = &layout.tspkg;
+                        let (nodes, issues) =
+                            walk_rtl_avl_table(vm, table, layout.pointer_size, job)?;
+                        for issue in issues {
+                            Self::issue(result, "tspkg!TSGlobalCredTable", issue);
+                        }
+                        for node in nodes {
+                            job.check()?;
+                            let cred_ptr = match read_ptr(
+                                vm,
+                                add(node, ts.avl_payload_offset as u64)?,
+                                layout.pointer_size,
+                            ) {
+                                Ok(p) if p != 0 => p,
+                                Ok(_) => continue,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("TSPkg AVL 节点指针 {}", hex(node)),
+                                        e,
+                                    );
+                                    continue;
+                                }
+                            };
+                            let luid = match vm.uint(add(cred_ptr, ts.luid_offset as u64)?, 8) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(result, format!("TSPkg cred {}", hex(cred_ptr)), e);
+                                    continue;
+                                }
+                            };
+                            let primary = match read_ptr(
+                                vm,
+                                add(cred_ptr, ts.primary_ptr_offset as u64)?,
+                                layout.pointer_size,
+                            ) {
+                                Ok(p) if p != 0 => p,
+                                Ok(_) => continue,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("TSPkg primary {}", hex(cred_ptr)),
+                                        e,
+                                    );
+                                    continue;
+                                }
+                            };
+                            let user = match read_lsa_utf16(
+                                vm,
+                                add(primary, ts.primary_username_offset as u64)?,
+                                layout.pointer_size,
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("TSPkg UserName {}", hex(primary)),
+                                        e,
+                                    );
+                                    String::new()
+                                }
+                            };
+                            let domain = match read_lsa_utf16(
+                                vm,
+                                add(primary, ts.primary_domain_offset as u64)?,
+                                layout.pointer_size,
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("TSPkg Domain {}", hex(primary)),
+                                        e,
+                                    );
+                                    String::new()
+                                }
+                            };
+                            let enc = match read_lsa_bytes(
+                                vm,
+                                add(primary, ts.primary_password_offset as u64)?,
+                                layout.pointer_size,
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    job.check()?;
+                                    Self::issue(
+                                        result,
+                                        format!("TSPkg password {}", hex(primary)),
+                                        e,
+                                    );
+                                    continue;
+                                }
+                            };
+                            if enc.is_empty() {
+                                continue;
+                            }
+                            let cred_text = match keys.decrypt(&enc) {
+                                Ok(plain) => format_secret_text(&plain, reveal_secrets),
+                                Err(e) => {
+                                    Self::issue(
+                                        result,
+                                        format!("TSPkg 解密 {}", format_luid(luid)),
+                                        e,
+                                    );
+                                    format!("Encrypted({}B)", enc.len())
+                                }
+                            };
+                            let meta = sessions_by_luid.get(&luid);
+                            result.rows.push(vec![
+                                pid_str.clone(),
+                                format_luid(luid),
+                                meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
+                                if user.is_empty() {
+                                    meta.map_or_else(String::new, |m| m.user.clone())
+                                } else {
+                                    user
+                                },
+                                if domain.is_empty() {
+                                    meta.map_or_else(String::new, |m| m.domain.clone())
+                                } else {
+                                    domain
+                                },
+                                meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
+                                "TSPkg".into(),
+                                "Password".into(),
+                                cred_text,
+                                protection.summary(),
+                                key_status.clone(),
+                                meta.map_or_else(String::new, |m| m.logon_time.clone()),
+                            ]);
+                            *pkg_counts.entry("tspkg").or_default() += 1;
+                        }
                     }
-                };
-                let primary = match read_ptr(
-                    vm,
-                    add(payload, ts.primary_ptr_offset as u64)?,
-                    layout.pointer_size,
-                ) {
-                    Ok(p) if p != 0 => p,
-                    Ok(_) => continue,
+                    Ok(_) => {}
                     Err(e) => {
-                        Self::issue(result, format!("TSPkg primary {}", hex(node)), e);
-                        continue;
+                        job.check()?;
+                        Self::issue(result, "tspkg!TSGlobalCredTable", e);
                     }
-                };
-                let user = read_lsa_utf16(
-                    vm,
-                    add(primary, ts.primary_username_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let domain = read_lsa_utf16(
-                    vm,
-                    add(primary, ts.primary_domain_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                let enc = read_lsa_bytes(
-                    vm,
-                    add(primary, ts.primary_password_offset as u64)?,
-                    layout.pointer_size,
-                )
-                .unwrap_or_default();
-                if enc.is_empty() {
-                    continue;
-                }
-                let cred_text = match keys.decrypt(&enc) {
-                    Ok(plain) => format_secret_text(&plain, reveal_secrets),
-                    Err(e) => {
-                        Self::issue(result, format!("TSPkg 解密 {}", format_luid(luid)), e);
-                        format!("Encrypted({}B)", enc.len())
-                    }
-                };
-                let meta = sessions_by_luid.get(&luid);
-                result.rows.push(vec![
-                    pid_str.clone(),
-                    format_luid(luid),
-                    meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
-                    if user.is_empty() {
-                        meta.map_or_else(String::new, |m| m.user.clone())
-                    } else {
-                        user
-                    },
-                    if domain.is_empty() {
-                        meta.map_or_else(String::new, |m| m.domain.clone())
-                    } else {
-                        domain
-                    },
-                    meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
-                    "TSPkg".into(),
-                    "Password".into(),
-                    cred_text,
-                    protection.summary(),
-                    key_status.clone(),
-                    meta.map_or_else(String::new, |m| m.logon_time.clone()),
-                ]);
-                *pkg_counts.entry("tspkg").or_default() += 1;
+                },
+                Err(e) => Self::issue(result, "tspkg!TSGlobalCredTable", e),
             }
         }
 
-        // 6. DPAPI MasterKey Cache (`dpapisrv!g_MasterKeyCacheList`)
-        if let (Some(st), Some(isf)) = (
+        // 6. DPAPI MasterKey Cache (`dpapisrv!g_MasterKeyCacheList` on Win8+, `lsasrv!g_MasterKeyCacheList` on Vista/Win7)
+        let dpapi_source = if let (Some(st), Some(isf)) = (
             module_statuses.get("dpapisrv.dll").filter(|s| s.found),
             module_isfs.get("dpapisrv.dll"),
-        ) && let Ok(rva) = isf.raw_address("g_MasterKeyCacheList")
-            && let Ok(head) = add(st.base, rva)
-            && in_module_range(head, st.base, st.size)
+        ) {
+            Some(("dpapisrv!g_MasterKeyCacheList", st, isf, true))
+        } else if build < 9200
+            && let (Some(st), Some(isf)) = (lsasrv_status.filter(|s| s.found), lsasrv_isf)
         {
-            let dpapi = &layout.dpapi;
-            let (entries, issues) = walk_list_entries(vm, head, layout.pointer_size, job)?;
-            for issue in issues {
-                Self::issue(result, "dpapisrv!g_MasterKeyCacheList", issue);
-            }
-            for entry in entries {
-                job.check()?;
-                let mut hdr = vec![0u8; dpapi.key_offset];
-                if let Err(e) = vm.read(entry, &mut hdr) {
-                    Self::issue(result, format!("DPAPI entry {}", hex(entry)), e);
-                    continue;
-                }
-                let luid = le_u64(&hdr, dpapi.luid_offset).unwrap_or(0);
-                let guid = hdr
-                    .get(dpapi.key_guid_offset..dpapi.key_guid_offset + 16)
-                    .and_then(|b| format_guid(b).ok())
-                    .unwrap_or_else(|| "<invalid-guid>".into());
-                let insert_time = filetime(le_u64(&hdr, dpapi.insert_time_offset).unwrap_or(0));
-                let key_size =
-                    usize::try_from(le_u32(&hdr, dpapi.key_size_offset).unwrap_or(0)).unwrap_or(0);
-                if key_size == 0 || key_size > 256 {
-                    Self::issue(
-                        result,
-                        format!("DPAPI {guid}"),
-                        format!("MasterKey 长度异常: {key_size} 字节"),
-                    );
-                    continue;
-                }
-                let mut enc = vec![0u8; key_size];
-                if let Err(e) = vm.read(add(entry, dpapi.key_offset as u64)?, &mut enc) {
-                    Self::issue(result, format!("DPAPI {guid} key"), e);
-                    continue;
-                }
-                let cred_text = match keys.decrypt(&enc) {
-                    Ok(plain) => {
-                        let sha1_digest = security::sha1(&plain);
-                        if reveal_secrets {
-                            format!(
-                                "GUID={guid} MasterKey={} SHA1={}",
-                                bytes_hex(&plain),
-                                bytes_hex(&sha1_digest)
-                            )
-                        } else {
-                            format!(
-                                "GUID={guid} MasterKey=<redacted:{}B> SHA1=<redacted:20B>",
-                                plain.len()
-                            )
+            Some(("lsasrv!g_MasterKeyCacheList", st, isf, false))
+        } else {
+            None
+        };
+        if let Some((sym_label, st, isf, require_symbol)) = dpapi_source {
+            match resolve_module_symbol_va(isf, &["g_MasterKeyCacheList"], st) {
+                Ok(head) => {
+                    let dpapi = &layout.dpapi;
+                    let (entries, issues) = walk_list_entries(vm, head, layout.pointer_size, job)?;
+                    for issue in issues {
+                        Self::issue(result, sym_label, issue);
+                    }
+                    for entry in entries {
+                        job.check()?;
+                        let mut hdr = vec![0u8; dpapi.key_offset];
+                        if let Err(e) = vm.read(entry, &mut hdr) {
+                            job.check()?;
+                            Self::issue(result, format!("DPAPI entry {}", hex(entry)), e);
+                            continue;
                         }
+                        let luid = le_u64(&hdr, dpapi.luid_offset).unwrap_or(0);
+                        let guid = hdr
+                            .get(dpapi.key_guid_offset..dpapi.key_guid_offset + 16)
+                            .and_then(|b| format_guid(b).ok())
+                            .unwrap_or_else(|| "<invalid-guid>".into());
+                        let insert_time =
+                            filetime(le_u64(&hdr, dpapi.insert_time_offset).unwrap_or(0));
+                        let key_size =
+                            usize::try_from(le_u32(&hdr, dpapi.key_size_offset).unwrap_or(0))
+                                .unwrap_or(0);
+                        if key_size == 0 || key_size > 256 {
+                            Self::issue(
+                                result,
+                                format!("DPAPI {guid}"),
+                                format!("MasterKey 长度异常: {key_size} 字节"),
+                            );
+                            continue;
+                        }
+                        let mut enc = vec![0u8; key_size];
+                        if let Err(e) = vm.read(add(entry, dpapi.key_offset as u64)?, &mut enc) {
+                            job.check()?;
+                            Self::issue(result, format!("DPAPI {guid} key"), e);
+                            continue;
+                        }
+                        let cred_text = match keys.decrypt(&enc) {
+                            Ok(plain) => {
+                                let sha1_digest = security::sha1(&plain);
+                                if reveal_secrets {
+                                    format!(
+                                        "GUID={guid} MasterKey={} SHA1={}",
+                                        bytes_hex(&plain),
+                                        bytes_hex(&sha1_digest)
+                                    )
+                                } else {
+                                    format!(
+                                        "GUID={guid} MasterKey=<redacted:{}B> SHA1=<redacted:20B>",
+                                        plain.len()
+                                    )
+                                }
+                            }
+                            Err(e) => {
+                                Self::issue(result, format!("DPAPI {guid} 解密"), e);
+                                format!("GUID={guid} Encrypted({key_size}B)")
+                            }
+                        };
+                        let meta = sessions_by_luid.get(&luid);
+                        result.rows.push(vec![
+                            pid_str.clone(),
+                            format_luid(luid),
+                            meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
+                            meta.map_or_else(String::new, |m| m.user.clone()),
+                            meta.map_or_else(String::new, |m| m.domain.clone()),
+                            meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
+                            "DPAPI".into(),
+                            "MasterKey".into(),
+                            cred_text,
+                            protection.summary(),
+                            key_status.clone(),
+                            if insert_time.is_empty() {
+                                meta.map_or_else(String::new, |m| m.logon_time.clone())
+                            } else {
+                                insert_time
+                            },
+                        ]);
+                        *pkg_counts.entry("dpapi").or_default() += 1;
                     }
-                    Err(e) => {
-                        Self::issue(result, format!("DPAPI {guid} 解密"), e);
-                        format!("GUID={guid} Encrypted({key_size}B)")
-                    }
-                };
-                let meta = sessions_by_luid.get(&luid);
-                result.rows.push(vec![
-                    pid_str.clone(),
-                    format_luid(luid),
-                    meta.map_or_else(|| "-".into(), |m| m.session_id.clone()),
-                    meta.map_or_else(String::new, |m| m.user.clone()),
-                    meta.map_or_else(String::new, |m| m.domain.clone()),
-                    meta.map_or_else(|| "-".into(), |m| m.logon_type.clone()),
-                    "DPAPI".into(),
-                    "MasterKey".into(),
-                    cred_text,
-                    protection.summary(),
-                    key_status.clone(),
-                    if insert_time.is_empty() {
-                        meta.map_or_else(String::new, |m| m.logon_time.clone())
-                    } else {
-                        insert_time
-                    },
-                ]);
-                *pkg_counts.entry("dpapi").or_default() += 1;
+                }
+                Err(e) if require_symbol => Self::issue(result, sym_label, e),
+                Err(_) => {}
             }
         }
 

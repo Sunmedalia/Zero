@@ -472,14 +472,14 @@ impl App {
                     )
                     .copied()
                     .unwrap_or(*field);
-                *cursor = if *field != 6 && *field < 34 {
+                *cursor = if *field != 6 && *field < fields.len() {
                     fields.get(*field).map_or(0, String::len)
                 } else {
                     0
                 };
                 *selected = true;
             } else if *field != 6
-                && *field < 34
+                && *field < fields.len()
                 && let Some(text) = fields.get_mut(*field)
             {
                 edit_input(text, cursor, selected, key);
