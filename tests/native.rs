@@ -1999,6 +1999,113 @@ fn mcp_yara_library_tools_share_analysis_registry() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn cli_and_mcp_yara_vars_tags_and_rule_metadata_end_to_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rule = r#"
+        rule flagged_hit : critical c2 {
+            meta:
+                author = "zero-test"
+                severity = 8
+            strings:
+                $a = "TARGET_SENTINEL"
+            condition:
+                $a and min_score >= 5 and active and env_name == "prod"
+        }
+        rule noise_hit : noise {
+            meta:
+                author = "ignored"
+            strings:
+                $b = "TARGET_SENTINEL"
+            condition:
+                $b
+        }
+    "#;
+    fs::write(dir.path().join("image.raw"), b"xxxx TARGET_SENTINEL yyyy")?;
+    let cli_out = dir.path().join("cli_hits.json");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+        .current_dir(dir.path())
+        .args([
+            "--offline",
+            "--os",
+            "linux",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.yarascan",
+            "--yara-rules",
+            rule,
+            "--yara-var",
+            "min_score=7",
+            "--yara-var",
+            "active=true",
+            "--yara-var",
+            "env_name=prod",
+            "--yara-tag",
+            "critical",
+            "--output",
+            cli_out.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&fs::read(&cli_out)?)?;
+    assert_eq!(cli_json["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_json["rows"][0][1], "flagged_hit");
+    let cli_meta = &cli_json["kernel_identity"]["yara_rule_metadata"]["flagged_hit"];
+    assert_eq!(cli_meta["tags"], json!(["critical", "c2"]));
+    assert_eq!(cli_meta["meta"]["author"], "zero-test");
+    assert_eq!(cli_meta["meta"]["severity"], 8);
+
+    // MCP: same rule with passing vars+tag vs failing vars must isolate cache and expose metadata.
+    let input = [
+        (
+            "zero_analyze",
+            json!({
+                "image": "image.raw",
+                "plugin": "linux.yarascan",
+                "os": "linux",
+                "offline": true,
+                "yara_rules": rule,
+                "yara_vars": { "min_score": 6, "active": true, "env_name": "prod" },
+                "yara_tags": ["c2"]
+            }),
+        ),
+        (
+            "zero_analyze",
+            json!({
+                "image": "image.raw",
+                "plugin": "linux.yarascan",
+                "os": "linux",
+                "offline": true,
+                "yara_rules": rule,
+                "yara_vars": { "min_score": 1, "active": true, "env_name": "prod" },
+                "yara_tags": ["c2"]
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (name, arguments))| mcp_call(id as u64, name, arguments).to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let replies = mcp_exchange(dir.path(), &input)?;
+    let hit_reply = &replies[0]["result"]["structuredContent"];
+    assert_eq!(hit_reply["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(hit_reply["rows"][0][1], "flagged_hit");
+    assert_eq!(
+        hit_reply["kernel_identity"]["yara_rule_metadata"]["flagged_hit"]["tags"],
+        json!(["critical", "c2"])
+    );
+    let miss_reply = &replies[1]["result"]["structuredContent"];
+    assert_eq!(miss_reply["rows"].as_array().unwrap().len(), 0);
+    Ok(())
+}
+
 fn mcp_call(id: u64, name: &str, arguments: serde_json::Value) -> serde_json::Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
 }

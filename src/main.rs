@@ -109,7 +109,7 @@ struct Cli {
         allow_hyphen_values = true
     )]
     min_length: Option<i64>,
-    /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VadRegExScan / VadWalk / PsCallStack / PebMasquerade (comma-separated or repeated).
+    /// PID list for PsList / PsAux / Envars / Capabilities / Strings / VmaRegExScan / VmaYaraScan / VadRegExScan / VadYaraScan / VadWalk / PsCallStack / PebMasquerade (comma-separated or repeated).
     #[arg(
         help_heading = "Process selection",
         long,
@@ -380,6 +380,12 @@ enum Command {
         /// 使用指定的已启用 YARA 规则集，可重复指定。
         #[arg(long)]
         yara_set: Vec<String>,
+        /// 定义 YARA 外部变量（KEY=VALUE，支持 str:/bool:/int: 前缀），可重复指定。
+        #[arg(long = "yara-var")]
+        yara_var: Vec<String>,
+        /// 按规则标签过滤 YARA 命中（逗号分隔或重复指定，匹配任一标签即命中）。
+        #[arg(long = "yara-tag", value_delimiter = ',')]
+        yara_tag: Vec<String>,
         /// Exact candidate label printed when more than one ISF matches.
         #[arg(long)]
         symbol_choice: Option<String>,
@@ -879,6 +885,8 @@ fn main() -> Result<()> {
             end,
             yara_library,
             yara_set,
+            yara_var,
+            yara_tag,
         }) => {
             anyhow::ensure!(
                 !yara_library || yara_set.is_empty(),
@@ -889,6 +897,15 @@ fn main() -> Result<()> {
             } else {
                 (!yara_set.is_empty()).then_some(YaraLibrarySelection::Named(yara_set))
             };
+            let mut yara_vars = std::collections::BTreeMap::new();
+            for raw in yara_var {
+                let (key, value) = zero_tui::yara::YaraVar::parse_cli(&raw)?;
+                anyhow::ensure!(
+                    !yara_vars.contains_key(&key),
+                    "重复定义 YARA 外部变量：{key}"
+                );
+                yara_vars.insert(key, value);
+            }
             Some((
                 image,
                 symbols,
@@ -901,6 +918,8 @@ fn main() -> Result<()> {
                 start,
                 end,
                 selection,
+                yara_vars,
+                yara_tag,
             ))
         }
         Some(Command::Dump {
@@ -925,6 +944,8 @@ fn main() -> Result<()> {
             start,
             end,
             None,
+            std::collections::BTreeMap::new(),
+            Vec::new(),
         )),
         _ => None,
     };
@@ -940,6 +961,8 @@ fn main() -> Result<()> {
         start,
         end,
         yara_library,
+        yara_vars,
+        yara_tags,
     )) = analysis
     {
         let job = Job::new(|s| eprintln!("{s}"));
@@ -982,6 +1005,8 @@ fn main() -> Result<()> {
         };
         let mut options = cli.analysis_options();
         options.yara_library = yara_library;
+        options.yara_vars = yara_vars;
+        options.yara_tags = yara_tags;
         options.pid = if dump.is_some() && !plugin.dump_uses_analysis_pid() {
             None
         } else {
@@ -1075,6 +1100,8 @@ impl Cli {
             yara_file: self.yara_file.clone(),
             yara_rules: self.yara_rules.clone(),
             yara_library: None,
+            yara_vars: std::collections::BTreeMap::new(),
+            yara_tags: Vec::new(),
             strings_file: self.strings_file.clone(),
             min_length: self.min_length,
             pids: self.pids.clone(),
@@ -1440,5 +1467,48 @@ mod cli_tests {
             .unwrap();
             assert!(matches!(cli.command, Some(Command::Dump { mode: m, .. }) if m == expected));
         }
+    }
+
+    #[test]
+    fn yara_var_tag_and_pids_switches_parse_for_yara_analyze() {
+        for args in [
+            vec!["zero", "--yara-var", "a=1"],
+            vec!["zero", "--yara-tag", "c2"],
+            vec!["zero", "yara", "list", "--yara-tag", "c2"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "zero",
+            "analyze",
+            "--image",
+            "image.raw",
+            "--plugin",
+            "linux.vmayarascan",
+            "--output",
+            "hits.json",
+            "--pids",
+            "10,20",
+            "--yara-rules",
+            "rule r : c2 { condition: flag }",
+            "--yara-var",
+            "flag=true",
+            "--yara-var",
+            "limit=10",
+            "--yara-tag",
+            "c2,loader",
+            "--yara-tag",
+            "apt",
+        ])
+        .unwrap();
+        assert_eq!(cli.pids, vec![10, 20]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Analyze {
+                yara_var,
+                yara_tag,
+                ..
+            }) if yara_var == ["flag=true", "limit=10"] && yara_tag == ["c2", "loader", "apt"]
+        ));
     }
 }
