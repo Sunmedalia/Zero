@@ -35,9 +35,9 @@ const MAX_YARA_VAR_VALUE_BYTES: usize = 4096;
 const MAX_YARA_TAGS: usize = 128;
 const MAX_YARA_IDENT_BYTES: usize = 128;
 const MAX_RULE_METADATA_ENTRIES: usize = 4096;
-const COMPILED_CACHE_CAPACITY: usize = 16;
+const COMPILED_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PARALLEL_WORKERS: usize = 4;
-const COMPILED_CACHE_VERSION: &str = "yara-x-1.24.0";
+const COMPILED_CACHE_VERSION: &str = crate::ENGINE_VERSION;
 
 /// Typed external variable value passed to `yara_x::Compiler::define_global`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,7 +209,7 @@ struct CachedCompiled {
 
 fn compiled_cache() -> &'static Mutex<crate::resources::Lru<String, CachedCompiled>> {
     static CACHE: OnceLock<Mutex<crate::resources::Lru<String, CachedCompiled>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(crate::resources::Lru::new(COMPILED_CACHE_CAPACITY)))
+    CACHE.get_or_init(|| Mutex::new(crate::resources::Lru::new(COMPILED_CACHE_BUDGET_BYTES)))
 }
 
 #[cfg(test)]
@@ -224,7 +224,7 @@ fn compiled_cache_get(key: &str) -> Option<CachedCompiled> {
     let mut guard = compiled_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let hit = guard.get(&key.to_owned()).cloned();
+    let hit = guard.get(key).cloned();
     #[cfg(test)]
     if hit.is_some() {
         COMPILED_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -232,11 +232,11 @@ fn compiled_cache_get(key: &str) -> Option<CachedCompiled> {
     hit
 }
 
-fn compiled_cache_put(key: String, entry: CachedCompiled) {
+fn compiled_cache_put(key: String, entry: CachedCompiled, weight_bytes: usize) {
     let mut guard = compiled_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.insert(key, entry, 1);
+    guard.insert(key, entry, weight_bytes.max(1));
 }
 
 fn source_has_includes(bytes: &[u8]) -> bool {
@@ -244,9 +244,8 @@ fn source_has_includes(bytes: &[u8]) -> bool {
     if std::str::from_utf8(bytes).is_err() {
         return true;
     }
-    AST::from(bytes)
-        .items()
-        .any(|item| matches!(item, Item::Include(_)))
+    let ast = AST::from(bytes);
+    !ast.errors().is_empty() || ast.items().any(|item| matches!(item, Item::Include(_)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,7 +389,7 @@ impl YaraSpec {
             .add_source(yara_x::SourceCode::from(source).with_origin("<inline>"))
             .map_err(|e| anyhow::anyhow!("YARA 规则编译失败: {e}"))?;
         let rules = Arc::new(compiler.build());
-        let digest = rules_digest(&rules)?;
+        let (digest, weight_bytes) = rules_digest(&rules)?;
         compiled_cache_put(
             cache_key,
             CachedCompiled {
@@ -399,6 +398,7 @@ impl YaraSpec {
                 rule_count: rules.iter().count(),
                 warnings: Vec::new(),
             },
+            weight_bytes,
         );
         Ok(Self::Rules(CompiledRules {
             rules,
@@ -511,7 +511,7 @@ impl YaraSpec {
                 .with_context(|| format!("YARA 规则文件 {} 编译失败", file.display()))?;
         }
         let rules = Arc::new(compiler.build());
-        let digest = rules_digest(&rules)?;
+        let (digest, weight_bytes) = rules_digest(&rules)?;
         if let Some(key) = cache_key {
             compiled_cache_put(
                 key,
@@ -521,6 +521,7 @@ impl YaraSpec {
                     rule_count: rules.iter().count(),
                     warnings: Vec::new(),
                 },
+                weight_bytes,
             );
         }
         Ok(Self::Rules(CompiledRules {
@@ -645,14 +646,15 @@ impl YaraSpec {
     }
 }
 
-fn rules_digest(rules: &yara_x::Rules) -> Result<String> {
+fn rules_digest(rules: &yara_x::Rules) -> Result<(String, usize)> {
     let serialized = rules
         .serialize()
         .map_err(|e| anyhow::anyhow!("序列化编译后的 YARA 规则失败: {e}"))?;
+    let weight_bytes = serialized.len().max(1);
     let mut hasher = Sha256::new();
     hasher.update(b"yara-x-rules\0");
     hasher.update(&serialized);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((format!("{:x}", hasher.finalize()), weight_bytes))
 }
 
 /// Reusable scanner state so a single `yara_x::Scanner` instance is shared
@@ -1150,6 +1152,7 @@ struct WindowTask {
     bytes: Vec<u8>,
     base: u64,
     accept_start_below: Option<usize>,
+    read_bytes: u64,
 }
 
 fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usize>(
@@ -1206,6 +1209,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
     let mut base = 0u64;
     let mut previous_end = None;
     let mut reported = 0u64;
+    let mut unaccounted_read_bytes = 0u64;
     let mut scanner = spec.scanner();
 
     let batch_size = if workers > 1
@@ -1232,6 +1236,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
             let Some(task) = pending.pop() else {
                 return Ok(true);
             };
+            coverage.scanned_bytes += task.read_bytes;
             if let Some(reason) = scanner.scan_buffer(
                 &task.bytes,
                 task.base,
@@ -1248,6 +1253,9 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
         }
         let remaining = limit.saturating_sub(hits.len());
         if remaining == 0 {
+            if let Some(first) = pending.first() {
+                coverage.scanned_bytes += first.read_bytes;
+            }
             pending.clear();
             coverage.stop_reason = Some(StopReason::HitLimit.diagnostic());
             return Ok(false);
@@ -1278,7 +1286,13 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
                 })
                 .collect()
         });
-        for result in batch_results {
+        for (task, result) in tasks.into_iter().zip(batch_results) {
+            job.check()?;
+            coverage.scanned_bytes += task.read_bytes;
+            if hits.len() >= limit {
+                coverage.stop_reason = Some(StopReason::HitLimit.diagnostic());
+                return Ok(false);
+            }
             let (window_hits, stop) = result?;
             for (key, hit) in window_hits {
                 if !seen.insert(key) {
@@ -1299,6 +1313,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
     };
 
     let flush_tail = |pending: &mut Vec<WindowTask>,
+                      unaccounted_read_bytes: &mut u64,
                       scanner: &mut YaraScanner<'r>,
                       buffer: &mut Vec<u8>,
                       base: u64,
@@ -1309,6 +1324,8 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
         if !flush_pending(pending, scanner, seen, hits, coverage)? {
             return Ok(false);
         }
+        coverage.scanned_bytes += *unaccounted_read_bytes;
+        *unaccounted_read_bytes = 0;
         if buffer.is_empty() {
             return Ok(true);
         }
@@ -1324,6 +1341,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
         if previous_end != Some(segment.start) {
             if !flush_tail(
                 &mut pending,
+                &mut unaccounted_read_bytes,
                 &mut scanner,
                 &mut buffer,
                 base,
@@ -1350,6 +1368,17 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
             if let Err(error) = image.read(position, buffer.at_mut(prev_len..)?) {
                 job.check()?;
                 buffer.truncate(prev_len);
+                if !flush_pending(
+                    &mut pending,
+                    &mut scanner,
+                    &mut seen,
+                    &mut hits,
+                    &mut coverage,
+                )? {
+                    break 'scan;
+                }
+                coverage.scanned_bytes += unaccounted_read_bytes;
+                unaccounted_read_bytes = 0;
                 coverage.read_failures += 1;
                 if coverage.first_read_failure.is_none() {
                     coverage.first_read_failure = Some(format!(
@@ -1357,26 +1386,27 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
                         position + count as u64
                     ));
                 }
-                if !flush_tail(
-                    &mut pending,
-                    &mut scanner,
-                    &mut buffer,
-                    base,
-                    &mut seen,
-                    &mut hits,
-                    &mut coverage,
-                )? {
-                    break 'scan;
+                if !buffer.is_empty() {
+                    if let Some(reason) = scanner
+                        .scan_buffer(&buffer, base, None, limit, job, &mut seen, &mut hits)?
+                    {
+                        coverage.stop_reason = Some(reason.diagnostic());
+                        break 'scan;
+                    }
+                    buffer.clear();
                 }
                 position += count as u64;
                 base = position;
                 continue;
             }
-            coverage.scanned_bytes += count as u64;
+            unaccounted_read_bytes += count as u64;
             position += count as u64;
 
             while buffer.len() >= CHUNK_LEN + OVERLAP_LEN {
+                let window_read_bytes = unaccounted_read_bytes;
+                unaccounted_read_bytes = 0;
                 if batch_size == 1 {
+                    coverage.scanned_bytes += window_read_bytes;
                     let window = buffer.at(..CHUNK_LEN + OVERLAP_LEN)?;
                     if let Some(reason) = scanner.scan_buffer(
                         window,
@@ -1395,6 +1425,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
                         bytes: buffer.at(..CHUNK_LEN + OVERLAP_LEN)?.to_vec(),
                         base,
                         accept_start_below: Some(CHUNK_LEN),
+                        read_bytes: window_read_bytes,
                     });
                 }
                 buffer.drain(..CHUNK_LEN);
@@ -1402,7 +1433,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
                     .checked_add(CHUNK_LEN as u64)
                     .context("物理扫描地址溢出")?;
                 if batch_size > 1
-                    && (pending.len() >= batch_size || limit.saturating_sub(hits.len()) < 1024)
+                    && pending.len() >= batch_size
                     && !flush_pending(
                         &mut pending,
                         &mut scanner,
@@ -1431,6 +1462,7 @@ fn scan_physical_with_workers<'r, const CHUNK_LEN: usize, const OVERLAP_LEN: usi
     if coverage.stop_reason.is_none() {
         flush_tail(
             &mut pending,
+            &mut unaccounted_read_bytes,
             &mut scanner,
             &mut buffer,
             base,
@@ -1992,6 +2024,14 @@ pub(crate) fn compile_library_sources_with_vars(
         hasher.update(library_digest.as_bytes());
         hasher.update(b"\0");
         hasher.update(vars_digest.as_bytes());
+        hasher.update(b"\0");
+        // Include absolute roots in the in-process compile key so warnings never cite stale paths
+        // after a rule set is relocated, while keeping `library_digest` portable on disk.
+        for set in sources {
+            let root = set.root.as_os_str().as_encoded_bytes();
+            hasher.update((root.len() as u64).to_le_bytes());
+            hasher.update(root);
+        }
         format!("{:x}", hasher.finalize())
     };
     job.check()?;
@@ -2077,7 +2117,7 @@ pub(crate) fn compile_library_sources_with_vars(
         .iter()
         .map(|warning| format!("YARA 编译警告：{warning}"))
         .collect();
-    let sha256 = rules_digest(&rules)?;
+    let (sha256, weight_bytes) = rules_digest(&rules)?;
     compiled_cache_put(
         cache_key,
         CachedCompiled {
@@ -2086,6 +2126,7 @@ pub(crate) fn compile_library_sources_with_vars(
             rule_count,
             warnings: warnings.clone(),
         },
+        weight_bytes,
     );
     Ok(CompiledLibrary {
         rule_count,
@@ -2957,8 +2998,9 @@ mod tests {
         assert_eq!(parallel.coverage, serial.coverage);
         assert!(serial.hits.len() >= 6);
 
-        // HitLimit truncation must also be identical in deterministic window order.
-        for limit in [0, 1, 3, 5] {
+        // HitLimit truncation must also be identical in deterministic window order,
+        // including exact-window-fill boundaries and `coverage.scanned_bytes`.
+        for limit in [0, 1, 2, 3, 4, 5, 6, 7] {
             let s = scan_physical_with_workers::<16, 12>(&image, &spec, limit, 1, &Job::default())
                 .unwrap();
             let p = scan_physical_with_workers::<16, 12>(&image, &spec, limit, 4, &Job::default())
@@ -2966,5 +3008,70 @@ mod tests {
             assert_eq!(p.hits, s.hits, "limit={limit}");
             assert_eq!(p.coverage, s.coverage, "limit={limit}");
         }
+
+        // Cancelled job must abort parallel scan immediately.
+        let cancelled = Job::default();
+        cancelled
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            scan_physical_with_workers::<16, 12>(&image, &spec, HIT_LIMIT, 4, &cancelled).is_err()
+        );
+    }
+
+    #[test]
+    fn compiled_cache_keys_library_by_root_for_warning_origins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root_a = dir.path().join("root_a");
+        let root_b = dir.path().join("root_b");
+        std::fs::create_dir_all(&root_a)?;
+        std::fs::create_dir_all(&root_b)?;
+        let rule = r#"
+            rule warn_origin_probe_2026 {
+                strings:
+                    $slow = /a.*b/
+                condition:
+                    $slow
+            }
+        "#;
+        let file_a = root_a.join("warn.yar");
+        let file_b = root_b.join("warn.yar");
+        std::fs::write(&file_a, rule)?;
+        std::fs::write(&file_b, rule)?;
+
+        let cache_a = dir.path().join("cache_a");
+        let cache_b = dir.path().join("cache_b");
+        crate::yara_library::add(&cache_a, "warnset", &file_a)?;
+        crate::yara_library::add(&cache_b, "warnset", &file_b)?;
+        let job = Job::default();
+
+        let compiled_a = crate::yara_library::compile_with_manifest(
+            &cache_a,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            &BTreeMap::new(),
+            &[],
+            false,
+            &job,
+        )?;
+        let compiled_b = crate::yara_library::compile_with_manifest(
+            &cache_b,
+            &crate::yara_library::YaraLibrarySelection::AllEnabled,
+            &BTreeMap::new(),
+            &[],
+            false,
+            &job,
+        )?;
+        assert_eq!(
+            compiled_a.0.cache_identity(),
+            compiled_b.0.cache_identity(),
+            "portable disk cache identity must stay identical across roots"
+        );
+        if let Some(first_b) = compiled_b.1.first() {
+            assert!(
+                !first_b.contains("root_a"),
+                "in-process cache must not leak stale warning path from root_a: {first_b}"
+            );
+        }
+        Ok(())
     }
 }

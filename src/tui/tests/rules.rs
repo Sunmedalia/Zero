@@ -1922,3 +1922,112 @@ fn yara_detail_text_renders_escaped_tags_and_meta() {
     assert!(!plain_detail.contains("规则标签"));
     assert!(!plain_detail.contains("规则元信息"));
 }
+
+#[test]
+fn yara_vma_and_vad_inspector_jump_uses_pid_user_space() {
+    for (plugin, columns, row, expected_addr) in [
+        (
+            Plugin::Vmayarascan,
+            vec![
+                "PID",
+                "Process",
+                "Rule",
+                "Component",
+                "Start",
+                "End",
+                "Address",
+                "Match",
+                "Hex",
+            ],
+            vec![
+                "4242",
+                "implant",
+                "demo",
+                "$a",
+                "0x7f000000",
+                "0x7f010000",
+                "0x7f001234",
+                "MZ",
+                "4d 5a",
+            ],
+            0x7f00_1234u64,
+        ),
+        (
+            Plugin::VmaRegExScan,
+            vec!["PID", "Process", "Offset", "Text", "Hex"],
+            vec!["4242", "implant", "0x7f005678", "hit", "68 69 74"],
+            0x7f00_5678u64,
+        ),
+        (
+            Plugin::WinVadyarascan,
+            vec![
+                "PID",
+                "Process",
+                "Rule",
+                "Component",
+                "Start",
+                "End",
+                "Address",
+                "Match",
+                "Hex",
+            ],
+            vec![
+                "4242",
+                "implant.exe",
+                "demo",
+                "$a",
+                "0x140000000",
+                "0x140010000",
+                "0x140002345",
+                "MZ",
+                "4d 5a",
+            ],
+            0x1_4000_2345u64,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            dir.path().join("symbols"),
+            dir.path().join("cache"),
+            Settings::default(),
+        );
+        app.page = Page::Analysis;
+        app.select_plugin(plugin);
+        let key = app.request_key();
+        let result = Arc::new(store::Results {
+            plugin: plugin.name().into(),
+            columns: columns.into_iter().map(String::from).collect(),
+            rows: vec![row.into_iter().map(String::from).collect()],
+            complete: true,
+            diagnostics: Vec::new(),
+            banner: String::new(),
+            symbol: String::new(),
+            page_table: 0,
+            historical: false,
+            system: if plugin.is_windows() {
+                "windows".into()
+            } else {
+                "linux".into()
+            },
+            kernel_identity: serde_json::Value::Null,
+        });
+        app.results.insert(key.clone(), result);
+        app.bind_plugin_request(plugin, key);
+        app.row = 0;
+
+        app.open_memory_inspector_from_row();
+        let query = app
+            .inspector_query
+            .as_ref()
+            .expect("inspector query should be launched");
+        assert_eq!(
+            query.space,
+            crate::inspector::SpaceKind::Pid,
+            "plugin {} must inspect user-mode hit in SpaceKind::Pid",
+            plugin.name()
+        );
+        assert_eq!(query.pid, Some(4242));
+        assert_eq!(query.address, Some(expected_addr));
+    }
+}

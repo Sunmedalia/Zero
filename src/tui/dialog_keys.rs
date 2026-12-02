@@ -410,12 +410,14 @@ impl App {
                         } else {
                             None
                         },
-                        yara_vars: if self.plugin.is_yara_scan() {
+                        yara_vars: if self.plugin.is_yara_scan() && fields.at(7)?.trim().is_empty()
+                        {
                             self.analysis_options.yara_vars.clone()
                         } else {
                             Default::default()
                         },
-                        yara_tags: if self.plugin.is_yara_scan() {
+                        yara_tags: if self.plugin.is_yara_scan() && fields.at(7)?.trim().is_empty()
+                        {
                             self.analysis_options.yara_tags.clone()
                         } else {
                             Vec::new()
