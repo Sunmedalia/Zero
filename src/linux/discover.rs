@@ -41,6 +41,7 @@ struct La57Hints {
     vmcoreinfo_build_id: Option<String>,
     cr4_la57: Option<bool>,
     isf_va_bits_57: bool,
+    x86_5level_capable: bool,
     symbol_l5: Option<bool>,
     symbol_l5_conflict: bool,
     scanned_physical_vmcoreinfo: bool,
@@ -48,8 +49,10 @@ struct La57Hints {
 
 impl La57Hints {
     fn from_metadata(image: &Image, isf: &Isf) -> Self {
+        let zero = &isf.data.key("metadata")["zero"];
         let mut hints = Self {
-            isf_va_bits_57: isf.data.key("metadata")["zero"].key("va_bits").as_u64() == Some(57),
+            isf_va_bits_57: zero.key("va_bits").as_u64() == Some(57),
+            x86_5level_capable: zero.key("x86_5level_capable").as_bool() == Some(true),
             ..Default::default()
         };
         if let Some(meta) = &image.vm_metadata {
@@ -158,6 +161,7 @@ impl La57Hints {
             || self.vmcoreinfo_conflict
             || self.cr4_la57.is_some()
             || self.isf_va_bits_57
+            || self.x86_5level_capable
             || self.symbol_l5.is_some()
     }
 
@@ -176,6 +180,9 @@ impl La57Hints {
         }
         if self.isf_va_bits_57 {
             parts.push("ISF va_bits=57".to_owned());
+        }
+        if self.x86_5level_capable {
+            parts.push("ISF x86_5level_capable=true".to_owned());
         }
         if let Some(sym) = self.symbol_l5 {
             parts.push(format!("__pgtable_l5_enabled={}", u8::from(sym)));
@@ -233,10 +240,7 @@ pub(crate) fn kernel_vm<'a>(image: &'a Image, isf: &Isf, root: u64) -> VirtualMe
             .as_u64()
             .is_some_and(|count| matches!(count, 512 | 2048));
         VirtualMemory::new_linux32(image, root, pae)
-    } else if !is_arm64_isf(isf)
-        && (isf.x86_la57.load(Ordering::Relaxed)
-            || isf.data.key("metadata")["zero"].key("va_bits").as_u64() == Some(57))
-    {
+    } else if !is_arm64_isf(isf) && isf.x86_la57.load(Ordering::Relaxed) {
         VirtualMemory::new_x86_64_la57(image, root)
     } else {
         VirtualMemory::new(image, root)
@@ -513,6 +517,7 @@ pub fn discover(image: &Image, isf: &Isf, job: &Job) -> Result<u64> {
             let alternate = !la57;
             if hints.prefers_la57() == alternate
                 || hints.vmcoreinfo_conflict
+                || hints.x86_5level_capable
                 || initial_la57
                 || isf.raw_address("__pgtable_l5_enabled").is_ok()
             {
@@ -1071,5 +1076,92 @@ mod la57_tests {
             .to_string();
         assert!(err.contains("LA57/VMCOREINFO 诊断"), "{err}");
         assert!(err.contains("NUMBER(pgtable_l5_enabled)=1"), "{err}");
+    }
+
+    #[test]
+    fn x86_5level_capable_and_legacy_va_bits_57_obey_empirical_4level_kernel_vm() {
+        // Build a 4-level x86_64 page table image (PML4 @ 0xa000 -> PDPT @ 0x11000).
+        let (mut bytes, mut isf_capable) = la57_kernel_fixture();
+        bytes[0xa000..0xb000].fill(0);
+        put_u64(&mut bytes, 0xa000 + 511 * 8, 0x11003);
+        let image = crate::linux::tests::image(&bytes);
+
+        // Case A: Modern distro kernel compiled with CONFIG_X86_5LEVEL=y (x86_5level_capable=true,
+        // va_bits=48) booted in 4-level mode -> discover succeeds cleanly with zero warnings,
+        // and kernel_vm translates via 4-level paging.
+        isf_capable.data["metadata"]["zero"] = json!({"architecture": "x86_64", "page_shift": 12, "va_bits": 48, "x86_5level_capable": true});
+        let root = discover(&image, &isf_capable, &Job::default()).unwrap();
+        assert_eq!(root, 0xa000);
+        assert!(!isf_capable.x86_la57.load(Ordering::Relaxed));
+        assert!(
+            isf_capable.diagnostics().is_empty(),
+            "{:?}",
+            isf_capable.diagnostics()
+        );
+        let vm = kernel_vm(&image, &isf_capable, root);
+        assert!(!vm.is_x86_la57());
+        assert_eq!(vm.translate(0xffff_ffff_8000_0000).unwrap(), 0x9000);
+
+        // Case B: Legacy ISF with metadata.zero.va_bits=57 on a 4-level image -> discover falls
+        // back to 4-level paging, sets isf.x86_la57=false, and kernel_vm MUST obey isf.x86_la57
+        // rather than forcing 5-level paging from stale metadata.
+        let mut isf_legacy57 = isf_capable;
+        isf_legacy57.data["metadata"]["zero"] =
+            json!({"architecture": "x86_64", "page_shift": 12, "va_bits": 57});
+        let root2 = discover(&image, &isf_legacy57, &Job::default()).unwrap();
+        assert_eq!(root2, 0xa000);
+        assert!(!isf_legacy57.x86_la57.load(Ordering::Relaxed));
+        let vm2 = kernel_vm(&image, &isf_legacy57, root2);
+        assert!(!vm2.is_x86_la57());
+        assert_eq!(vm2.translate(0xffff_ffff_8000_0000).unwrap(), 0x9000);
+    }
+
+    #[test]
+    fn la57_systeminfo_reports_vabits_57_and_user_region_allows_56bit_user_va() {
+        let (mut bytes, mut isf) = la57_kernel_fixture();
+        // Map a 56-bit user-space VA (0x0080_0000_0000_0000, above 1<<47 and below 1<<56)
+        // inside a 5-level process page table rooted at 0x18000 (PML5[0x80 = 128]).
+        let user_va = 0x0080_0000_0000_0000u64;
+        put_u64(&mut bytes, 0x18000 + 128 * 8, 0x19003);
+        put_u64(&mut bytes, 0x19000, 0x1a003);
+        put_u64(&mut bytes, 0x1a000, 0x1b003);
+        put_u64(&mut bytes, 0x1b000, 0x1c003);
+        put_u64(&mut bytes, 0x1c000, 0x1d003);
+        bytes[0x1d000..0x1d005].copy_from_slice(b"la57\0");
+
+        // Place mm_struct @ 0xe100 (VA 0xff11_0000_0000_e100) with pgd -> 0xff11_0000_0001_8000.
+        let mm_va = 0xff11_0000_0000_e100u64;
+        put_u64(&mut bytes, 0xe100, 0xff11_0000_0001_8000); // pgd
+        put_u64(&mut bytes, 0xe108, user_va); // arg_start
+        put_u64(&mut bytes, 0xe110, user_va + 5); // arg_end
+        put_u64(&mut bytes, 0xe118, 1u64 << 56); // env_start (at/past 56-bit user ceiling)
+        put_u64(&mut bytes, 0xe120, (1u64 << 56) + 4); // env_end
+        isf.data["user_types"]["mm_struct"] = json!({"size": 40, "fields": {
+            "pgd": {"offset": 0, "type": {"kind": "pointer"}},
+            "arg_start": {"offset": 8, "type": {"kind": "base", "name": "u64"}},
+            "arg_end": {"offset": 16, "type": {"kind": "base", "name": "u64"}},
+            "env_start": {"offset": 24, "type": {"kind": "base", "name": "u64"}},
+            "env_end": {"offset": 32, "type": {"kind": "base", "name": "u64"}}
+        }});
+        isf.x86_la57.store(true, Ordering::Relaxed);
+
+        let image = crate::linux::tests::image(&bytes);
+        let linux = Linux {
+            vm: kernel_vm(&image, &isf, 0xa000),
+            isf: &isf,
+        };
+        let sys = linux.run(Plugin::Systeminfo, &Job::default()).unwrap();
+        assert!(
+            sys.rows
+                .iter()
+                .any(|row| row[0] == "VABits" && row[1] == "57"),
+            "{:?}",
+            sys.rows
+        );
+        assert_eq!(
+            linux.user_region(mm_va, "arg", &Job::default()).unwrap(),
+            b"la57\0"
+        );
+        assert!(linux.user_region(mm_va, "env", &Job::default()).is_err());
     }
 }

@@ -422,7 +422,7 @@ fn scan_kernel_rodata_around_banner(
                 continue;
             };
             let hdr_phys = read_start + u64::try_from(hdr_in_chunk)?;
-            if hdr_phys & 3 != 0 || !seen_offsets.insert(hdr_phys) {
+            if hdr_phys & 3 != 0 || seen_offsets.contains(&hdr_phys) {
                 continue;
             }
             let Some(namesz) = le_u32(&chunk, hdr_in_chunk) else {
@@ -443,9 +443,14 @@ fn scan_kernel_rodata_around_banner(
                 continue;
             };
             let Some(desc) = chunk.get(desc_start..desc_end) else {
+                // Note straddles this chunk boundary; do NOT mark seen so the overlap in
+                // the next chunk parses the complete descriptor.
                 continue;
             };
             if desc.iter().all(|b| *b == 0) {
+                continue;
+            }
+            if !seen_offsets.insert(hdr_phys) {
                 continue;
             }
             out.push(BuildIdEvidence {
@@ -737,6 +742,31 @@ mod tests {
         assert_eq!(
             extract_from_elf_bytes(&elf).unwrap().as_deref(),
             Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn rodata_scan_finds_build_id_straddling_1mib_chunk_boundary() {
+        // Place banner at 0x1000 and an NT_GNU_BUILD_ID note starting 20 bytes before the
+        // 1 MiB chunk boundary (16-byte header inside chunk 0, 20-byte desc straddling into chunk 1).
+        let mut mem = vec![0u8; RODATA_CHUNK_BYTES + 0x4000];
+        let banner = b"Linux version 6.8.0-boundary (gcc) #1 SMP\0";
+        mem[0x1000..0x1000 + banner.len()].copy_from_slice(banner);
+
+        let raw_id: [u8; 20] = [
+            0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc,
+            0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        ];
+        let note = note_bytes(b"GNU\0", NT_GNU_BUILD_ID, &raw_id);
+        let boundary_hdr = RODATA_CHUNK_BYTES - 20;
+        assert_eq!(boundary_hdr & 3, 0);
+        mem[boundary_hdr..boundary_hdr + note.len()].copy_from_slice(&note);
+
+        let img = make_raw_image(&mem);
+        let report = extract_from_image(&img, &Job::default()).unwrap();
+        assert_eq!(
+            report.build_id.as_deref(),
+            Some(encode_hex(&raw_id).as_str())
         );
     }
 }

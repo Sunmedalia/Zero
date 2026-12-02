@@ -374,7 +374,7 @@ zero --offline symbols-generate --image sample.raw --elf vmlinux --converter nat
 - deb／ddeb 支持 XZ、gzip、Zstandard 数据成员。调试包下载上限 8 GiB，仅提取所需普通文件；不执行包脚本。首次生成需要 `git`、Go，或 CLI 使用 `--tool` 指定已有转换工具。
 - `--offline` 不发起网络请求，可复用本地成品，或使用已缓存的官方索引、软件包和工具生成。清理符号／构建缓存只清理 `.zero/rust` 内的副本，不删除本地符号库成品。
 - 生成必须使用对应构建的完整调试内核，普通内核、headers、System.map 或同版本源码不能替代 DWARF 类型信息。生成后仍需通过完整 banner 校验；能生成符号不代表所有新内核插件都兼容。
-- `--debuginfod` 按内核 GNU Build ID（从 VMCOREINFO `BUILD-ID=`、ELF `PT_NOTE` 及内核只读段提取并交叉校验，或由 `--build-id` 显式指定）通过 `GET /buildid/<hex>/debuginfo` 拉取多发行版精确调试符号并缓存于 `.zero/rust/symbols/build/debuginfod/<build_id>/`。仅在显式提供 `--debuginfod-url` 或配置 `DEBUGINFOD_URLS` 环境变量白名单时发起请求，严格执行 rustls HTTPS-only、大小上限、任务取消与 `--offline` 门控，并在入库前核验下载 ELF 的 `.note.gnu.build-id` 与镜像完整 `linux_banner`。
+- `--debuginfod` 按内核 GNU Build ID（从 VMCOREINFO `BUILD-ID=`、ELF `PT_NOTE` 及内核只读段提取并交叉校验，或由 `--build-id` 显式指定）通过 `GET /buildid/<hex>/debuginfo` 拉取多发行版精确调试符号并缓存于 `.zero/rust/symbols/build/debuginfod/<build_id>/`。仅在显式提供 `--debuginfod-url` 或配置 `DEBUGINFOD_URLS` 环境变量白名单时发起请求，严格执行 rustls HTTPS-only（拒绝回环/链路本地 IP 与 `%`/`\` 路径转义）、大小上限、任务取消与 `--offline` 门控，并在入库前核验下载 ELF 的 `.note.gnu.build-id` 与镜像完整 `linux_banner`；通过 MCP 调用 `zero_symbols_generate` 时，`debuginfod_urls` 仅允许官方 HTTPS debuginfod 白名单（自定义镜像请通过宿主 `DEBUGINFOD_URLS` 或 CLI `--debuginfod-url` 配置）。
 - `--converter native-dwarf` 为显式可选的试验性纯 Rust（`object` + `gimli`）DWARF → ISF 转换后端，与默认 `dwarf2json` 路径并存；默认仍使用 `dwarf2json` 与 `git`/`go` 工作流，在多发行版实机验收完成前不移除原有外部工具回退能力。
 
 ### 6.4 缓存

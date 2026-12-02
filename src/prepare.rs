@@ -369,6 +369,7 @@ fn generate_verified_backend(
                 .map(|s| s.trim_matches('"'))
         })
     };
+    let x86_5level_capable = machine != 183 && setting("CONFIG_X86_5LEVEL") == Some("y");
     let bits = if machine == 183 {
         ensure!(
             config.is_some(),
@@ -382,8 +383,6 @@ fn generate_verified_backend(
             "目前仅支持 ARM64 4 KiB、39／48-bit VA 配置"
         );
         bits
-    } else if setting("CONFIG_X86_5LEVEL") == Some("y") {
-        57
     } else {
         48
     };
@@ -450,6 +449,9 @@ fn generate_verified_backend(
     );
     zero_meta.insert("page_shift".into(), json!(12));
     zero_meta.insert("va_bits".into(), json!(bits));
+    if x86_5level_capable {
+        zero_meta.insert("x86_5level_capable".into(), json!(true));
+    }
     zero_meta.insert("symbol_sizes".into(), sizes);
     zero_meta.insert("elf_sha256".into(), json!(elf_sha256));
     if let Some(config_sha256) = config_sha256 {

@@ -13,11 +13,12 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use gimli::{
-    AttributeValue, DebugInfoOffset, DebuggingInformationEntry, Dwarf, DwarfSections, EndianSlice,
-    LittleEndian, SectionId, Unit, UnitOffset, constants,
+    AttributeValue, DebugInfoOffset, DebugTypeSignature, DebuggingInformationEntry, Dwarf,
+    DwarfSections, EndianSlice, LittleEndian, SectionId, Unit, UnitOffset, UnitType, constants,
 };
 use object::{
-    Architecture, CompressionFormat, Object, ObjectSection, ObjectSymbol, ReadCache, SymbolKind,
+    Architecture, CompressionFormat, Object, ObjectSection, ObjectSymbol, ReadCache, SectionKind,
+    SymbolKind,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -175,6 +176,7 @@ fn convert_object<'a, O: Object<'a>>(
 
     let mut units = Vec::new();
     let mut unit_offsets = Vec::new();
+    let mut type_sigs: HashMap<DebugTypeSignature, DieRef> = HashMap::new();
     let mut headers = dwarf.units();
     while let Some(header) = headers.next().context("读取 DWARF 编译单元头失败")? {
         if units.len().is_multiple_of(1024) {
@@ -182,8 +184,58 @@ fn convert_object<'a, O: Object<'a>>(
         }
         ensure!(units.len() < MAX_UNITS, "DWARF 编译单元数量超过上限");
         let unit = dwarf.unit(header).context("解析 DWARF 编译单元失败")?;
+        let unit_idx = units.len();
         if let Some(off) = unit.header.offset().to_debug_info_offset(&unit.header) {
-            unit_offsets.push((off.0, units.len()));
+            unit_offsets.push((off.0, unit_idx));
+        }
+        if let UnitType::Type {
+            type_signature,
+            type_offset,
+        }
+        | UnitType::SplitType {
+            type_signature,
+            type_offset,
+        } = unit.header.type_()
+        {
+            type_sigs.insert(
+                type_signature,
+                DieRef {
+                    unit: unit_idx,
+                    offset: type_offset,
+                },
+            );
+        }
+        units.push(unit);
+    }
+    let mut type_headers = dwarf.type_units();
+    while let Some(header) = type_headers
+        .next()
+        .context("读取 DWARF .debug_types 单元头失败")?
+    {
+        if units.len().is_multiple_of(1024) {
+            job.check()?;
+        }
+        ensure!(units.len() < MAX_UNITS, "DWARF 单元数量超过上限");
+        let unit = dwarf
+            .unit(header)
+            .context("解析 DWARF .debug_types 单元失败")?;
+        let unit_idx = units.len();
+        if let UnitType::Type {
+            type_signature,
+            type_offset,
+        }
+        | UnitType::SplitType {
+            type_signature,
+            type_offset,
+        } = unit.header.type_()
+        {
+            type_sigs.insert(
+                type_signature,
+                DieRef {
+                    unit: unit_idx,
+                    offset: type_offset,
+                },
+            );
         }
         units.push(unit);
     }
@@ -197,15 +249,18 @@ fn convert_object<'a, O: Object<'a>>(
         dwarf: &dwarf,
         units: &units,
         unit_offsets: &unit_offsets,
+        type_sigs: &type_sigs,
         job,
         pointer_size,
         anon_names: HashMap::new(),
-        in_progress: HashSet::new(),
+        in_progress: Vec::new(),
         base_types: Map::new(),
         user_types: Map::new(),
         enums: Vec::new(),
-        var_types: HashMap::new(),
-        var_conflicts: HashSet::new(),
+        ext_var_types: HashMap::new(),
+        ext_var_conflicts: HashSet::new(),
+        local_var_types: HashMap::new(),
+        local_var_conflicts: HashSet::new(),
         type_conflicts: Vec::new(),
     };
     converter.base_types.insert(
@@ -257,7 +312,8 @@ fn convert_object<'a, O: Object<'a>>(
     }
 
     job.report("原生 DWARF 后端：读取 ELF 符号表与 linux_banner");
-    let symbols = extract_elf_symbols(obj, &converter.var_types, &converter.var_conflicts, job)?;
+    let (var_types, var_conflicts) = converter.finalize_variables();
+    let symbols = extract_elf_symbols(obj, &var_types, &var_conflicts, job)?;
 
     ensure!(
         !converter.user_types.is_empty(),
@@ -331,15 +387,18 @@ struct DwarfConverter<'a> {
     dwarf: &'a Dwarf<SliceReader<'a>>,
     units: &'a [Unit<SliceReader<'a>, usize>],
     unit_offsets: &'a [(usize, usize)],
+    type_sigs: &'a HashMap<DebugTypeSignature, DieRef>,
     job: &'a Job,
     pointer_size: u64,
     anon_names: HashMap<DieRef, String>,
-    in_progress: HashSet<DieRef>,
+    in_progress: Vec<DieRef>,
     base_types: Map<String, Value>,
     user_types: Map<String, Value>,
     enums: Vec<CollectedEnum>,
-    var_types: HashMap<String, Value>,
-    var_conflicts: HashSet<String>,
+    ext_var_types: HashMap<String, Value>,
+    ext_var_conflicts: HashSet<String>,
+    local_var_types: HashMap<String, Value>,
+    local_var_conflicts: HashSet<String>,
     type_conflicts: Vec<String>,
 }
 
@@ -382,6 +441,11 @@ impl<'a> DwarfConverter<'a> {
                 offset,
             })),
             AttributeValue::DebugInfoRef(offset) => Ok(Some(self.resolve_debug_info_ref(offset)?)),
+            AttributeValue::DebugTypesRef(sig) => {
+                Ok(Some(*self.type_sigs.get(&sig).with_context(|| {
+                    format!("DWARF DW_FORM_ref_sig8 类型签名未找到: {:016x}", sig.0)
+                })?))
+            }
             _ => Ok(None),
         }
     }
@@ -549,11 +613,21 @@ impl<'a> DwarfConverter<'a> {
         unit_idx: usize,
         entry: &DebuggingInformationEntry<SliceReader<'a>, usize>,
     ) -> Result<()> {
+        if Self::attr_flag(entry, constants::DW_AT_declaration) {
+            return Ok(());
+        }
         let unit = self.units.at(unit_idx)?;
         let Some(name) = self.attr_string(unit, entry, constants::DW_AT_name)? else {
             return Ok(());
         };
-        if name.is_empty() || self.var_conflicts.contains(&name) {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let is_external = Self::attr_flag(entry, constants::DW_AT_external);
+        if is_external && self.ext_var_conflicts.contains(&name) {
+            return Ok(());
+        }
+        if !is_external && self.local_var_conflicts.contains(&name) {
             return Ok(());
         }
         let Some(ty_ref) = self.resolve_type_attr(unit_idx, entry)? else {
@@ -562,17 +636,40 @@ impl<'a> DwarfConverter<'a> {
         let Ok(desc) = self.descriptor(Some(ty_ref), 0) else {
             return Ok(());
         };
-        match self.var_types.get(&name) {
+        let (types, conflicts) = if is_external {
+            (&mut self.ext_var_types, &mut self.ext_var_conflicts)
+        } else {
+            (&mut self.local_var_types, &mut self.local_var_conflicts)
+        };
+        match types.get(&name) {
             Some(existing) if *existing != desc => {
-                self.var_types.remove(&name);
-                self.var_conflicts.insert(name);
+                types.remove(&name);
+                conflicts.insert(name);
             }
             Some(_) => {}
             None => {
-                self.var_types.insert(name, desc);
+                types.insert(name, desc);
             }
         }
         Ok(())
+    }
+
+    fn finalize_variables(&mut self) -> (HashMap<String, Value>, HashSet<String>) {
+        // External definitions (DW_AT_external=true) take precedence over file-local
+        // statics so a local static with the same name never causes a false type_conflict.
+        let mut types = std::mem::take(&mut self.ext_var_types);
+        let mut conflicts = std::mem::take(&mut self.ext_var_conflicts);
+        for (name, desc) in std::mem::take(&mut self.local_var_types) {
+            if !types.contains_key(&name) && !conflicts.contains(&name) {
+                types.insert(name, desc);
+            }
+        }
+        for name in std::mem::take(&mut self.local_var_conflicts) {
+            if !types.contains_key(&name) {
+                conflicts.insert(name);
+            }
+        }
+        (types, conflicts)
     }
 
     fn peel_to_complete_aggregate(
@@ -773,15 +870,37 @@ impl<'a> DwarfConverter<'a> {
                 let count = if let Some(count) = Self::attr_u64(child_entry, constants::DW_AT_count)
                 {
                     count
-                } else if let Some(upper) =
-                    Self::attr_u64(child_entry, constants::DW_AT_upper_bound)
+                } else if let Some(upper_val) = child_entry.attr_value(constants::DW_AT_upper_bound)
                 {
                     let lower =
                         Self::attr_u64(child_entry, constants::DW_AT_lower_bound).unwrap_or(0);
-                    upper
-                        .checked_sub(lower)
-                        .and_then(|d| d.checked_add(1))
-                        .context("DWARF 数组维度溢出")?
+                    match upper_val {
+                        AttributeValue::Sdata(s) => {
+                            let span = i128::from(s) - i128::from(lower) + 1;
+                            ensure!(span >= 0, "DWARF 数组上界小于下界");
+                            u64::try_from(span).context("DWARF 数组维度溢出")?
+                        }
+                        other => {
+                            if let Some(u) = other.udata_value() {
+                                // GCC encodes zero-length C arrays `T[0]` with DW_AT_upper_bound = -1
+                                // as unsigned u64::MAX or u32::MAX (never treat Data1(0xff) / Data2(0xffff)
+                                // as -1 since those represent valid 256 / 65536 element arrays).
+                                if lower == 0 && (u == u64::MAX || u == u64::from(u32::MAX)) {
+                                    0
+                                } else {
+                                    u.checked_sub(lower)
+                                        .and_then(|d| d.checked_add(1))
+                                        .context("DWARF 数组维度溢出")?
+                                }
+                            } else if let Some(s) = other.sdata_value() {
+                                let span = i128::from(s) - i128::from(lower) + 1;
+                                ensure!(span >= 0, "DWARF 数组上界小于下界");
+                                u64::try_from(span).context("DWARF 数组维度溢出")?
+                            } else {
+                                0
+                            }
+                        }
+                    }
                 } else {
                     0
                 };
@@ -809,10 +928,14 @@ impl<'a> DwarfConverter<'a> {
         if let Some(cached) = self.anon_names.get(&die_ref) {
             return Ok(cached.clone());
         }
-        ensure!(
-            self.in_progress.insert(die_ref),
-            "DWARF 匿名结构存在循环引用"
-        );
+        // Self-referential anonymous structs (e.g. `struct { struct ... *next; }`) use a
+        // relative back-edge marker while hashing so content naming terminates deterministically;
+        // once cached in `anon_names`, the real `aggregate_fields` emission resolves to the final name.
+        if let Some(pos) = self.in_progress.iter().rposition(|d| *d == die_ref) {
+            let rel_depth = self.in_progress.len() - 1 - pos;
+            return Ok(format!("<anon_cycle_{rel_depth}>"));
+        }
+        self.in_progress.push(die_ref);
         let result = (|| -> Result<String> {
             let kind = if entry.tag() == constants::DW_TAG_union_type {
                 "union"
@@ -824,10 +947,106 @@ impl<'a> DwarfConverter<'a> {
             let canonical = json!({"kind": kind, "size": size, "fields": fields});
             Ok(hashed_anon(&canonical))
         })();
-        self.in_progress.remove(&die_ref);
+        self.in_progress.pop();
         let name = result?;
         self.anon_names.insert(die_ref, name.clone());
         Ok(name)
+    }
+
+    fn ensure_int_base_type(&mut self, size: u64, signed: bool) -> String {
+        if let Some((name, _)) = self.base_types.iter().find(|(_, b)| {
+            b["kind"] == "int" && b["size"].as_u64() == Some(size) && b["signed"] == signed
+        }) {
+            return name.clone();
+        }
+        let name = match (size, signed) {
+            (1, false) => "unsigned char",
+            (1, true) => "signed char",
+            (2, false) => "short unsigned int",
+            (2, true) => "short int",
+            (4, false) => "unsigned int",
+            (4, true) => "int",
+            (8, false) => "long unsigned int",
+            (8, true) => "long int",
+            _ => "unsigned int",
+        }
+        .to_owned();
+        self.base_types.insert(
+            name.clone(),
+            json!({"size": size, "signed": signed, "kind": "int", "endian": "little"}),
+        );
+        name
+    }
+
+    fn align_bitfield(
+        &mut self,
+        total_bits: u64,
+        width: u64,
+        ty: Value,
+        ty_ref: Option<DieRef>,
+        struct_size: Option<u64>,
+    ) -> (u64, u64, Value) {
+        let storage_bytes = ty_ref.and_then(|r| self.type_byte_size(r).ok().flatten());
+        if let Some(sb) = storage_bytes
+            && matches!(sb, 1 | 2 | 4 | 8)
+        {
+            let storage_bits = sb * 8;
+            let unit_byte = (total_bits / storage_bits) * sb;
+            let unit_bit = total_bits % storage_bits;
+            let fits_storage = unit_bit
+                .checked_add(width)
+                .is_some_and(|e| e <= storage_bits);
+            let fits_struct =
+                struct_size.is_none_or(|sz| unit_byte.checked_add(sb).is_some_and(|e| e <= sz));
+            if fits_storage && fits_struct {
+                return (unit_byte, unit_bit, ty);
+            }
+            let byte_off = total_bits / 8;
+            let rem_bit = total_bits % 8;
+            if rem_bit
+                .checked_add(width)
+                .is_some_and(|e| e <= storage_bits)
+                && struct_size.is_none_or(|sz| byte_off.checked_add(sb).is_some_and(|e| e <= sz))
+            {
+                return (byte_off, rem_bit, ty);
+            }
+            let signed = ty_ref
+                .and_then(|r| self.base_type_signed(r).ok().flatten())
+                .unwrap_or(false);
+            for w in [1u64, 2, 4, 8] {
+                if rem_bit.checked_add(width).is_some_and(|e| e <= w * 8)
+                    && struct_size.is_none_or(|sz| byte_off.checked_add(w).is_some_and(|e| e <= sz))
+                {
+                    let base_name = self.ensure_int_base_type(w, signed);
+                    return (
+                        byte_off,
+                        rem_bit,
+                        json!({"kind": "base", "name": base_name}),
+                    );
+                }
+            }
+            return (byte_off, rem_bit, ty);
+        }
+        (total_bits / 8, total_bits % 8, ty)
+    }
+
+    fn attr_non_negative_u64(
+        entry: &DebuggingInformationEntry<SliceReader<'a>, usize>,
+        attr: constants::DwAt,
+        label: &str,
+    ) -> Result<Option<u64>> {
+        let Some(value) = entry.attr_value(attr) else {
+            return Ok(None);
+        };
+        if let Some(u) = value.udata_value() {
+            return Ok(Some(u));
+        }
+        if let Some(s) = value.sdata_value() {
+            return Ok(Some(
+                u64::try_from(s).with_context(|| format!("{label} 不能为负数: {s}"))?,
+            ));
+        }
+        bail!("{label} 属性不是有效整数")
     }
 
     fn aggregate_fields(&mut self, die_ref: DieRef, depth: usize) -> Result<Map<String, Value>> {
@@ -836,6 +1055,7 @@ impl<'a> DwarfConverter<'a> {
         let unit = self.units.at(die_ref.unit)?;
         let root_entry = unit.entry(die_ref.offset).context("读取结构 DIE 失败")?;
         let is_union = root_entry.tag() == constants::DW_TAG_union_type;
+        let struct_size = Self::attr_u64(&root_entry, constants::DW_AT_byte_size);
         let mut members = Vec::new();
         let mut tree = unit
             .entries_tree(Some(die_ref.offset))
@@ -862,13 +1082,22 @@ impl<'a> DwarfConverter<'a> {
                 Self::member_byte_offset(&entry, unit.encoding())?.unwrap_or(0)
             };
 
-            let bit_size = Self::attr_u64(&entry, constants::DW_AT_bit_size);
-            let data_bit_offset = Self::attr_u64(&entry, constants::DW_AT_data_bit_offset);
-            let legacy_bit_offset = Self::attr_u64(&entry, constants::DW_AT_bit_offset);
+            let bit_size =
+                Self::attr_non_negative_u64(&entry, constants::DW_AT_bit_size, "DW_AT_bit_size")?;
+            let data_bit_offset = Self::attr_non_negative_u64(
+                &entry,
+                constants::DW_AT_data_bit_offset,
+                "DW_AT_data_bit_offset",
+            )?;
+            let legacy_bit_offset = Self::attr_non_negative_u64(
+                &entry,
+                constants::DW_AT_bit_offset,
+                "DW_AT_bit_offset",
+            )?;
 
             let mut field = if let Some(width) = bit_size {
-                let (offset, bit_pos) = if let Some(dbo) = data_bit_offset {
-                    (dbo / 8, dbo % 8)
+                let total_bits = if let Some(dbo) = data_bit_offset {
+                    dbo
                 } else if let Some(lbo) = legacy_bit_offset {
                     // DWARF v2/v3: bit_offset counts from MSB of storage unit on little-endian.
                     let storage_bytes = Self::attr_u64(&entry, constants::DW_AT_byte_size)
@@ -881,21 +1110,24 @@ impl<'a> DwarfConverter<'a> {
                         .checked_sub(lbo)
                         .and_then(|v| v.checked_sub(width))
                         .context("DWARF 位域偏移越界")?;
-                    let total_bits = byte_offset
+                    byte_offset
                         .checked_mul(8)
                         .and_then(|b| b.checked_add(from_lsb))
-                        .context("DWARF 位偏移溢出")?;
-                    (total_bits / 8, total_bits % 8)
+                        .context("DWARF 位偏移溢出")?
                 } else {
-                    (byte_offset, 0)
+                    byte_offset
+                        .checked_mul(8)
+                        .context("DWARF 位域字节偏移溢出")?
                 };
+                let (offset, bit_pos, bf_ty) =
+                    self.align_bitfield(total_bits, width, ty, ty_ref, struct_size);
                 json!({
                     "offset": offset,
                     "type": {
                         "kind": "bitfield",
                         "bit_length": width,
                         "bit_position": bit_pos,
-                        "type": ty,
+                        "type": bf_ty,
                     }
                 })
             } else {
@@ -933,15 +1165,38 @@ impl<'a> DwarfConverter<'a> {
         }
         if let Some(expr) = value.exprloc_value() {
             let mut ops = expr.operations(encoding);
-            if let Ok(Some(op)) = ops.next() {
-                match op {
-                    gimli::Operation::PlusConstant { value } => return Ok(Some(value)),
-                    gimli::Operation::UnsignedConstant { value } => return Ok(Some(value)),
+            let first = ops
+                .next()
+                .context("解析 DW_AT_data_member_location DWARF 表达式失败")?;
+            let second = ops
+                .next()
+                .context("解析 DW_AT_data_member_location DWARF 表达式失败")?;
+            let third = ops
+                .next()
+                .context("解析 DW_AT_data_member_location DWARF 表达式失败")?;
+            if third.is_none() {
+                match (first, second) {
+                    (Some(gimli::Operation::PlusConstant { value }), None)
+                    | (Some(gimli::Operation::UnsignedConstant { value }), None)
+                    | (
+                        Some(gimli::Operation::UnsignedConstant { value }),
+                        Some(gimli::Operation::Plus),
+                    ) => return Ok(Some(value)),
+                    (Some(gimli::Operation::SignedConstant { value }), None)
+                    | (
+                        Some(gimli::Operation::SignedConstant { value }),
+                        Some(gimli::Operation::Plus),
+                    ) => {
+                        return Ok(Some(
+                            u64::try_from(value).context("DWARF 成员偏移表达式结果为负数")?,
+                        ));
+                    }
                     _ => {}
                 }
             }
+            bail!("未支持的 DW_AT_data_member_location DWARF 表达式，拒绝按偏移 0 猜测");
         }
-        Ok(None)
+        bail!("未支持的 DW_AT_data_member_location 属性形式");
     }
 
     fn enum_byte_size(&self, die_ref: DieRef) -> Result<Option<u64>> {
@@ -1037,22 +1292,29 @@ impl<'a> DwarfConverter<'a> {
 
 fn read_linux_banner<'a, O: Object<'a>>(obj: &'a O, address: u64) -> Result<Option<Vec<u8>>> {
     for section in obj.sections() {
+        if matches!(
+            section.kind(),
+            SectionKind::UninitializedData | SectionKind::UninitializedTls | SectionKind::Metadata
+        ) {
+            continue;
+        }
         let start = section.address();
         let size = section.size();
         let Some(end) = start.checked_add(size) else {
             continue;
         };
-        if address < start || address >= end {
+        if size == 0 || address < start || address >= end {
             continue;
         }
-        let data = section
-            .data()
-            .context("读取 linux_banner 所在 ELF 节失败")?;
-        let offset = usize::try_from(address - start)?;
-        let Some(tail) = data.get(offset..) else {
+        // Bounded read via `data_range` (at most 64 KiB) rather than loading an entire
+        // multi-megabyte `.rodata` section into memory.
+        let read_len = (end - address).min(65536);
+        let Some(capped) = section
+            .data_range(address, read_len)
+            .context("读取 linux_banner 所在 ELF 节范围失败")?
+        else {
             continue;
         };
-        let capped = tail.get(..tail.len().min(65536)).unwrap_or(tail);
         if !capped.starts_with(b"Linux version ") {
             continue;
         }
@@ -2053,12 +2315,14 @@ mod tests {
 
         let img_path = dir.path().join("mem.raw");
         std::fs::write(&img_path, &mem).unwrap();
+        let cfg_path = dir.path().join("config-6.8.0");
+        std::fs::write(&cfg_path, "CONFIG_X86_5LEVEL=y\n").unwrap();
         let cache = dir.path().join("cache");
         let image = Image::open(&img_path, &cache, &Job::default()).unwrap();
 
         let out_path = crate::prepare::generate_with_converter(
             &elf_path,
-            None,
+            Some(&cfg_path),
             None,
             IsfConverter::NativeDwarf,
             &image,
@@ -2075,6 +2339,9 @@ mod tests {
             sidecar["metadata"]["zero"]["build_id"],
             "aabbccddeeff00112233445566778899aabbccdd"
         );
+        // CONFIG_X86_5LEVEL=y records x86_5level_capable=true without forcing va_bits=57.
+        assert_eq!(sidecar["metadata"]["zero"]["va_bits"], 48);
+        assert_eq!(sidecar["metadata"]["zero"]["x86_5level_capable"], true);
 
         let mut decoded = Vec::new();
         xz2::read::XzDecoder::new(File::open(&out_path).unwrap())
@@ -2085,8 +2352,527 @@ mod tests {
             isf.data["metadata"]["zero"]["build_id"],
             "aabbccddeeff00112233445566778899aabbccdd"
         );
+        assert_eq!(isf.data["metadata"]["zero"]["va_bits"], 48);
+        assert_eq!(isf.data["metadata"]["zero"]["x86_5level_capable"], true);
         isf.locations = vec![0x9000];
         let root = crate::linux::discover(&image, &isf, &Job::default()).unwrap();
         assert_eq!(root, 0xa000);
+        assert!(!isf.x86_la57.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    fn wrap_dwarf_in_elf(
+        dwarf: &mut WDwarf,
+        extra_sections: Vec<(&'static str, Vec<u8>)>,
+        symbols: &[(&str, u64)],
+    ) -> Vec<u8> {
+        let mut sections = WSections::new(EndianVec::new(LittleEndian));
+        dwarf.write(&mut sections).unwrap();
+        let mut blobs: Vec<(&'static str, Vec<u8>)> = Vec::new();
+        let _: std::result::Result<(), ()> = sections.for_each(|id, data| {
+            let raw = data.slice();
+            if !raw.is_empty() {
+                blobs.push((id.name(), raw.to_vec()));
+            }
+            Ok(())
+        });
+        blobs.extend(extra_sections);
+
+        let mut out = Vec::new();
+        let mut writer = ElfWriter::new(Endianness::Little, true, &mut out);
+        writer.reserve_file_header();
+        writer.reserve_null_section_index();
+        let rodata_name = writer.add_section_name(b".rodata");
+        let rodata_idx = writer.reserve_section_index();
+        let mut sec_meta = Vec::new();
+        for &(name, _) in &blobs {
+            sec_meta.push((
+                writer.add_section_name(name.as_bytes()),
+                writer.reserve_section_index(),
+            ));
+        }
+        writer.reserve_symtab_section_index();
+        writer.reserve_strtab_section_index();
+        writer.reserve_shstrtab_section_index();
+
+        writer.reserve_null_symbol_index();
+        let mut all_syms: Vec<(&str, u64)> = vec![("linux_banner", BANNER_VA)];
+        all_syms.extend_from_slice(symbols);
+        let sym_ids: Vec<_> = all_syms
+            .iter()
+            .map(|(name, _)| {
+                let nid = writer.add_string(name.as_bytes());
+                writer.reserve_symbol_index(Some(rodata_idx));
+                nid
+            })
+            .collect();
+
+        let rodata_off = writer.reserve(BANNER.len(), 8);
+        let blob_offs: Vec<_> = blobs
+            .iter()
+            .map(|(_, b)| writer.reserve(b.len(), 8))
+            .collect();
+        writer.reserve_symtab();
+        writer.reserve_strtab();
+        writer.reserve_shstrtab();
+        writer.reserve_section_headers();
+
+        writer
+            .write_file_header(&ElfFileHeader {
+                os_abi: elf::ELFOSABI_NONE,
+                abi_version: 0,
+                e_type: elf::ET_EXEC,
+                e_machine: elf::EM_X86_64,
+                e_entry: 0,
+                e_flags: 0,
+            })
+            .unwrap();
+        writer.write_align(8);
+        writer.write(BANNER);
+        for (_, b) in &blobs {
+            writer.write_align(8);
+            writer.write(b);
+        }
+        writer.write_null_symbol();
+        for ((_, addr), nid) in all_syms.iter().zip(sym_ids) {
+            writer.write_symbol(&ElfSym {
+                name: Some(nid),
+                section: Some(rodata_idx),
+                st_info: (elf::STB_GLOBAL << 4) | elf::STT_OBJECT,
+                st_other: 0,
+                st_shndx: 0,
+                st_value: *addr,
+                st_size: 8,
+            });
+        }
+        writer.write_strtab();
+        writer.write_shstrtab();
+
+        writer.write_null_section_header();
+        writer.write_section_header(&ElfSectionHeader {
+            name: Some(rodata_name),
+            sh_type: elf::SHT_PROGBITS,
+            sh_flags: u64::from(elf::SHF_ALLOC),
+            sh_addr: BANNER_VA,
+            sh_offset: rodata_off as u64,
+            sh_size: BANNER.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 8,
+            sh_entsize: 0,
+        });
+        for (((_, b), (sid, _)), off) in blobs.iter().zip(sec_meta).zip(blob_offs) {
+            writer.write_section_header(&ElfSectionHeader {
+                name: Some(sid),
+                sh_type: elf::SHT_PROGBITS,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: off as u64,
+                sh_size: b.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 8,
+                sh_entsize: 0,
+            });
+        }
+        writer.write_symtab_section_header(1);
+        writer.write_strtab_section_header();
+        writer.write_shstrtab_section_header();
+        out
+    }
+
+    #[test]
+    fn handles_extern_decl_zero_arrays_high_bitfields_self_anon_ref_sig8_and_bad_expr() {
+        let enc = gimli::Encoding {
+            format: gimli::Format::Dwarf32,
+            version: 5,
+            address_size: 8,
+        };
+        let mut dwarf = WDwarf::new();
+        let s = |d: &mut WDwarf, text: &str| WAttr::StringRef(d.strings.add(text.as_bytes()));
+        let n_int = s(&mut dwarf, "int");
+        let n_uint = s(&mut dwarf, "unsigned int");
+        let n_char = s(&mut dwarf, "char");
+        let n_ulong = s(&mut dwarf, "long unsigned int");
+        let n_edge = s(&mut dwarf, "edge_struct");
+        let n_z_sdata = s(&mut dwarf, "zero_sdata");
+        let n_z_u32 = s(&mut dwarf, "zero_u32");
+        let n_z_u64 = s(&mut dwarf, "zero_u64");
+        let n_buf256 = s(&mut dwarf, "buf256");
+        let n_bf_hi = s(&mut dwarf, "bf_hi");
+        let n_packed = s(&mut dwarf, "packed_orc");
+        let n_packed_f = s(&mut dwarf, "hi_bits");
+        let n_self_next = s(&mut dwarf, "next");
+        let n_self_holder = s(&mut dwarf, "self_holder");
+        let n_ref_sig = s(&mut dwarf, "sig_member");
+        let n_ext_sym = s(&mut dwarf, "ext_vs_decl");
+        let n_ext_sym2 = s(&mut dwarf, "ext_vs_decl");
+        let n_ext_sym3 = s(&mut dwarf, "ext_vs_decl");
+        let n_expr_member = s(&mut dwarf, "expr_off");
+
+        let cu_id = dwarf
+            .units
+            .add(WUnit::new(enc, gimli::write::LineProgram::none()));
+        {
+            let unit = dwarf.units.get_mut(cu_id);
+            let root = unit.root();
+
+            let ty_int = unit.add(root, constants::DW_TAG_base_type);
+            unit.get_mut(ty_int).set(constants::DW_AT_name, n_int);
+            unit.get_mut(ty_int)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(4));
+            unit.get_mut(ty_int).set(
+                constants::DW_AT_encoding,
+                WAttr::Encoding(constants::DW_ATE_signed),
+            );
+
+            let ty_uint = unit.add(root, constants::DW_TAG_base_type);
+            unit.get_mut(ty_uint).set(constants::DW_AT_name, n_uint);
+            unit.get_mut(ty_uint)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(4));
+            unit.get_mut(ty_uint).set(
+                constants::DW_AT_encoding,
+                WAttr::Encoding(constants::DW_ATE_unsigned),
+            );
+
+            let ty_char = unit.add(root, constants::DW_TAG_base_type);
+            unit.get_mut(ty_char).set(constants::DW_AT_name, n_char);
+            unit.get_mut(ty_char)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(1));
+            unit.get_mut(ty_char).set(
+                constants::DW_AT_encoding,
+                WAttr::Encoding(constants::DW_ATE_signed_char),
+            );
+
+            let ty_ulong = unit.add(root, constants::DW_TAG_base_type);
+            unit.get_mut(ty_ulong).set(constants::DW_AT_name, n_ulong);
+            unit.get_mut(ty_ulong)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(8));
+            unit.get_mut(ty_ulong).set(
+                constants::DW_AT_encoding,
+                WAttr::Encoding(constants::DW_ATE_unsigned),
+            );
+
+            // Zero-length arrays: Sdata(-1), Data4(u32::MAX), Data8(u64::MAX), plus valid char[256] (Data1(0xff))
+            let arr_sdata = unit.add(root, constants::DW_TAG_array_type);
+            unit.get_mut(arr_sdata)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_char));
+            let sr1 = unit.add(arr_sdata, constants::DW_TAG_subrange_type);
+            unit.get_mut(sr1)
+                .set(constants::DW_AT_upper_bound, WAttr::Sdata(-1));
+
+            let arr_u32 = unit.add(root, constants::DW_TAG_array_type);
+            unit.get_mut(arr_u32)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_char));
+            let sr2 = unit.add(arr_u32, constants::DW_TAG_subrange_type);
+            unit.get_mut(sr2)
+                .set(constants::DW_AT_upper_bound, WAttr::Data4(u32::MAX));
+
+            let arr_u64 = unit.add(root, constants::DW_TAG_array_type);
+            unit.get_mut(arr_u64)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_char));
+            let sr3 = unit.add(arr_u64, constants::DW_TAG_subrange_type);
+            unit.get_mut(sr3)
+                .set(constants::DW_AT_upper_bound, WAttr::Data8(u64::MAX));
+
+            let arr_256 = unit.add(root, constants::DW_TAG_array_type);
+            unit.get_mut(arr_256)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_char));
+            let sr4 = unit.add(arr_256, constants::DW_TAG_subrange_type);
+            unit.get_mut(sr4)
+                .set(constants::DW_AT_upper_bound, WAttr::Data1(0xff));
+
+            // 4-byte struct with high-byte bitfield (DW_AT_data_bit_offset=24, width=8, unsigned int)
+            // + valid DWARF expression member location (DW_OP_plus_uconst 260)
+            let st_edge = unit.add(root, constants::DW_TAG_structure_type);
+            unit.get_mut(st_edge).set(constants::DW_AT_name, n_edge);
+            unit.get_mut(st_edge)
+                .set(constants::DW_AT_byte_size, WAttr::Udata(268));
+            let m_bf = unit.add(st_edge, constants::DW_TAG_member);
+            unit.get_mut(m_bf).set(constants::DW_AT_name, n_bf_hi);
+            unit.get_mut(m_bf)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_uint));
+            unit.get_mut(m_bf)
+                .set(constants::DW_AT_bit_size, WAttr::Data1(8));
+            unit.get_mut(m_bf)
+                .set(constants::DW_AT_data_bit_offset, WAttr::Udata(24));
+            for (name, ty_arr, off) in [
+                (n_z_sdata, arr_sdata, 4u64),
+                (n_z_u32, arr_u32, 4),
+                (n_z_u64, arr_u64, 4),
+                (n_buf256, arr_256, 4),
+            ] {
+                let m = unit.add(st_edge, constants::DW_TAG_member);
+                unit.get_mut(m).set(constants::DW_AT_name, name);
+                unit.get_mut(m)
+                    .set(constants::DW_AT_type, WAttr::UnitRef(ty_arr));
+                unit.get_mut(m)
+                    .set(constants::DW_AT_data_member_location, WAttr::Udata(off));
+            }
+            let mut expr = gimli::write::Expression::new();
+            expr.op_plus_uconst(260);
+            let m_expr = unit.add(st_edge, constants::DW_TAG_member);
+            unit.get_mut(m_expr)
+                .set(constants::DW_AT_name, n_expr_member);
+            unit.get_mut(m_expr)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_int));
+            unit.get_mut(m_expr)
+                .set(constants::DW_AT_data_member_location, WAttr::Exprloc(expr));
+
+            // Member referencing a DWARF v4 .debug_types type unit via DW_FORM_ref_sig8
+            let m_sig = unit.add(st_edge, constants::DW_TAG_member);
+            unit.get_mut(m_sig).set(constants::DW_AT_name, n_ref_sig);
+            unit.get_mut(m_sig).set(
+                constants::DW_AT_type,
+                WAttr::DebugTypesRef(DebugTypeSignature(0x1122_3344_5566_7788)),
+            );
+            unit.get_mut(m_sig)
+                .set(constants::DW_AT_data_member_location, WAttr::Udata(264));
+
+            // 6-byte packed struct with 4-byte `unsigned int` bitfield at bit 40 (offset 5)
+            // Must shrink storage cleanly so Isf::layout never fails out-of-bounds!
+            let st_packed = unit.add(root, constants::DW_TAG_structure_type);
+            unit.get_mut(st_packed).set(constants::DW_AT_name, n_packed);
+            unit.get_mut(st_packed)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(6));
+            let m_pf = unit.add(st_packed, constants::DW_TAG_member);
+            unit.get_mut(m_pf).set(constants::DW_AT_name, n_packed_f);
+            unit.get_mut(m_pf)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_uint));
+            unit.get_mut(m_pf)
+                .set(constants::DW_AT_bit_size, WAttr::Data1(3));
+            unit.get_mut(m_pf)
+                .set(constants::DW_AT_data_bit_offset, WAttr::Udata(40));
+
+            // Self-referential anonymous struct: `struct { struct <self> *next; }`
+            let anon_self = unit.add(root, constants::DW_TAG_structure_type);
+            unit.get_mut(anon_self)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(8));
+            let ptr_self = unit.add(root, constants::DW_TAG_pointer_type);
+            unit.get_mut(ptr_self)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(8));
+            unit.get_mut(ptr_self)
+                .set(constants::DW_AT_type, WAttr::UnitRef(anon_self));
+            let m_next = unit.add(anon_self, constants::DW_TAG_member);
+            unit.get_mut(m_next).set(constants::DW_AT_name, n_self_next);
+            unit.get_mut(m_next)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ptr_self));
+            unit.get_mut(m_next)
+                .set(constants::DW_AT_data_member_location, WAttr::Udata(0));
+            let st_holder = unit.add(root, constants::DW_TAG_structure_type);
+            unit.get_mut(st_holder)
+                .set(constants::DW_AT_name, n_self_holder);
+            unit.get_mut(st_holder)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(8));
+            let m_anon = unit.add(st_holder, constants::DW_TAG_member);
+            unit.get_mut(m_anon)
+                .set(constants::DW_AT_type, WAttr::UnitRef(anon_self));
+            unit.get_mut(m_anon)
+                .set(constants::DW_AT_data_member_location, WAttr::Udata(0));
+
+            // Global variable precedence:
+            // 1) extern declaration (DW_AT_declaration=true) with conflicting type -> ignored
+            let v_decl = unit.add(root, constants::DW_TAG_variable);
+            unit.get_mut(v_decl).set(constants::DW_AT_name, n_ext_sym);
+            unit.get_mut(v_decl)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_ulong));
+            unit.get_mut(v_decl)
+                .set(constants::DW_AT_declaration, WAttr::Flag(true));
+            // 2) file-local static (no DW_AT_external) with conflicting type -> overridden by external
+            let v_local = unit.add(root, constants::DW_TAG_variable);
+            unit.get_mut(v_local).set(constants::DW_AT_name, n_ext_sym2);
+            unit.get_mut(v_local)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_ulong));
+            // 3) real external definition (DW_AT_external=true) -> wins cleanly without type_conflict!
+            let v_ext = unit.add(root, constants::DW_TAG_variable);
+            unit.get_mut(v_ext).set(constants::DW_AT_name, n_ext_sym3);
+            unit.get_mut(v_ext)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ty_int));
+            unit.get_mut(v_ext)
+                .set(constants::DW_AT_external, WAttr::Flag(true));
+        }
+
+        // Hand-craft a minimal DWARF v4 `.debug_types` type unit for signature 0x1122334455667788
+        // containing a base type `sig_u32` (4-byte unsigned int) at unit offset 23 (header size).
+        // Header (23 bytes): unit_length(4), version=4(2), abbrev_off=0(4), addr_size=8(1),
+        // type_signature(8), type_offset(4). Body: abbrev 1 = DW_TAG_type_unit (children=yes),
+        // child abbrev 2 = DW_TAG_base_type (name="sig_u32", byte_size=4, encoding=unsigned).
+        let mut debug_types = Vec::new();
+        let mut body = Vec::new();
+        body.push(1); // DW_TAG_type_unit
+        let type_die_offset = 23u32 + body.len() as u32;
+        body.push(2); // DW_TAG_base_type
+        body.extend_from_slice(b"sig_u32\0");
+        body.push(4); // byte_size
+        body.push(constants::DW_ATE_unsigned.0);
+        body.push(0); // end of type_unit children
+        // Put our custom abbrev at end of .debug_abbrev? Simpler: write a fresh ELF with
+        // standalone .debug_types sharing abbrev offset? Wait — let's encode a DWARF v5 DW_UT_type
+        // right inside .debug_info OR use abbrev table after dwarf.write!
+        // Let's write dwarf first so we know exact .debug_abbrev length and point our type unit at it!
+        let mut sections = WSections::new(EndianVec::new(LittleEndian));
+        dwarf.write(&mut sections).unwrap();
+        let mut abbrev_bytes = sections.debug_abbrev.slice().to_vec();
+        let tu_abbrev_off = abbrev_bytes.len() as u32;
+        // Abbrev 1: DW_TAG_type_unit (0x41), DW_CHILDREN_yes (1), no attrs
+        abbrev_bytes.extend_from_slice(&[1, 0x41, 1, 0, 0]);
+        // Abbrev 2: DW_TAG_base_type (0x24), DW_CHILDREN_no (0),
+        // DW_AT_name (0x03) DW_FORM_string (0x08),
+        // DW_AT_byte_size (0x0b) DW_FORM_data1 (0x0b),
+        // DW_AT_encoding (0x3e) DW_FORM_data1 (0x0b)
+        abbrev_bytes.extend_from_slice(&[2, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, 0]);
+
+        let unit_len = (23 - 4) as u32 + body.len() as u32;
+        debug_types.extend_from_slice(&unit_len.to_le_bytes());
+        debug_types.extend_from_slice(&4u16.to_le_bytes()); // DWARF v4 .debug_types
+        debug_types.extend_from_slice(&tu_abbrev_off.to_le_bytes());
+        debug_types.push(8); // address_size
+        debug_types.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        debug_types.extend_from_slice(&type_die_offset.to_le_bytes());
+        debug_types.extend_from_slice(&body);
+
+        // Assemble ELF manually with patched .debug_abbrev and .debug_types
+        let extra = vec![(".debug_types", debug_types)];
+        let mut dwarf_blobs: Vec<(&'static str, Vec<u8>)> = Vec::new();
+        let _: std::result::Result<(), ()> = sections.for_each(|id, data| {
+            let raw = if id == SectionId::DebugAbbrev {
+                abbrev_bytes.as_slice()
+            } else {
+                data.slice()
+            };
+            if !raw.is_empty() {
+                dwarf_blobs.push((id.name(), raw.to_vec()));
+            }
+            Ok(())
+        });
+        dwarf_blobs.extend(extra);
+        let mut dummy_dwarf = WDwarf::new();
+        let elf = wrap_dwarf_in_elf(
+            &mut dummy_dwarf,
+            dwarf_blobs,
+            &[("ext_vs_decl", CONFLICT_VA)],
+        );
+
+        let raw_isf = convert_elf_bytes(&elf, "edge.debug", &Job::default()).unwrap();
+        let raw_bytes = serde_json::to_vec(&raw_isf).unwrap();
+        let isf = Isf::parse(&raw_bytes, "edge-test".into()).unwrap();
+
+        // 1) extern declaration & local static did NOT poison external definition
+        assert_eq!(
+            raw_isf["symbols"]["ext_vs_decl"]["type"],
+            json!({"kind": "base", "name": "int"})
+        );
+        assert!(
+            raw_isf["symbols"]["ext_vs_decl"]
+                .get("type_conflict")
+                .is_none()
+        );
+
+        // 2) Zero-length arrays [0] -> count 0; char[256] -> count 256
+        for field in ["zero_sdata", "zero_u32", "zero_u64"] {
+            assert_eq!(
+                raw_isf["user_types"]["edge_struct"]["fields"][field]["type"]["count"], 0,
+                "{field}"
+            );
+            assert_eq!(isf.size("edge_struct", field).unwrap(), 0);
+        }
+        assert_eq!(isf.size("edge_struct", "buf256").unwrap(), 256);
+
+        // 3) High-byte bitfield aligned into 4-byte storage unit (offset 0, bit_pos 24) &
+        //    6-byte packed struct trailing bitfield both pass Isf::layout cleanly!
+        let bf_hi = isf.layout("edge_struct", "bf_hi").unwrap();
+        assert_eq!(bf_hi.offset, 0);
+        assert_eq!(bf_hi.bits, Some((Some(24), Some(8))));
+        let packed_bf = isf.layout("packed_orc", "hi_bits").unwrap();
+        assert_eq!(packed_bf.offset, 5);
+        assert_eq!(packed_bf.bits, Some((Some(0), Some(3))));
+
+        // 4) Constant DW_OP_plus_uconst member expression & DW_FORM_ref_sig8 resolved
+        assert_eq!(isf.offset("edge_struct", "expr_off").unwrap(), 260);
+        assert_eq!(
+            raw_isf["user_types"]["edge_struct"]["fields"]["sig_member"]["type"],
+            json!({"kind": "base", "name": "sig_u32"})
+        );
+
+        // 5) Self-referential anonymous struct succeeded with self-consistent pointer target
+        let anon_name =
+            raw_isf["user_types"]["self_holder"]["fields"]["unnamed_field_0"]["type"]["name"]
+                .as_str()
+                .unwrap();
+        assert!(anon_name.starts_with("unnamed_"), "{anon_name}");
+        assert_eq!(
+            raw_isf["user_types"][anon_name]["fields"]["next"]["type"]["subtype"]["name"],
+            anon_name
+        );
+
+        // 6) Unrecognized DW_AT_data_member_location expression MUST error (not silently 0)
+        let mut bad_expr_dwarf = WDwarf::new();
+        let n_bad = s(&mut bad_expr_dwarf, "bad_expr_struct");
+        let n_f = s(&mut bad_expr_dwarf, "f");
+        let n_i = s(&mut bad_expr_dwarf, "int");
+        let cu_b = bad_expr_dwarf
+            .units
+            .add(WUnit::new(enc, gimli::write::LineProgram::none()));
+        {
+            let unit = bad_expr_dwarf.units.get_mut(cu_b);
+            let root = unit.root();
+            let ti = unit.add(root, constants::DW_TAG_base_type);
+            unit.get_mut(ti).set(constants::DW_AT_name, n_i);
+            unit.get_mut(ti)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(4));
+            let st = unit.add(root, constants::DW_TAG_structure_type);
+            unit.get_mut(st).set(constants::DW_AT_name, n_bad);
+            unit.get_mut(st)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(8));
+            let mut bad_expr = gimli::write::Expression::new();
+            bad_expr.op_breg(gimli::Register(0), 4);
+            let m = unit.add(st, constants::DW_TAG_member);
+            unit.get_mut(m).set(constants::DW_AT_name, n_f);
+            unit.get_mut(m)
+                .set(constants::DW_AT_type, WAttr::UnitRef(ti));
+            unit.get_mut(m).set(
+                constants::DW_AT_data_member_location,
+                WAttr::Exprloc(bad_expr),
+            );
+        }
+        let bad_elf = wrap_dwarf_in_elf(&mut bad_expr_dwarf, Vec::new(), &[]);
+        let err = convert_elf_bytes(&bad_elf, "bad_expr.debug", &Job::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("DW_AT_data_member_location"),
+            "{err:#}"
+        );
+
+        // 7) Negative DW_AT_bit_offset MUST error (not silently 0)
+        let mut bad_bf_dwarf = WDwarf::new();
+        let n_bad2 = s(&mut bad_bf_dwarf, "bad_bf_struct");
+        let n_f2 = s(&mut bad_bf_dwarf, "bf");
+        let n_u2 = s(&mut bad_bf_dwarf, "unsigned int");
+        let cu_bf = bad_bf_dwarf
+            .units
+            .add(WUnit::new(enc, gimli::write::LineProgram::none()));
+        {
+            let unit = bad_bf_dwarf.units.get_mut(cu_bf);
+            let root = unit.root();
+            let tu = unit.add(root, constants::DW_TAG_base_type);
+            unit.get_mut(tu).set(constants::DW_AT_name, n_u2);
+            unit.get_mut(tu)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(4));
+            let st = unit.add(root, constants::DW_TAG_structure_type);
+            unit.get_mut(st).set(constants::DW_AT_name, n_bad2);
+            unit.get_mut(st)
+                .set(constants::DW_AT_byte_size, WAttr::Data1(4));
+            let m = unit.add(st, constants::DW_TAG_member);
+            unit.get_mut(m).set(constants::DW_AT_name, n_f2);
+            unit.get_mut(m)
+                .set(constants::DW_AT_type, WAttr::UnitRef(tu));
+            unit.get_mut(m)
+                .set(constants::DW_AT_data_member_location, WAttr::Udata(0));
+            unit.get_mut(m)
+                .set(constants::DW_AT_bit_size, WAttr::Data1(4));
+            unit.get_mut(m)
+                .set(constants::DW_AT_bit_offset, WAttr::Sdata(-4));
+        }
+        let bad_bf_elf = wrap_dwarf_in_elf(&mut bad_bf_dwarf, Vec::new(), &[]);
+        let err = convert_elf_bytes(&bad_bf_elf, "bad_bf.debug", &Job::default()).unwrap_err();
+        assert!(err.to_string().contains("DW_AT_bit_offset"), "{err:#}");
     }
 }

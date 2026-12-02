@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
     fs::{self, File},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -52,6 +53,76 @@ pub fn validate_server_url(raw: &str) -> Result<String> {
     validate_server_url_inner(raw, true)
 }
 
+/// Whether `raw` is a valid HTTPS URL matching one of `OFFICIAL_SERVERS` (case-insensitive origin).
+pub fn is_official_server(raw: &str) -> bool {
+    let Ok(normalized) = validate_server_url(raw) else {
+        return false;
+    };
+    let lower = normalized.to_ascii_lowercase();
+    OFFICIAL_SERVERS.contains(&lower.as_str())
+}
+
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let [first_seg, ..] = ip.segments();
+    let is_link_local = (first_seg & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_link_local
+}
+
+fn extract_host(authority: &str) -> Result<&str> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .with_context(|| format!("debuginfod IPv6 主机格式无效: {authority}"))?;
+        ensure!(
+            host.parse::<Ipv6Addr>().is_ok(),
+            "debuginfod IPv6 地址无效: {authority}"
+        );
+        if !tail.is_empty() {
+            let port_str = tail
+                .strip_prefix(':')
+                .with_context(|| format!("debuginfod 端口格式无效: {authority}"))?;
+            let port = port_str
+                .parse::<u16>()
+                .with_context(|| format!("debuginfod 端口无效: {authority}"))?;
+            ensure!(port != 0, "debuginfod 端口不能为 0: {authority}");
+        }
+        return Ok(host);
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            ensure!(
+                !port_str.contains(':'),
+                "debuginfod 主机名包含多个冒号: {authority}"
+            );
+            let port = port_str
+                .parse::<u16>()
+                .with_context(|| format!("debuginfod 端口无效: {authority}"))?;
+            ensure!(port != 0, "debuginfod 端口不能为 0: {authority}");
+            h
+        }
+        None => authority,
+    };
+    ensure!(
+        !host.is_empty()
+            && !host.starts_with(['.', '-'])
+            && !host.ends_with(['.', '-'])
+            && !host.contains(".."),
+        "debuginfod 服务器主机名无效: {authority}"
+    );
+    Ok(host)
+}
+
 fn validate_server_url_inner(raw: &str, https_only: bool) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "debuginfod 服务器 URL 不能为空");
@@ -81,11 +152,36 @@ fn validate_server_url_inner(raw: &str, https_only: bool) -> Result<String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
     ensure!(valid_authority, "debuginfod 服务器主机名无效: {authority}");
-    if !path.is_empty() {
-        for segment in path.split('/') {
+    let host = extract_host(authority)?;
+    if https_only {
+        let lower_host = host.to_ascii_lowercase();
+        ensure!(
+            lower_host != "localhost" && !lower_host.ends_with(".localhost"),
+            "debuginfod 生产 URL 不允许指向回环主机: {trimmed}"
+        );
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            let forbidden = match ip {
+                IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+                IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+            };
             ensure!(
-                segment != ".." && segment != ".",
-                "debuginfod 服务器 URL 不允许包含相对路径段: {trimmed}"
+                !forbidden,
+                "debuginfod 生产 URL 不允许指向回环、未指定或链路本地 IP: {trimmed}"
+            );
+        }
+    }
+    if !path.is_empty() {
+        let valid_path = path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+        ensure!(
+            valid_path,
+            "debuginfod 服务器路径包含不允许的字符（禁止 %、\\ 等编码或转义字符）: {trimmed}"
+        );
+        for segment in path.trim_end_matches('/').split('/') {
+            ensure!(
+                !segment.is_empty() && segment != ".." && segment != ".",
+                "debuginfod 服务器 URL 不允许包含空路径段或相对路径段: {trimmed}"
             );
         }
     }
@@ -139,13 +235,6 @@ pub fn debuginfo_endpoint(server_base: &str, build_id: &str) -> Result<String> {
     let base = validate_server_url(server_base)?;
     let id = build_id::normalize_build_id(build_id)?;
     Ok(format!("{base}/buildid/{id}/debuginfo"))
-}
-
-pub fn is_official_server(server_base: &str) -> bool {
-    let normalized = server_base.trim().trim_end_matches('/');
-    OFFICIAL_SERVERS
-        .iter()
-        .any(|official| normalized.eq_ignore_ascii_case(official))
 }
 
 fn verify_elf_matches_build_id(path: &Path, expected_build_id: &str) -> Result<()> {
@@ -386,10 +475,30 @@ mod tests {
             "https://debuginfod.debian.net?q=1",
             "https://debuginfod.debian.net#frag",
             "https://debuginfod.debian.net/../escape",
+            "https://debuginfod.debian.net/%2e%2e/escape",
+            "https://debuginfod.debian.net/foo\\bar",
+            "https://debuginfod.debian.net//double",
+            "https://localhost",
+            "https://sub.localhost",
+            "https://127.0.0.1",
+            "https://127.0.0.1:8443",
+            "https://0.0.0.0",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://[::]",
+            "https://[fe80::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:169.254.169.254]",
             "",
         ] {
             assert!(validate_server_url(bad).is_err(), "should reject: {bad}");
         }
+        assert!(is_official_server("https://debuginfod.elfutils.org/"));
+        assert!(is_official_server("https://DEBUGINFOD.UBUNTU.COM"));
+        assert!(!is_official_server("https://mirror.corp.example"));
+        assert!(!is_official_server(
+            "https://debuginfod.elfutils.org/subpath"
+        ));
         let parsed = parse_server_urls(
             &[],
             Some("https://debuginfod.debian.net/ https://debuginfod.ubuntu.com https://debuginfod.debian.net"),

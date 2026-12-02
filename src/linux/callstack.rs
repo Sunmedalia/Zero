@@ -520,7 +520,7 @@ impl Linux<'_> {
                     first_error.get_or_insert_with(|| format!("TID {}: {e:#}", task.cell(0)));
                 }
             }
-            if output_stopped || read_budget == 0 {
+            if output_stopped || read_budget < width as u64 {
                 break;
             }
         }
@@ -544,7 +544,7 @@ impl Linux<'_> {
                 ),
             );
         }
-        if output_stopped || read_budget == 0 {
+        if output_stopped || read_budget < width as u64 {
             partial(
                 &mut result,
                 "栈扫描资源",
@@ -1087,9 +1087,11 @@ mod orc_tests {
                 "sp":  {"offset": 152, "type": {"kind": "base", "name": "u64"}}
             }
         });
-        // orc_entry layout (v1 or v2)
-        isf.data["base_types"]["u16"] =
-            json!({"size": 2, "signed": false, "kind": "int", "endian": "little"});
+        // Realistic orc_entry layout matching real dwarf2json / Linux kernel ISFs:
+        // 6-byte struct whose trailing bitfields have 4-byte `unsigned int` base type
+        // (4 + 4 > 6, which would fail `Isf::layout` bounds checks if not decoded directly).
+        isf.data["base_types"]["unsigned int"] =
+            json!({"size": 4, "signed": false, "kind": "int", "endian": "little"});
         isf.data["base_types"]["i16"] =
             json!({"size": 2, "signed": true, "kind": "int", "endian": "little"});
         let flag_name = if v2 { "signal" } else { "end" };
@@ -1100,10 +1102,10 @@ mod orc_tests {
             "fields": {
                 "sp_offset": {"offset": 0, "type": {"kind": "base", "name": "i16"}},
                 "bp_offset": {"offset": 2, "type": {"kind": "base", "name": "i16"}},
-                "sp_reg": {"offset": 4, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 0, "type": {"kind": "base", "name": "u16"}}},
-                "bp_reg": {"offset": 4, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 4, "type": {"kind": "base", "name": "u16"}}},
-                "type":   {"offset": 4, "type": {"kind": "bitfield", "bit_length": type_bits, "bit_position": 8, "type": {"kind": "base", "name": "u16"}}},
-                flag_name: {"offset": 4, "type": {"kind": "bitfield", "bit_length": 1, "bit_position": flag_pos, "type": {"kind": "base", "name": "u16"}}}
+                "sp_reg": {"offset": 4, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 0, "type": {"kind": "base", "name": "unsigned int"}}},
+                "bp_reg": {"offset": 4, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 4, "type": {"kind": "base", "name": "unsigned int"}}},
+                "type":   {"offset": 4, "type": {"kind": "bitfield", "bit_length": type_bits, "bit_position": 8, "type": {"kind": "base", "name": "unsigned int"}}},
+                flag_name: {"offset": 4, "type": {"kind": "bitfield", "bit_length": 1, "bit_position": flag_pos, "type": {"kind": "base", "name": "unsigned int"}}}
             }
         });
 
@@ -1329,6 +1331,125 @@ mod orc_tests {
             engine(&snapshot2, &isf)
                 .ps_callstack(&Options::default(), &job)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn orc_v1_linux_5_15_mixed_layout_sp_indirect_signal_and_core_text_upper_bound() {
+        let (mut bytes, mut isf) = orc_fixture(false);
+        // Linux 5.15–6.3 LTS (Ubuntu 22.04 5.15 / Debian 12 6.1): type:2 + signal:1 + end:1
+        // expressed in DWARF v5/BTF byte-offset style (offset=5 for bits 40..48) with 4-byte unsigned int.
+        isf.data["user_types"]["orc_entry"] = json!({
+            "size": 6,
+            "fields": {
+                "sp_offset": {"offset": 0, "type": {"kind": "base", "name": "i16"}},
+                "bp_offset": {"offset": 2, "type": {"kind": "base", "name": "i16"}},
+                "sp_reg": {"offset": 4, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 0, "type": {"kind": "base", "name": "unsigned int"}}},
+                "bp_reg": {"offset": 4, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 4, "type": {"kind": "base", "name": "unsigned int"}}},
+                "type":   {"offset": 5, "type": {"kind": "bitfield", "bit_length": 2, "bit_position": 0, "type": {"kind": "base", "name": "unsigned int"}}},
+                "signal": {"offset": 5, "type": {"kind": "bitfield", "bit_length": 1, "bit_position": 2, "type": {"kind": "base", "name": "unsigned int"}}},
+                "end":    {"offset": 5, "type": {"kind": "bitfield", "bit_length": 1, "bit_position": 3, "type": {"kind": "base", "name": "unsigned int"}}}
+            }
+        });
+        let encode_5_15 =
+            |sp_offset: i16, sp_reg: u8, ty: u8, signal: bool, end: bool| -> [u8; 6] {
+                let mut raw = [0u8; 6];
+                raw[0..2].copy_from_slice(&sp_offset.to_le_bytes());
+                let bits = u16::from(sp_reg & 0x0f)
+                    | (u16::from(ty & 0x03) << 8)
+                    | (u16::from(u8::from(signal)) << 10)
+                    | (u16::from(u8::from(end)) << 11);
+                raw[4..6].copy_from_slice(&bits.to_le_bytes());
+                raw
+            };
+        let entries = [
+            // __schedule: ORC_TYPE_CALL(0), ORC_REG_SP_INDIRECT(9), sp_offset=+0x18, signal=1!
+            // Correct semantics: CFA = *(u64 *)sp + 0x18; next_signal = true so exact start of
+            // do_syscall_64 (0x18040) resolves to do_syscall_64 instead of (0x18040 - 1) in __schedule.
+            (HI_BASE + 0x18000, encode_5_15(0x18, 9, 0, true, false)),
+            // do_syscall_64: ORC_TYPE_CALL(0), ORC_REG_SP(5), sp_offset=+0x20, signal=0
+            (HI_BASE + 0x18040, encode_5_15(0x20, 5, 0, false, false)),
+            // entry_SYSCALL: EndOfStack (sp_reg=0, end=1)
+            (HI_BASE + 0x18080, encode_5_15(0, 0, 0, false, true)),
+        ];
+        let ip_phys = 0x44000usize;
+        let unwind_phys = 0x45000usize;
+        write_orc_table(&mut bytes, ip_phys, unwind_phys, &entries);
+        isf.data["symbols"]["__start_orc_unwind_ip"] = json!({"address": HI_BASE + ip_phys as u64});
+        isf.data["symbols"]["__stop_orc_unwind_ip"] =
+            json!({"address": HI_BASE + (ip_phys + entries.len() * 4) as u64});
+        isf.data["symbols"]["__start_orc_unwind"] =
+            json!({"address": HI_BASE + unwind_phys as u64});
+        isf.data["symbols"]["__stop_orc_unwind"] =
+            json!({"address": HI_BASE + (unwind_phys + entries.len() * 6) as u64});
+
+        let sp0 = 0x21000usize;
+        put_u64(&mut bytes, sp0 + 48, HI_BASE + 0x18010); // frame 0: __schedule+0x10
+        let sp1 = sp0 + 56;
+        let indirect_base = sp1 + 0x40;
+        // *(u64 *)sp1 = indirect_base; poison *(u64 *)(sp1 + 0x18) so reversed order fails!
+        put_u64(&mut bytes, sp1, DM_BASE + indirect_base as u64);
+        put_u64(&mut bytes, sp1 + 0x18, 0xdead_beef);
+        // CFA1 = indirect_base + 0x18 -> return IP at indirect_base + 0x10 = exact start of do_syscall_64
+        put_u64(&mut bytes, indirect_base + 0x10, HI_BASE + 0x18040);
+        let sp2 = indirect_base + 0x18;
+        // do_syscall_64 CFA2 = sp2 + 0x20 -> return IP at sp2 + 0x18 = entry_SYSCALL+0x10
+        put_u64(&mut bytes, sp2 + 0x18, HI_BASE + 0x18090);
+
+        let snapshot = image(&bytes);
+        let r = engine(&snapshot, &isf)
+            .ps_callstack(
+                &Options {
+                    pid: Some(1),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.kernel_identity["pscallstack"]["orc"]["version"], "v1");
+        let names: Vec<&str> = r.rows.iter().map(|row| row[5].as_str()).collect();
+        assert_eq!(names, ["__schedule", "do_syscall_64", "entry_SYSCALL"]);
+
+        // Module/BPF IP above _etext must NOT match the final core ORC entry.
+        put_u64(&mut bytes, sp2 + 0x18, 0xffff_ffff_c000_1000);
+        let snapshot_mod = image(&bytes);
+        let r_mod = engine(&snapshot_mod, &isf)
+            .ps_callstack(
+                &Options {
+                    pid: Some(1),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(!r_mod.complete);
+        assert_eq!(
+            r_mod.kernel_identity["pscallstack"]["reports"][0]["orc_stop_reason"],
+            "no_orc_entry"
+        );
+
+        // Unsupported layout (type:2 + signal:1 without end) cleanly reports Unavailable.
+        isf.data["user_types"]["orc_entry"]["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("end");
+        let r_unavail = engine(&snapshot, &isf)
+            .ps_callstack(
+                &Options {
+                    pid: Some(1),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            r_unavail.kernel_identity["pscallstack"]["unwind_method"],
+            "stack_scan"
+        );
+        assert_eq!(
+            r_unavail.kernel_identity["pscallstack"]["orc"]["available"],
+            false
         );
     }
 }

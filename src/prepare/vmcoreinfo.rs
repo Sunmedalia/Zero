@@ -39,15 +39,7 @@ impl Vmcoreinfo {
 }
 
 fn parse_build_id(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.len() < 16
-        || trimmed.len() > 128
-        || !trimmed.len().is_multiple_of(2)
-        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(trimmed.to_ascii_lowercase())
+    super::build_id::normalize_build_id(value).ok()
 }
 
 pub(crate) fn parse_text(text: &str, release: &str, source: Source) -> Option<Vmcoreinfo> {
@@ -335,6 +327,15 @@ mod boundary_tests {
                 Source::Physical(0)
             )
             .is_some()
+        );
+        // All-zero BUILD-ID must be rejected via normalize_build_id.
+        assert!(
+            parse(
+                "OSRELEASE=x\nBUILD-ID=0000000000000000000000000000000000000000\n",
+                "x",
+                Source::Physical(0),
+            )
+            .is_none()
         );
     }
 }

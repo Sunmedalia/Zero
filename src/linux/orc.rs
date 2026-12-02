@@ -9,9 +9,9 @@
 
 use crate::{
     Job,
-    bytes::{Checked as _, JsonKey as _, le_u16, le_u32},
+    bytes::{JsonKey as _, le_u16, le_u32},
     image::VirtualMemory,
-    symbols::{Isf, Layout},
+    symbols::Isf,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -44,14 +44,72 @@ pub(super) enum OrcVersion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OrcBitfield {
+    /// Bit offset within the trailing 16-bit flags word (`raw[4..6]`, i.e., `abs_bit - 32`).
+    shift: u8,
+    /// Bitfield width in bits (`1..=8`).
+    width: u8,
+}
+
+impl OrcBitfield {
+    fn from_isf(isf: &Isf, field_name: &str) -> Result<Option<Self>> {
+        let Some(field) = isf.data.key("user_types")["orc_entry"]
+            .key("fields")
+            .get(field_name)
+        else {
+            return Ok(None);
+        };
+        let offset = field
+            .key("offset")
+            .as_u64()
+            .with_context(|| format!("orc_entry.{field_name} 缺少 offset"))?;
+        let ty = field.key("type");
+        ensure!(
+            ty.key("kind").as_str() == Some("bitfield"),
+            "orc_entry.{field_name} 不是位域类型"
+        );
+        let bit_pos = ty
+            .key("bit_position")
+            .as_u64()
+            .with_context(|| format!("orc_entry.{field_name} 缺少 bit_position"))?;
+        let bit_len = ty
+            .key("bit_length")
+            .as_u64()
+            .with_context(|| format!("orc_entry.{field_name} 缺少 bit_length"))?;
+        let abs_bit = offset
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(bit_pos))
+            .with_context(|| format!("orc_entry.{field_name} 位偏移溢出"))?;
+        ensure!(
+            bit_len > 0
+                && bit_len <= 8
+                && abs_bit >= 32
+                && abs_bit.checked_add(bit_len).is_some_and(|end| end <= 48),
+            "orc_entry.{field_name} 位域超出 6 字节尾部标志区 (abs_bit={abs_bit}, len={bit_len})"
+        );
+        Ok(Some(Self {
+            shift: u8::try_from(abs_bit - 32)?,
+            width: u8::try_from(bit_len)?,
+        }))
+    }
+
+    fn extract(self, flags: u16) -> u8 {
+        let mask = (1u16 << self.width) - 1;
+        let [lo, _] = ((flags >> self.shift) & mask).to_le_bytes();
+        lo
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OrcEntryLayout {
     version: OrcVersion,
     sp_offset_off: usize,
     bp_offset_off: usize,
-    sp_reg: Layout,
-    bp_reg: Layout,
-    ty: Layout,
-    flag: Layout, // `end` in V1, `signal` in V2
+    sp_reg: OrcBitfield,
+    bp_reg: OrcBitfield,
+    ty: OrcBitfield,
+    end: Option<OrcBitfield>,
+    signal: Option<OrcBitfield>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -85,18 +143,30 @@ impl OrcEntryLayout {
         let sp_offset = isf.layout("orc_entry", "sp_offset")?;
         let bp_offset = isf.layout("orc_entry", "bp_offset")?;
         ensure!(
-            sp_offset.size == 2 && bp_offset.size == 2,
-            "orc_entry sp_offset/bp_offset 宽度异常"
+            sp_offset.size == 2
+                && bp_offset.size == 2
+                && sp_offset.offset <= 2
+                && bp_offset.offset <= 2,
+            "orc_entry sp_offset/bp_offset 布局异常"
         );
-        let sp_reg = isf.layout("orc_entry", "sp_reg")?;
-        let bp_reg = isf.layout("orc_entry", "bp_reg")?;
-        let ty = isf.layout("orc_entry", "type")?;
-        let (version, flag) = if let Ok(signal) = isf.layout("orc_entry", "signal") {
-            (OrcVersion::V2, signal)
-        } else if let Ok(end) = isf.layout("orc_entry", "end") {
-            (OrcVersion::V1, end)
-        } else {
-            anyhow::bail!("orc_entry 缺少 end 或 signal 位域，无法确定 ORC 版本");
+        let sp_reg = OrcBitfield::from_isf(isf, "sp_reg")?.context("orc_entry 缺少 sp_reg 位域")?;
+        let bp_reg = OrcBitfield::from_isf(isf, "bp_reg")?.context("orc_entry 缺少 bp_reg 位域")?;
+        let ty = OrcBitfield::from_isf(isf, "type")?.context("orc_entry 缺少 type 位域")?;
+        let end = OrcBitfield::from_isf(isf, "end")?;
+        let signal = OrcBitfield::from_isf(isf, "signal")?;
+        // Exact Linux kernel ORC ABI evolution:
+        // - Linux 4.14–5.14: type:2, end:1 (V1)
+        // - Linux 5.15–6.3:  type:2, signal:1, end:1 (still V1!)
+        // - Linux 6.4+:      type:3, signal:1, no end (V2)
+        let version = match (end.is_some(), signal.is_some(), ty.width) {
+            (true, _, 2) => OrcVersion::V1,
+            (false, true, 3) => OrcVersion::V2,
+            _ => anyhow::bail!(
+                "不支持的 orc_entry 位域布局（type={}位, end={}, signal={}）",
+                ty.width,
+                end.is_some(),
+                signal.is_some()
+            ),
         };
         Ok(Self {
             version,
@@ -105,24 +175,9 @@ impl OrcEntryLayout {
             sp_reg,
             bp_reg,
             ty,
-            flag,
+            end,
+            signal,
         })
-    }
-
-    fn read_bitfield(raw: &[u8; 6], layout: Layout) -> Result<u8> {
-        let off = usize::try_from(layout.offset)?;
-        let width = layout.width()?;
-        ensure!(
-            matches!(width, 1 | 2) && off.checked_add(width).is_some_and(|end| end <= raw.len()),
-            "orc_entry 位域存储越界"
-        );
-        let value = if width == 1 {
-            u64::from(*raw.at(off)?)
-        } else {
-            u64::from(le_u16(raw, off).context("orc_entry 读取截断")?)
-        };
-        let decoded = layout.decode(value)?;
-        u8::try_from(decoded).context("orc_entry 位域值溢出 u8")
     }
 
     fn decode(&self, raw: &[u8; 6]) -> Result<OrcEntry> {
@@ -132,26 +187,31 @@ impl OrcEntryLayout {
         let bp_offset = le_u16(raw, self.bp_offset_off)
             .map(u16::cast_signed)
             .context("orc_entry bp_offset 截断")?;
-        let sp_reg = Self::read_bitfield(raw, self.sp_reg)?;
-        let bp_reg = Self::read_bitfield(raw, self.bp_reg)?;
-        let raw_type = Self::read_bitfield(raw, self.ty)?;
-        let flag = Self::read_bitfield(raw, self.flag)? != 0;
+        let flags = le_u16(raw, 4).context("orc_entry 标志字截断")?;
+        let sp_reg = self.sp_reg.extract(flags);
+        let bp_reg = self.bp_reg.extract(flags);
+        let raw_type = self.ty.extract(flags);
+        let end_flag = self.end.is_some_and(|bf| bf.extract(flags) != 0);
+        let signal_flag = self.signal.map(|bf| bf.extract(flags) != 0);
 
         let (kind, signal) = match self.version {
             OrcVersion::V1 => {
                 if sp_reg == ORC_REG_UNDEFINED {
-                    if flag {
+                    if end_flag {
                         (OrcKind::EndOfStack, false)
                     } else {
                         (OrcKind::Undefined, false)
                     }
                 } else {
-                    match raw_type {
-                        0 => (OrcKind::Call, false),
-                        1 => (OrcKind::Regs, true),
-                        2 => (OrcKind::RegsPartial, true),
-                        other => (OrcKind::Unsupported(other), false),
-                    }
+                    let kind = match raw_type {
+                        0 => OrcKind::Call,
+                        1 => OrcKind::Regs,
+                        2 => OrcKind::RegsPartial,
+                        other => OrcKind::Unsupported(other),
+                    };
+                    let sig =
+                        signal_flag.unwrap_or(matches!(kind, OrcKind::Regs | OrcKind::RegsPartial));
+                    (kind, sig)
                 }
             }
             OrcVersion::V2 => {
@@ -163,7 +223,7 @@ impl OrcEntryLayout {
                     4 => OrcKind::RegsPartial,
                     other => OrcKind::Unsupported(other),
                 };
-                let sig = flag || matches!(kind, OrcKind::Regs | OrcKind::RegsPartial);
+                let sig = signal_flag.unwrap_or(false);
                 (kind, sig)
             }
         };
@@ -303,6 +363,7 @@ pub(super) struct OrcTable {
     layout: OrcEntryLayout,
     inactive: InactiveFrameLayout,
     pt_regs: Option<PtRegsLayout>,
+    core_text_ranges: Vec<(u64, u64)>,
     la57: bool,
 }
 
@@ -428,6 +489,14 @@ impl OrcTable {
                 )));
             }
         };
+        let mut core_text_ranges = Vec::new();
+        for (low_sym, high_sym) in [("_stext", "_etext"), ("_sinittext", "_einittext")] {
+            if let (Ok(low), Ok(high)) = (isf.address(low_sym), isf.address(high_sym))
+                && low < high
+            {
+                core_text_ranges.push((low, high));
+            }
+        }
         let table = Self {
             ip_start,
             unwind_start,
@@ -436,6 +505,7 @@ impl OrcTable {
             layout,
             inactive,
             pt_regs: PtRegsLayout::from_isf(isf),
+            core_text_ranges,
             la57: vm.is_x86_la57(),
         };
         // Sanity check that the table endpoints are readable and ordered.
@@ -497,6 +567,8 @@ impl OrcTable {
     }
 
     /// Binary-search `.orc_unwind_ip` for the entry covering `ip` (or `ip - 1` for non-signal frames).
+    /// Rejects addresses outside core kernel text ranges (`_stext.._etext` / `_sinittext.._einittext`)
+    /// so module or BPF JIT IPs never falsely match the final core ORC entry.
     pub(super) fn lookup(
         &self,
         ip: u64,
@@ -504,6 +576,14 @@ impl OrcTable {
         read: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
     ) -> Result<Option<OrcEntry>> {
         let target = if signal { ip } else { ip.wrapping_sub(1) };
+        if !self.core_text_ranges.is_empty()
+            && !self
+                .core_text_ranges
+                .iter()
+                .any(|&(low, high)| target >= low && target < high)
+        {
+            return Ok(None);
+        }
         let first_ip = self.ip_at(0, read)?;
         if target < first_ip {
             return Ok(None);
@@ -694,9 +774,10 @@ impl OrcTable {
                 ORC_REG_SP => sp.wrapping_add_signed(i64::from(orc.sp_offset)),
                 ORC_REG_BP => bp.wrapping_add_signed(i64::from(orc.sp_offset)),
                 ORC_REG_SP_INDIRECT => {
-                    let ptr = sp.wrapping_add_signed(i64::from(orc.sp_offset));
-                    match read_u64_budget(&mut stack_cursor, ptr, read_budget, read_bytes) {
-                        Ok(val) => val,
+                    // Per Linux >= 5.12 arch/x86/kernel/unwind_orc.c (commit 627fce14809b):
+                    // ORC_REG_SP_INDIRECT dereferences *(u64 *)sp first, then adds sp_offset.
+                    match read_u64_budget(&mut stack_cursor, sp, read_budget, read_bytes) {
+                        Ok(val) => val.wrapping_add_signed(i64::from(orc.sp_offset)),
                         Err(error) => {
                             job.check()?;
                             return Ok(UnwindOutcome {
@@ -704,7 +785,7 @@ impl OrcTable {
                                 stop_reason: StopReason::StackReadError,
                                 clean: false,
                                 error: Some(format!(
-                                    "ORC SP_INDIRECT 读取失败 @ {ptr:#x}: {error:#}"
+                                    "ORC SP_INDIRECT 读取失败 @ {sp:#x}: {error:#}"
                                 )),
                             });
                         }
@@ -820,7 +901,14 @@ impl OrcTable {
                             });
                         }
                     };
-                    (next_ip, cfa, next_bp, ip_slot, false, SavedRegs::default())
+                    (
+                        next_ip,
+                        cfa,
+                        next_bp,
+                        ip_slot,
+                        orc.signal,
+                        SavedRegs::default(),
+                    )
                 }
                 OrcKind::Regs => {
                     let Some(pt) = self.pt_regs else {
@@ -946,7 +1034,7 @@ impl OrcTable {
                             .ok()
                         }),
                     };
-                    (next_ip, next_sp, next_bp, ip_slot, true, next_regs)
+                    (next_ip, next_sp, next_bp, ip_slot, orc.signal, next_regs)
                 }
                 OrcKind::RegsPartial => {
                     let Some(pt) = self.pt_regs else {
@@ -1047,7 +1135,14 @@ impl OrcTable {
                             });
                         }
                     };
-                    (next_ip, next_sp, next_bp, cfa, true, SavedRegs::default())
+                    (
+                        next_ip,
+                        next_sp,
+                        next_bp,
+                        cfa,
+                        orc.signal,
+                        SavedRegs::default(),
+                    )
                 }
                 OrcKind::EndOfStack | OrcKind::Undefined | OrcKind::Unsupported(_) => {
                     return Ok(UnwindOutcome {

@@ -229,7 +229,7 @@ fn tools() -> Value {
         {"name":"zero_plugins","description":"List native Linux and Windows memory forensics plugins and their result columns.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"zero_doctor","description":"Report which optional external tools (git, go) this environment has for Linux symbol generation.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"zero_symbols","description":"Identify image banners and exact ISF repository matches. Optional download saves verified symbols locally; refresh forces an online index update.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"offline":{"type":"boolean"},"download":{"type":"boolean"},"refresh":{"type":"boolean"}},"required":["image"],"additionalProperties":false}},
-        {"name":"zero_symbols_generate","description":"Generate and save exact Linux symbols from debug ELF/config, official packages (auto/kali), debuginfod (Build ID over configured HTTPS servers), or embedded BTF and kallsyms (from_image). Defaults to dwarf2json; optional converter=\"native-dwarf\" selects the experimental pure-Rust DWARF backend. When needs_candidate is true, retry with a candidate number from candidates and omit refresh.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"elf":{"type":"string"},"config":{"type":"string"},"kali":{"type":"boolean"},"auto":{"type":"boolean"},"candidate":{"type":"integer","minimum":1},"refresh":{"type":"boolean"},"from_image":{"type":"boolean"},"debuginfod":{"type":"boolean"},"debuginfod_urls":{"type":"array","maxItems":16,"items":{"type":"string"}},"build_id":{"type":"string"},"converter":{"type":"string","enum":["dwarf2json","native-dwarf"]},"offline":{"type":"boolean"}},"required":["image"],"additionalProperties":false}},
+        {"name":"zero_symbols_generate","description":"Generate and save exact Linux symbols from debug ELF/config, official packages (auto/kali), debuginfod (Build ID over official HTTPS servers or host DEBUGINFOD_URLS), or embedded BTF and kallsyms (from_image). Defaults to dwarf2json; optional converter=\"native-dwarf\" selects the experimental pure-Rust DWARF backend. When needs_candidate is true, retry with a candidate number from candidates and omit refresh.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"elf":{"type":"string"},"config":{"type":"string"},"kali":{"type":"boolean"},"auto":{"type":"boolean"},"candidate":{"type":"integer","minimum":1},"refresh":{"type":"boolean"},"from_image":{"type":"boolean"},"debuginfod":{"type":"boolean"},"debuginfod_urls":{"type":"array","maxItems":16,"items":{"type":"string"}},"build_id":{"type":"string"},"converter":{"type":"string","enum":["dwarf2json","native-dwarf"]},"offline":{"type":"boolean"}},"required":["image"],"additionalProperties":false}},
         {"name":"zero_diagnose","description":"Run offline kernel validation diagnostics for an image and symbol source, optionally exporting JSON or TXT.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"symbols":{"type":"string"},"symbol_choice":{"type":"string"},"os":{"type":"string","enum":["auto","linux","windows"]},"output":{"type":"string"}},"required":["image"],"additionalProperties":false}},
         {"name":"zero_analyze","description":"Run a native analysis plugin on a local memory image. Returns at most 200 rows and may export all rows to JSON/CSV. Returns result_id; use zero_results for subsequent pages.","inputSchema":{"type":"object","properties":{"image":{"type":"string"},"plugin":{"type":"string","description":"Plugin name or alias as listed by zero_plugins"},"os":{"type":"string","enum":["auto","linux","windows"]},"arch":{"type":"string","enum":["auto","x86","x64","arm64"]},"pagefiles":{"type":"array","items":{"type":"object","properties":{"index":{"type":"integer","minimum":0,"maximum":15},"path":{"type":"string"}},"required":["index","path"],"additionalProperties":false}},"swapfile":{"type":"string"},"pid":{"type":"integer","minimum":0},"include_threads":{"type":"boolean"},"decorate_comm":{"type":"boolean"},"plain_taints":{"type":"boolean"},"files_only":{"type":"boolean","description":"linux.lsof.full: include only regular files"},"netns":{"type":"integer","minimum":0,"description":"linux.sockstat.full: filter by network namespace inode"},"hexdump_size":{"type":"integer","minimum":0,"maximum":4096,"description":"linux.malfind.full: bytes per hexdump/disasm preview (default 64)"},"show_all_dirty_pages":{"type":"boolean","description":"linux.malfind.full: show every dirty page in executable VMAs flagged by their page tables"},"mntns":{"type":"integer","minimum":0,"description":"linux.mountinfo.full: filter by mount namespace inode"},"mount_format":{"type":"boolean","description":"linux.mountinfo.full: concise mount summary format"},"file_types":{"type":"array","maxItems":16,"items":{"type":"string"},"description":"linux.pagecache.files: inode types to include (e.g. REG, DIR)"},"find":{"type":"string","description":"linux.pagecache.files: path substring filter"},"core":{"type":"boolean"},"modules":{"type":"boolean"},"ftrace":{"type":"boolean"},"bpf":{"type":"boolean"},"hive":{"type":"string"},"key":{"type":"string"},"min_length":{"type":"integer","description":"windows.truecrypt.passphrase: minimum cached length (default 5)"},"strings_file":{"type":"string","description":"windows.strings: local decimal-offset strings output file"},"pattern":{"type":"string","description":"linux.vmaregexscan/windows.vadregexscan: byte regex; YARA scan plugins (yarascan/vmayarascan/vadyarascan): literal text, wide:TEXT or hex:4d5a??00"},"yara_file":{"type":"string","description":"Local YARA rule file (.yar/.yara) or directory for linux.yarascan/windows.yarascan/linux.vmayarascan/windows.vadyarascan"},"yara_rules":{"type":"string","description":"Inline YARA rule source text for linux.yarascan/windows.yarascan/linux.vmayarascan/windows.vadyarascan"},"yara_library":{"type":"boolean","description":"使用全部已启用的 YARA 规则集"},"yara_sets":{"type":"array","minItems":1,"items":{"type":"string"},"description":"指定已启用的 YARA 规则集名称"},"pids":{"type":"array","maxItems":4096,"items":{"type":"integer","minimum":0},"description":"PID list for linux.*.full / linux.vmaregexscan / linux.pscallstack / windows.strings / windows.vadregexscan / windows.vadwalk / windows.pebmasquerade"},"unresolved":{"type":"boolean","description":"linux.pscallstack: include unresolved nonzero stack words"},"source":{"type":"string","enum":["kernel","processes"],"description":"windows.pe_symbols module source"},"module":{"type":"string","description":"windows.pe_symbols module filename"},"symbol_names":{"type":"array","maxItems":4096,"items":{"type":"string"}},"addresses":{"type":"array","maxItems":4096,"items":{"type":"string"},"description":"windows.pe_symbols / linux.maps.full absolute addresses, decimal or 0x"},"maxsize":{"type":"integer","description":"Compatibility option for linux.vmaregexscan/windows.vadregexscan, or max dump size for linux.maps.full / linux.malfind.full"},"symbols":{"type":"string"},"symbol_choice":{"type":"string"},"offline":{"type":"boolean"},"no_cache":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},"output":{"type":"string"},"dump_dir":{"type":"string","description":"Optional binary export directory for listing plugins that support dump (linux.maps.full, linux.malfind.full, linux.elfs.full, linux.lsmod, linux.fbdev, windows.memmap)"}},"required":["image","plugin"],"additionalProperties":false}},
         {"name":"zero_results","description":"Read or export an immutable analysis snapshot. Does not run analysis; expired IDs require a new zero_analyze call.","inputSchema":{"type":"object","properties":{"result_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"output":{"type":"string"}},"required":["result_id"],"additionalProperties":false}},
@@ -396,6 +396,14 @@ fn call(
                 a.debuginfod_urls.is_none() || debuginfod,
                 "debuginfod_urls 仅用于 debuginfod 模式"
             );
+            if let Some(urls) = &a.debuginfod_urls {
+                for url in urls {
+                    ensure!(
+                        zero_tui::prepare::debuginfod::is_official_server(url),
+                        "MCP debuginfod_urls 仅允许官方 HTTPS debuginfod 白名单（已拒绝: {url}）；自定义镜像请通过宿主 DEBUGINFOD_URLS 环境变量或 CLI --debuginfod-url 配置"
+                    );
+                }
+            }
             ensure!(
                 a.build_id.is_none() || debuginfod,
                 "build_id 仅用于 debuginfod 模式"
@@ -1460,5 +1468,35 @@ mod protocol_tests {
             }))
             .is_err()
         );
+
+        // MCP debuginfod_urls rejects non-official arbitrary HTTPS servers before any I/O.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = linux::Session::default();
+        let snapshots = std::sync::Arc::new(std::sync::Mutex::new(
+            zero_tui::snapshots::Snapshots::new(zero_tui::resources::Limits::default()).unwrap(),
+        ));
+        let reply = response(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "zero_symbols_generate",
+                    "arguments": {
+                        "image": "m.lime",
+                        "debuginfod": true,
+                        "debuginfod_urls": ["https://attacker.example"]
+                    }
+                }
+            }),
+            dir.path(),
+            &mut session,
+            &snapshots,
+            &Job::default(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("官方 HTTPS debuginfod 白名单"), "{msg}");
     }
 }

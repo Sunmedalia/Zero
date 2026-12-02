@@ -183,7 +183,7 @@ impl<'a> BtfView<'a> {
         let mut total_elems = 1u64;
         for _ in 0..MAX_DEPTH {
             if id == 0 {
-                break;
+                return Ok((dims, id));
             }
             let t = self.get(id)?;
             match (t.kind, &t.extra) {
@@ -220,16 +220,13 @@ impl<'a> BtfView<'a> {
                     ) {
                         id = t.size_or_type;
                     } else {
-                        break;
+                        return Ok((dims, id));
                     }
                 }
-                _ => break,
+                _ => return Ok((dims, id)),
             }
         }
-        if dims.len() >= MAX_DEPTH {
-            bail!("BTF 多维数组嵌套过深或存在循环引用");
-        }
-        Ok((dims, id))
+        bail!("BTF 多维数组嵌套过深或存在循环引用")
     }
 }
 
@@ -1224,6 +1221,19 @@ mod tests {
             base.parse_split(&btf(&split_t, b"unterminated"), &crate::Job::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_interleaved_array_const_cycle() {
+        // Type 1: Array(elem=2, nelems=2), Type 2: Const(target=1).
+        // Over MAX_DEPTH=64 steps this only pushes 32 dims, so cycle detection MUST NOT
+        // rely on `dims.len() >= MAX_DEPTH`.
+        let mut t = Vec::new();
+        record(&mut t, &[0, info(3, 0, false), 0, 2, 0, 2]); // 1: Array -> 2
+        record(&mut t, &[0, info(10, 0, false), 1]); // 2: Const -> 1
+        let parsed = Btf::parse(&btf(&t, b"\0"), &crate::Job::default()).unwrap();
+        let err = parsed.array_dimensions(1).unwrap_err();
+        assert!(err.to_string().contains("循环"), "{err:#}");
     }
 }
 
