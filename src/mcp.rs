@@ -898,11 +898,7 @@ fn call(
             let telescope_depth = a
                 .telescope_depth
                 .unwrap_or(zero_tui::inspector::DEFAULT_TELESCOPE_DEPTH);
-            ensure!(
-                (1..=zero_tui::inspector::MAX_TELESCOPE_DEPTH).contains(&telescope_depth),
-                "telescope_depth 必须在 1..={} 之间",
-                zero_tui::inspector::MAX_TELESCOPE_DEPTH
-            );
+            zero_tui::inspector::validate_telescope_depth(telescope_depth)?;
             let req = zero_tui::inspector::InspectRequest {
                 image: &path(root, &a.image),
                 symbols: &symbols,

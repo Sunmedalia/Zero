@@ -230,6 +230,18 @@ impl AddressAnnotator {
             && let Some(map) = isf.data.key("symbols").as_object()
         {
             let slide = isf.slide.load(std::sync::atomic::Ordering::Relaxed);
+            let ptr_32 = isf
+                .data
+                .key("base_types")
+                .key("pointer")
+                .key("size")
+                .as_u64()
+                == Some(4);
+            let min_linux_kernel_addr: u64 = if ptr_32 {
+                0x8000_0000
+            } else {
+                0xffff_8000_0000_0000
+            };
             symbols.reserve(map.len());
             for (name, entry) in map {
                 let Some(raw) = entry.get("address").and_then(Value::as_u64) else {
@@ -237,7 +249,18 @@ impl AddressAnnotator {
                 };
                 let runtime = match windows_base {
                     Some(base) => base.wrapping_add(raw),
-                    None => raw.wrapping_add(slide),
+                    None => {
+                        // Filter Linux per-CPU relative-offset symbols that sit below the kernel
+                        // high-half virtual space (e.g. `current_task` at `0x15d00`).
+                        if raw < min_linux_kernel_addr {
+                            continue;
+                        }
+                        let addr = raw.wrapping_add(slide);
+                        if addr < min_linux_kernel_addr {
+                            continue;
+                        }
+                        addr
+                    }
                 };
                 symbols.push((runtime, name.clone()));
             }
@@ -1210,7 +1233,10 @@ fn disassemble_short_preview(
     for insn in insns.iter() {
         let mnemonic = insn.mnemonic().unwrap_or("?");
         let op_str = insn.op_str().unwrap_or("");
-        if out.is_empty() && mnemonic == "add" && op_str == "byte ptr [rax], al" {
+        if out.is_empty()
+            && mnemonic == "add"
+            && matches!(op_str, "byte ptr [rax], al" | "byte ptr [eax], al")
+        {
             return None;
         }
         let branch_note = extract_branch_target(mnemonic, op_str)
@@ -1253,21 +1279,25 @@ fn detect_target_preview(
 fn is_likely_pointer_address(addr: u64, space: SpaceKind, word_size: usize) -> bool {
     match space {
         SpaceKind::Physical => false,
-        SpaceKind::Kernel => {
+        SpaceKind::Kernel | SpaceKind::Pid => {
             if word_size == 4 {
-                addr >= 0x8000_0000 && addr != u64::from(u32::MAX)
+                // Exclude top 4 KiB negative error codes / ERR_PTR(-MAX_ERRNO).
+                (0x8000_0000..0xffff_f000).contains(&addr)
             } else {
-                addr >= 0xffff_8000_0000_0000 && addr != u64::MAX
-            }
-        }
-        SpaceKind::Pid => {
-            if word_size == 4 {
-                addr >= 0x8000_0000 && addr != u64::from(u32::MAX)
-            } else {
-                addr >= 0xffff_8000_0000_0000 && addr != u64::MAX
+                // Exclude top 4 KiB negative error codes / ERR_PTR(-MAX_ERRNO).
+                (0xffff_8000_0000_0000..0xffff_ffff_ffff_f000).contains(&addr)
             }
         }
     }
+}
+
+/// Ensure `telescope_depth` is within the allowed range (`1..=MAX_TELESCOPE_DEPTH`).
+pub fn validate_telescope_depth(depth: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_TELESCOPE_DEPTH).contains(&depth),
+        "telescope_depth 必须在 1..={MAX_TELESCOPE_DEPTH} 之间"
+    );
+    Ok(())
 }
 
 fn is_non_pointer_scalar(val: u64, space: SpaceKind) -> bool {
@@ -1288,14 +1318,18 @@ fn telescope_range(
     max_depth: usize,
     disasm_mode: Option<bool>,
     annotator: &AddressAnnotator,
+    diagnostics: &mut Vec<String>,
     job: &Job,
 ) -> Result<Vec<TelescopeSlot>> {
+    validate_telescope_depth(max_depth)?;
     let word_size = if word_size == 4 { 4 } else { 8 };
-    let max_depth = if max_depth == 0 {
-        DEFAULT_TELESCOPE_DEPTH
-    } else {
-        max_depth.min(MAX_TELESCOPE_DEPTH)
-    };
+    let total_slots = bytes.len() / word_size;
+    if total_slots > MAX_TELESCOPE_SLOTS {
+        diagnostics.push(format!(
+            "Telescope 指针链达到上限 {MAX_TELESCOPE_SLOTS} 槽位（共 {total_slots} 个机器字，已截断其余 {} 槽位）",
+            total_slots - MAX_TELESCOPE_SLOTS
+        ));
+    }
     let cs = disasm_mode.and_then(|mode_32| build_capstone(mode_32).ok());
     let mut slots = Vec::new();
     let mut index = 0usize;
@@ -1518,26 +1552,41 @@ fn physical_annotator(image: &Image) -> AddressAnnotator {
     annotator
 }
 
+/// Build a `kernel_module` region entry.
+///
+/// Module ranges cover the entire image (`.text`, `.rdata`, `.data`, `.bss`), so
+/// `executable` stays `false`: pointer dereferencing and string probing run first,
+/// while `detect_target_preview` still falls back to Capstone disassembly for code.
+fn kernel_module_region(
+    start: u64,
+    end: u64,
+    display_name: &str,
+    path: Option<String>,
+) -> MemoryRegion {
+    MemoryRegion {
+        start,
+        end,
+        kind: "kernel_module",
+        label: format!("mod:{display_name}"),
+        permissions: None,
+        path,
+        executable: false,
+    }
+}
+
 fn linux_annotator(
     engine: &Linux<'_>,
     isf: &Isf,
     task_address: Option<u64>,
+    diagnostics: &mut Vec<String>,
     job: &Job,
 ) -> Result<AddressAnnotator> {
     let mut annotator = AddressAnnotator::from_isf(Some(isf), None);
-    for (start, end, name) in engine.inspect_module_regions(job)? {
-        annotator.push_region(MemoryRegion {
-            start,
-            end,
-            kind: "kernel_module",
-            label: format!("mod:{name}"),
-            permissions: None,
-            path: Some(name),
-            executable: true,
-        });
+    for (start, end, name) in engine.inspect_module_regions(job, diagnostics)? {
+        annotator.push_region(kernel_module_region(start, end, &name, Some(name.clone())));
     }
     if let Some(task) = task_address {
-        for (start, end, perm, path) in engine.inspect_process_vmas(task, job)? {
+        for (start, end, perm, path) in engine.inspect_process_vmas(task, job, diagnostics)? {
             let executable = perm.contains('x');
             let label = if path.is_empty() {
                 perm.clone()
@@ -1564,23 +1613,21 @@ fn windows_annotator(
     isf: &Isf,
     base: u64,
     process: Option<&windows::Process>,
+    diagnostics: &mut Vec<String>,
     job: &Job,
 ) -> Result<AddressAnnotator> {
     let mut annotator = AddressAnnotator::from_isf(Some(isf), Some(base));
-    for (start, end, name, path) in engine.inspect_kernel_modules(job)? {
+    for (start, end, name, path) in engine.inspect_kernel_modules(job, diagnostics)? {
         let display = if name.is_empty() { path.clone() } else { name };
-        annotator.push_region(MemoryRegion {
+        annotator.push_region(kernel_module_region(
             start,
             end,
-            kind: "kernel_module",
-            label: format!("mod:{display}"),
-            permissions: None,
-            path: (!path.is_empty()).then_some(path),
-            executable: true,
-        });
+            &display,
+            (!path.is_empty()).then_some(path),
+        ));
     }
     if let Some(proc) = process {
-        for vad in engine.inspect_process_vads(proc, job)? {
+        for vad in engine.inspect_process_vads(proc, job, diagnostics)? {
             let executable = vad.rwx.contains('x');
             let target = if !vad.path.is_empty() {
                 vad.path.clone()
@@ -1621,6 +1668,9 @@ pub fn inspect(
         req.space != SpaceKind::Physical || req.symbol_name.is_none(),
         "物理地址空间只接受物理地址"
     );
+    if req.telescope {
+        validate_telescope_depth(req.telescope_depth)?;
+    }
     let length = if req.length == 0 {
         DEFAULT_INSPECT_BYTES
     } else {
@@ -1678,6 +1728,7 @@ pub fn inspect(
                 req.telescope_depth,
                 disasm_mode,
                 &annotator,
+                &mut diagnostics,
                 job,
             )?
         } else {
@@ -1791,6 +1842,7 @@ fn inspect_linux(
     let word_size = if mode_32 { 4 } else { 8 };
     let disasm_mode = (!is_arm64).then_some(mode_32);
 
+    let mut telescope_diagnostics = Vec::new();
     let (read, space_label, telescope) = match req.space {
         SpaceKind::Physical => {
             let reader = PhysicalReader(&image);
@@ -1807,6 +1859,7 @@ fn inspect_linux(
                     req.telescope_depth,
                     disasm_mode,
                     &annotator,
+                    &mut telescope_diagnostics,
                     job,
                 )?
             } else {
@@ -1818,7 +1871,8 @@ fn inspect_linux(
             let reader = LinuxVmReader(crate::linux::discover_kernel_vm(&image, &isf, root));
             let read = read_sparse(&reader, address, read_len, job)?;
             let telescope = if req.telescope {
-                let annotator = linux_annotator(&engine, &isf, None, job)?;
+                let annotator =
+                    linux_annotator(&engine, &isf, None, &mut telescope_diagnostics, job)?;
                 telescope_range(
                     &reader,
                     address,
@@ -1829,6 +1883,7 @@ fn inspect_linux(
                     req.telescope_depth,
                     disasm_mode,
                     &annotator,
+                    &mut telescope_diagnostics,
                     job,
                 )?
             } else {
@@ -1850,7 +1905,13 @@ fn inspect_linux(
             let reader = LinuxVmReader(vm);
             let read = read_sparse(&reader, address, read_len, job)?;
             let telescope = if req.telescope {
-                let annotator = linux_annotator(&engine, &isf, Some(task.address), job)?;
+                let annotator = linux_annotator(
+                    &engine,
+                    &isf,
+                    Some(task.address),
+                    &mut telescope_diagnostics,
+                    job,
+                )?;
                 telescope_range(
                     &reader,
                     address,
@@ -1861,6 +1922,7 @@ fn inspect_linux(
                     req.telescope_depth,
                     disasm_mode,
                     &annotator,
+                    &mut telescope_diagnostics,
                     job,
                 )?
             } else {
@@ -1875,6 +1937,7 @@ fn inspect_linux(
         translations,
         mut diagnostics,
     } = read;
+    diagnostics.extend(telescope_diagnostics);
 
     let hex_lines = format_hex_lines(address, &bytes, &valid);
     let structure = if let Some(sname) = req.struct_name {
@@ -2005,6 +2068,7 @@ fn inspect_windows(
         Architecture::X64 | Architecture::Auto => Some(false),
     };
 
+    let mut telescope_diagnostics = Vec::new();
     let (read, space_label, telescope) = match req.space {
         SpaceKind::Physical => {
             let reader = PhysicalReader(&image);
@@ -2021,6 +2085,7 @@ fn inspect_windows(
                     req.telescope_depth,
                     disasm_mode,
                     &annotator,
+                    &mut telescope_diagnostics,
                     job,
                 )?
             } else {
@@ -2032,7 +2097,8 @@ fn inspect_windows(
             let reader = WindowsVmReader(&engine.vm);
             let read = read_sparse(&reader, address, read_len, job)?;
             let telescope = if req.telescope {
-                let annotator = windows_annotator(&engine, &isf, base, None, job)?;
+                let annotator =
+                    windows_annotator(&engine, &isf, base, None, &mut telescope_diagnostics, job)?;
                 telescope_range(
                     &reader,
                     address,
@@ -2043,6 +2109,7 @@ fn inspect_windows(
                     req.telescope_depth,
                     disasm_mode,
                     &annotator,
+                    &mut telescope_diagnostics,
                     job,
                 )?
             } else {
@@ -2061,7 +2128,14 @@ fn inspect_windows(
             let reader = WindowsVmReader(&vm);
             let read = read_sparse(&reader, address, read_len, job)?;
             let telescope = if req.telescope {
-                let annotator = windows_annotator(&engine, &isf, base, Some(&proc), job)?;
+                let annotator = windows_annotator(
+                    &engine,
+                    &isf,
+                    base,
+                    Some(&proc),
+                    &mut telescope_diagnostics,
+                    job,
+                )?;
                 telescope_range(
                     &reader,
                     address,
@@ -2072,6 +2146,7 @@ fn inspect_windows(
                     req.telescope_depth,
                     disasm_mode,
                     &annotator,
+                    &mut telescope_diagnostics,
                     job,
                 )?
             } else {
@@ -2087,6 +2162,7 @@ fn inspect_windows(
         translations,
         mut diagnostics,
     } = read;
+    diagnostics.extend(telescope_diagnostics);
 
     let hex_lines = format_hex_lines(address, &bytes, &valid);
     let structure = if let Some(sname) = req.struct_name {
@@ -2596,6 +2672,7 @@ mod tests {
         });
         annotator.finalize();
 
+        let mut diagnostics = Vec::new();
         let slots = telescope_range(
             &reader,
             base,
@@ -2606,8 +2683,10 @@ mod tests {
             DEFAULT_TELESCOPE_DEPTH,
             Some(false),
             &annotator,
+            &mut diagnostics,
             &Job::default(),
         )?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(slots.len(), 9);
 
         // Slot 0: 2 hops -> ASCII string, first hop annotated as mod:demo
@@ -2709,6 +2788,7 @@ mod tests {
         });
         annotator.finalize();
 
+        let mut diagnostics = Vec::new();
         let slots = telescope_range(
             &reader,
             base,
@@ -2719,8 +2799,10 @@ mod tests {
             6,
             Some(true),
             &annotator,
+            &mut diagnostics,
             &Job::default(),
         )?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].word_size, 4);
         assert_eq!(slots[0].offset, 0);
@@ -2733,7 +2815,7 @@ mod tests {
         );
         assert_eq!(slots[1].raw_value, Some(0x2a));
 
-        // Zero-filled target must not be misclassified as x86 `add [eax], al`.
+        // Zero-filled target must not be misclassified as x86/x64 `add [eax]/[rax], al`.
         let zero_addr = 0x0040_3000u64;
         reader.put(zero_addr, &[0u8; 32]);
         assert!(
@@ -2741,6 +2823,24 @@ mod tests {
                 build_capstone(false).ok().as_ref(),
                 zero_addr,
                 &[0u8; 32],
+                &annotator
+            )
+            .is_none()
+        );
+        assert!(
+            disassemble_short_preview(
+                build_capstone(true).ok().as_ref(),
+                zero_addr,
+                &[0x00, 0x00, 0x90, 0x90],
+                &annotator
+            )
+            .is_none()
+        );
+        assert!(
+            disassemble_short_preview(
+                build_capstone(false).ok().as_ref(),
+                zero_addr,
+                &[0x00, 0x00, 0x90, 0x90],
                 &annotator
             )
             .is_none()
@@ -2760,10 +2860,339 @@ mod tests {
                 6,
                 Some(true),
                 &annotator,
+                &mut Vec::new(),
                 &job,
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_module_region_does_not_short_circuit_data_pointers_or_strings() -> Result<()> {
+        let mut reader = MapReader::new();
+        let base = 0xffff_8880_0001_0000u64;
+        let mod_start = 0xffff_f800_1000_0000u64;
+        let mod_end = mod_start + 0x10_0000;
+        let mod_data_ptr = mod_start + 0x2000;
+        let mod_rdata_ascii = mod_start + 0x3000;
+        let mod_rdata_utf16 = mod_start + 0x4000;
+        let mod_text_code = mod_start + 0x5000;
+
+        // Slot 0: base+0 -> mod .data pointer -> mod .rdata ASCII string
+        reader.put(base, &mod_data_ptr.to_le_bytes());
+        reader.put(mod_data_ptr, &mod_rdata_ascii.to_le_bytes());
+        reader.put(mod_rdata_ascii, b"ntoskrnl-data-string\0");
+
+        // Slot 1: base+8 -> mod .rdata UTF-16LE string
+        reader.put(base + 8, &mod_rdata_utf16.to_le_bytes());
+        let utf16: Vec<u8> = "\\Device\\Harddisk\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        reader.put(mod_rdata_utf16, &utf16);
+
+        // Slot 2: base+16 -> mod .text x64 code (must still fall back to Capstone disassembly)
+        reader.put(base + 16, &mod_text_code.to_le_bytes());
+        reader.put(mod_text_code, &[0x55, 0x48, 0x89, 0xe5, 0xc3]);
+
+        let mut bytes = vec![0u8; 24];
+        reader.read_exact(base, &mut bytes)?;
+        let valid = vec![true; 24];
+
+        let mut annotator = AddressAnnotator::default();
+        let region = kernel_module_region(
+            mod_start,
+            mod_end,
+            "ntoskrnl.exe",
+            Some("\\SystemRoot\\system32\\ntoskrnl.exe".into()),
+        );
+        assert!(
+            !region.executable,
+            "kernel_module region spans data/rdata/text and must not short-circuit as executable"
+        );
+        annotator.push_region(region);
+        annotator.finalize();
+
+        let mut diagnostics = Vec::new();
+        let slots = telescope_range(
+            &reader,
+            base,
+            &bytes,
+            &valid,
+            8,
+            SpaceKind::Kernel,
+            DEFAULT_TELESCOPE_DEPTH,
+            Some(false),
+            &annotator,
+            &mut diagnostics,
+            &Job::default(),
+        )?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(slots.len(), 3);
+
+        // Slot 0: follows .data pointer inside kernel module to .rdata ASCII string
+        assert_eq!(slots[0].hops.len(), 2);
+        assert_eq!(
+            slots[0].hops[0]
+                .annotation
+                .as_ref()
+                .map(|a| a.label.as_str()),
+            Some("mod:ntoskrnl.exe+0x2000")
+        );
+        assert_eq!(slots[0].stop_reason, TelescopeStopReason::String);
+        assert_eq!(
+            slots[0].preview,
+            Some(TelescopePreview::Ascii {
+                text: "ntoskrnl-data-string".into()
+            })
+        );
+
+        // Slot 1: probes .rdata UTF-16LE string instead of garbled disassembly
+        assert_eq!(slots[1].hops.len(), 1);
+        assert_eq!(slots[1].stop_reason, TelescopeStopReason::String);
+        assert_eq!(
+            slots[1].preview,
+            Some(TelescopePreview::Utf16 {
+                text: "\\Device\\Harddisk".into()
+            })
+        );
+
+        // Slot 2: .text instructions still fall back to Capstone disassembly via detect_target_preview
+        assert_eq!(slots[2].hops.len(), 1);
+        assert_eq!(slots[2].stop_reason, TelescopeStopReason::Code);
+        assert!(slots[2].format_line().contains("push rbp"));
+        Ok(())
+    }
+
+    #[test]
+    fn linux_isf_annotator_filters_per_cpu_offsets_and_err_ptr_ranges() -> Result<()> {
+        let banner = STANDARD.encode(b"Linux version 6.1.0-test\0");
+        // 64-bit Linux ISF containing low per-CPU offset symbols and high-half kernel symbols.
+        let isf64 = Isf::parse(
+            serde_json::to_vec(&serde_json::json!({
+                "metadata": {"format": "6.2.0"},
+                "base_types": {
+                    "pointer": {"kind": "pointer", "size": 8, "signed": false, "endian": "little"}
+                },
+                "symbols": {
+                    "linux_banner": {"address": 0xffff_ffff_8100_0000u64, "constant_data": banner},
+                    "current_task": {"address": 0x15d00u64},
+                    "irq_stack_union": {"address": 0x0u64},
+                    "init_task": {"address": 0xffff_ffff_8120_0000u64}
+                },
+                "user_types": {}
+            }))?
+            .as_slice(),
+            "linux64.isf".into(),
+        )?;
+        let ann64 = AddressAnnotator::from_isf(Some(&isf64), None);
+        assert!(ann64.annotate(0x15d00).is_none());
+        assert!(ann64.annotate(0x15d08).is_none());
+        assert_eq!(
+            ann64.annotate(0xffff_ffff_8120_0000).map(|a| a.label),
+            Some("init_task".into())
+        );
+
+        // Even with a KASLR slide, low per-CPU offsets stay excluded while kernel symbols slide.
+        isf64
+            .slide
+            .store(0x20_0000, std::sync::atomic::Ordering::Relaxed);
+        let ann64_slid = AddressAnnotator::from_isf(Some(&isf64), None);
+        assert!(ann64_slid.annotate(0x21_5d00).is_none());
+        assert_eq!(
+            ann64_slid.annotate(0xffff_ffff_8140_0000).map(|a| a.label),
+            Some("init_task".into())
+        );
+
+        // Windows mode uses RVAs from windows_base and must keep low RVA offsets.
+        let win_base = 0xffff_f800_0000_0000u64;
+        let ann_win = AddressAnnotator::from_isf(Some(&isf64), Some(win_base));
+        assert_eq!(
+            ann_win.annotate(win_base + 0x15d00).map(|a| a.label),
+            Some("current_task".into())
+        );
+
+        // 32-bit Linux ISF filters symbols below 0x8000_0000 while retaining high kernel symbols.
+        let mut isf32 = Isf::parse(
+            serde_json::to_vec(&serde_json::json!({
+                "metadata": {"format": "6.2.0"},
+                "base_types": {
+                    "pointer": {"kind": "pointer", "size": 8, "signed": false, "endian": "little"}
+                },
+                "symbols": {
+                    "linux_banner": {"address": 0xc000_0000u64, "constant_data": banner},
+                    "per_cpu_local": {"address": 0x1000u64},
+                    "swapper_pg_dir": {"address": 0xc010_0000u64}
+                },
+                "user_types": {}
+            }))?
+            .as_slice(),
+            "linux32.isf".into(),
+        )?;
+        isf32.data["base_types"]["pointer"]["size"] = serde_json::json!(4);
+        let ann32 = AddressAnnotator::from_isf(Some(&isf32), None);
+        assert!(ann32.annotate(0x1000).is_none());
+        assert_eq!(
+            ann32.annotate(0xc010_0000).map(|a| a.label),
+            Some("swapper_pg_dir".into())
+        );
+
+        // ERR_PTR / top 4 KiB negative error codes must not be misclassified as unmapped pointers.
+        assert!(!is_likely_pointer_address(
+            0xffff_ffff_ffff_fff4,
+            SpaceKind::Kernel,
+            8
+        ));
+        assert!(!is_likely_pointer_address(
+            0xffff_ffff_ffff_f000,
+            SpaceKind::Kernel,
+            8
+        ));
+        assert!(is_likely_pointer_address(
+            0xffff_ffff_ffff_eff8,
+            SpaceKind::Kernel,
+            8
+        ));
+        assert!(!is_likely_pointer_address(
+            0xffff_fff4,
+            SpaceKind::Kernel,
+            4
+        ));
+        assert!(!is_likely_pointer_address(
+            0xffff_f000,
+            SpaceKind::Kernel,
+            4
+        ));
+        assert!(is_likely_pointer_address(0xffff_eff8, SpaceKind::Kernel, 4));
+
+        let reader = MapReader::new();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0xffff_ffff_ffff_fff4u64.to_le_bytes()); // -ENOMEM
+        bytes.extend_from_slice(&0xffff_ffff_ffff_eff8u64.to_le_bytes()); // unmapped high VA
+        let valid = vec![true; bytes.len()];
+        let slots = telescope_range(
+            &reader,
+            0xffff_8880_0001_0000,
+            &bytes,
+            &valid,
+            8,
+            SpaceKind::Kernel,
+            DEFAULT_TELESCOPE_DEPTH,
+            Some(false),
+            &AddressAnnotator::default(),
+            &mut Vec::new(),
+            &Job::default(),
+        )?;
+        assert_eq!(slots[0].stop_reason, TelescopeStopReason::Value);
+        assert!(slots[0].hops.is_empty());
+        assert_eq!(slots[1].stop_reason, TelescopeStopReason::Unmapped);
+        assert_eq!(slots[1].hops.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn telescope_validates_depth_strictly_and_reports_slot_truncation() -> Result<()> {
+        assert!(validate_telescope_depth(0).is_err());
+        assert!(validate_telescope_depth(MAX_TELESCOPE_DEPTH + 1).is_err());
+        assert!(validate_telescope_depth(1).is_ok());
+        assert!(validate_telescope_depth(MAX_TELESCOPE_DEPTH).is_ok());
+
+        let reader = MapReader::new();
+        let bytes = vec![0u8; (MAX_TELESCOPE_SLOTS + 5) * 8];
+        let valid = vec![true; bytes.len()];
+        let ann = AddressAnnotator::default();
+
+        // Direct telescope_range rejects invalid depths instead of clamping.
+        assert!(
+            telescope_range(
+                &reader,
+                0x1000,
+                &bytes[..16],
+                &valid[..16],
+                8,
+                SpaceKind::Physical,
+                0,
+                None,
+                &ann,
+                &mut Vec::new(),
+                &Job::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            telescope_range(
+                &reader,
+                0x1000,
+                &bytes[..16],
+                &valid[..16],
+                8,
+                SpaceKind::Physical,
+                MAX_TELESCOPE_DEPTH + 1,
+                None,
+                &ann,
+                &mut Vec::new(),
+                &Job::default(),
+            )
+            .is_err()
+        );
+
+        // Slot truncation above MAX_TELESCOPE_SLOTS emits an explicit diagnostic.
+        let mut diagnostics = Vec::new();
+        let slots = telescope_range(
+            &reader,
+            0x1000,
+            &bytes,
+            &valid,
+            8,
+            SpaceKind::Physical,
+            DEFAULT_TELESCOPE_DEPTH,
+            None,
+            &ann,
+            &mut diagnostics,
+            &Job::default(),
+        )?;
+        assert_eq!(slots.len(), MAX_TELESCOPE_SLOTS);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0].contains("128") && diagnostics[0].contains("5"),
+            "{diagnostics:?}"
+        );
+
+        // High-level inspect() enforces the same depth bounds.
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("phys.raw");
+        std::fs::write(&img, vec![0u8; 64])?;
+        let mut session = Session::default();
+        let sym_dir = dir.path().join("sym");
+        let cache_dir = dir.path().join("cache");
+        let options = Options::default();
+        for bad_depth in [0usize, MAX_TELESCOPE_DEPTH + 1] {
+            let Err(err) = inspect(
+                &mut session,
+                &InspectRequest {
+                    image: &img,
+                    symbols: &sym_dir,
+                    choice: None,
+                    cache: &cache_dir,
+                    network: false,
+                    options: &options,
+                    space: SpaceKind::Physical,
+                    pid: None,
+                    address: Some(0),
+                    symbol_name: None,
+                    length: 16,
+                    struct_name: None,
+                    disasm: false,
+                    telescope: true,
+                    telescope_depth: bad_depth,
+                },
+                &Job::default(),
+            ) else {
+                panic!("expected inspect() to reject telescope_depth={bad_depth}");
+            };
+            assert!(format!("{err:#}").contains("telescope_depth"), "{err:#}");
+        }
         Ok(())
     }
 }

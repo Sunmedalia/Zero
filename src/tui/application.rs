@@ -929,7 +929,7 @@ impl App {
                 .or_else(|| self.results.shared(self.plugin.name())),
         }
     }
-    fn index_key(&self, result: Option<&Arc<Results>>) -> ViewKey {
+    pub(super) fn index_key(&self, result: Option<&Arc<Results>>) -> ViewKey {
         let tree = if self.history.is_some() {
             None
         } else {

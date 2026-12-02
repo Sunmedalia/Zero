@@ -36,6 +36,10 @@ pub struct Line {
 /// A borrowed table row: the stored cells plus the single cell a tree
 /// decoration replaces.
 pub type Cells<'a> = (&'a [String], Option<(usize, String)>);
+/// Maximum distinct entries materialized into a `FrequencyTable` to bound memory
+/// allocation and UI copy/render cost on high-cardinality columns.
+pub const MAX_FREQUENCY_ENTRIES: usize = 5_000;
+
 /// One aggregated value row in a VisiData-style column Frequency Table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrequencyEntry {
@@ -52,6 +56,7 @@ pub struct FrequencyTable {
     pub column_name: String,
     pub total_rows: usize,
     pub unique_values: usize,
+    pub truncated: bool,
     pub entries: Vec<FrequencyEntry>,
 }
 
@@ -538,11 +543,26 @@ impl Index {
     }
 
     /// Compute a VisiData-style descending frequency distribution for `column`
-    /// over `self.filtered`, borrowing cells without copying rows while counting.
+    /// over `self.filtered`, borrowing cells without copying rows while counting,
+    /// capped at [`MAX_FREQUENCY_ENTRIES`] materialized entries.
     pub fn frequency_table(
         &self,
         result: &Results,
         column: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<FrequencyTable> {
+        self.frequency_table_limited(result, column, MAX_FREQUENCY_ENTRIES, cancel)
+    }
+
+    /// Compute a VisiData-style descending frequency distribution for `column`
+    /// over `self.filtered`, materializing at most `limit` top entries while
+    /// preserving the true `unique_values` count and setting `truncated` when
+    /// distinct values exceed `limit`.
+    pub fn frequency_table_limited(
+        &self,
+        result: &Results,
+        column: usize,
+        limit: usize,
         cancel: &dyn Fn() -> bool,
     ) -> Option<FrequencyTable> {
         let column_name = result.columns.get(column)?.clone();
@@ -559,14 +579,42 @@ impl Index {
         }
         let total_rows = self.filtered.len();
         let unique_values = counts.len();
-        let mut pairs: Vec<(&str, usize)> = counts.into_iter().collect();
-        pairs.sort_by(|(val_a, cnt_a), (val_b, cnt_b)| {
-            cnt_b.cmp(cnt_a).then_with(|| compare(val_a, val_b))
-        });
-        let entries = pairs
+        // Precompute SortKey once per distinct value instead of re-parsing in every comparison.
+        let mut keyed: Vec<(SortKey<'_>, usize)> = Vec::with_capacity(unique_values);
+        for (n, (value, count)) in counts.into_iter().enumerate() {
+            if n % CANCEL_STRIDE == 0 && cancel() {
+                return None;
+            }
+            keyed.push((sort_key(value), count));
+        }
+        if cancel() {
+            return None;
+        }
+        let cmp = |(key_a, cnt_a): &(SortKey<'_>, usize), (key_b, cnt_b): &(SortKey<'_>, usize)| {
+            cnt_b
+                .cmp(cnt_a)
+                .then_with(|| compare_keys(key_a, key_b))
+                .then_with(|| key_a.1.cmp(key_b.1))
+        };
+        let truncated = keyed.len() > limit;
+        if truncated {
+            if limit == 0 {
+                keyed.clear();
+            } else {
+                keyed.select_nth_unstable_by(limit, cmp);
+                keyed.truncate(limit);
+                keyed.sort_unstable_by(cmp);
+            }
+        } else {
+            keyed.sort_unstable_by(cmp);
+        }
+        if cancel() {
+            return None;
+        }
+        let entries = keyed
             .into_iter()
-            .map(|(value, count)| FrequencyEntry {
-                value: value.to_owned(),
+            .map(|(key, count)| FrequencyEntry {
+                value: key.1.to_owned(),
                 count,
                 percent: if total_rows == 0 {
                     0.0
@@ -580,6 +628,7 @@ impl Index {
             column_name,
             total_rows,
             unique_values,
+            truncated,
             entries,
         })
     }
@@ -947,5 +996,62 @@ mod tests {
 
         // Cancellation returns None
         assert!(index.frequency_table(&result, 2, &|| true).is_none());
+        assert!(!freq.truncated);
+    }
+
+    #[test]
+    fn frequency_table_limited_truncates_preserves_unique_count_and_sorts_by_sort_key() {
+        let mut result = results(&[
+            ["10", "1", "a"],
+            ["2", "1", "b"],
+            ["0x10", "1", "c"],
+            ["255", "1", "d"],
+            ["0xff", "1", "e"],
+            ["10", "1", "f"],
+        ]);
+        result.columns = vec!["PID".into(), "PPID".into(), "Name".into()];
+        let none = HashSet::new();
+        let index = Index::build(&result, "", None, false, None, &none);
+
+        // Full order on PID: "10" (count 2), then count-1 ties sorted numerically:
+        // "2", "0x10" (16), then "0xff" / "255" (both 255, tie-broken lexicographically).
+        let full = index
+            .frequency_table_limited(&result, 0, 10, &|| false)
+            .unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.total_rows, 6);
+        assert_eq!(full.unique_values, 5);
+        assert_eq!(
+            full.entries
+                .iter()
+                .map(|e| (e.value.as_str(), e.count))
+                .collect::<Vec<_>>(),
+            vec![("10", 2), ("2", 1), ("0x10", 1), ("0xff", 1), ("255", 1)]
+        );
+
+        // Limited to top 3 entries -> keeps true unique_values=5, sets truncated=true.
+        let capped = index
+            .frequency_table_limited(&result, 0, 3, &|| false)
+            .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.total_rows, 6);
+        assert_eq!(capped.unique_values, 5);
+        assert_eq!(capped.entries.len(), 3);
+        assert_eq!(
+            capped
+                .entries
+                .iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10", "2", "0x10"]
+        );
+
+        // Limit 0 still reports true unique_values and truncated=true without panicking.
+        let zero = index
+            .frequency_table_limited(&result, 0, 0, &|| false)
+            .unwrap();
+        assert!(zero.truncated);
+        assert_eq!(zero.unique_values, 5);
+        assert!(zero.entries.is_empty());
     }
 }

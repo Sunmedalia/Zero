@@ -179,6 +179,7 @@ pub(super) enum Dialog {
         tab: workbench::InspectorTab,
         scroll: usize,
         selected_field: usize,
+        selected_slot: usize,
     },
     Detail {
         title: &'static str,

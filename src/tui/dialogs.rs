@@ -201,7 +201,15 @@ impl App {
                     tab,
                     scroll,
                     selected_field,
-                } => self.draw_memory_inspector(frame, popup, *tab, *scroll, *selected_field),
+                    selected_slot,
+                } => self.draw_memory_inspector(
+                    frame,
+                    popup,
+                    *tab,
+                    *scroll,
+                    *selected_field,
+                    *selected_slot,
+                ),
                 Dialog::GenerateSymbols { .. } => self.draw_generation(frame, popup, dialog),
                 Dialog::KernelPackages { packages, selected } => {
                     self.draw_kernel_packages(frame, popup, packages, *selected)

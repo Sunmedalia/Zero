@@ -2152,6 +2152,38 @@ fn inspect_telescope_cli_and_mcp_expand_pointer_chains_and_validate_depth() -> R
     assert_eq!(slots[0]["preview"]["text"], "telescope-ok");
     assert_eq!(slots[1]["stop_reason"], "cycle");
     assert_eq!(replies[1]["result"]["isError"], true);
+
+    // CLI inspect also strictly rejects out-of-range --telescope-depth (0 and 99) instead of clamping.
+    for bad_depth in ["0", "99"] {
+        let bad_out = std::process::Command::new(env!("CARGO_BIN_EXE_zero"))
+            .current_dir(dir.path())
+            .args([
+                "--offline",
+                "inspect",
+                "--image",
+                "phys.raw",
+                "--space",
+                "physical",
+                "--address",
+                "0x0",
+                "--length",
+                "16",
+                "--view",
+                "telescope",
+                "--telescope-depth",
+                bad_depth,
+            ])
+            .output()?;
+        assert!(
+            !bad_out.status.success(),
+            "expected failure for --telescope-depth {bad_depth}"
+        );
+        let stderr = String::from_utf8_lossy(&bad_out.stderr);
+        assert!(
+            stderr.contains("telescope_depth"),
+            "depth={bad_depth} stderr={stderr}"
+        );
+    }
     Ok(())
 }
 

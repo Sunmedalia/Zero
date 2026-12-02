@@ -644,14 +644,45 @@ impl Windows<'_> {
     pub(super) fn vads(&self, p: &Process, job: &Job) -> Result<Vec<Vad>> {
         self.vads_partial(p, job, None)
     }
-    /// Collect one process's VAD ranges for inspector region annotation.
-    pub(crate) fn inspect_process_vads(&self, p: &Process, job: &Job) -> Result<Vec<VadRegion>> {
-        let Ok(vads) = self.vads_partial(p, job, None) else {
-            job.check()?;
-            return Ok(Vec::new());
+    /// Collect one process's VAD ranges and append any partial/truncation diagnostics
+    /// for inspector region annotation.
+    pub(crate) fn inspect_process_vads(
+        &self,
+        p: &Process,
+        job: &Job,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Vec<VadRegion>> {
+        const LIMIT: usize = 65_536;
+        let mut dummy = self.result(Plugin::WinVadinfo);
+        let vads = match self.vads_partial(p, job, Some(&mut dummy)) {
+            Ok(vads) => vads,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("进程 VAD 标注失败: {err:#}"));
+                return Ok(Vec::new());
+            }
         };
-        let mut out = Vec::with_capacity(vads.len().min(65_536));
-        for v in vads.into_iter().take(65_536) {
+        if !dummy.diagnostics.is_empty() {
+            diagnostics.push(format!(
+                "进程 VAD 标注部分缺失 ({} 条): {}",
+                dummy.diagnostics.len(),
+                dummy
+                    .diagnostics
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if vads.len() > LIMIT {
+            diagnostics.push(format!(
+                "进程 VAD 标注达到上限 {LIMIT} 条（共 {} 条，其余区间未载入）",
+                vads.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(vads.len().min(LIMIT));
+        for v in vads.into_iter().take(LIMIT) {
             job.check()?;
             if v.start < v.end {
                 let rwx = match v.protection & 7 {
@@ -1381,6 +1412,32 @@ mod tests {
             pdb: PdbIdentity::from_isf(&isf).unwrap(),
         };
         assert!(engine.vads(&process, &Job::default()).is_err());
+
+        // inspect_process_vads must pass a diagnostic collector to vads_partial so a single
+        // unreadable/invalid VAD child does not wipe the entire process's VAD annotations.
+        let mut partial = b.clone();
+        // Reset LeftChild (0xb000) to 0 and point RightChild (0xb008) to an unmapped kernel VA.
+        put(&mut partial, 0xb000, 0);
+        put(&mut partial, 0xb008, K + 0x99_0000);
+        let partial_img = image(&partial);
+        let partial_engine = Windows {
+            vm: Memory::new(&partial_img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        assert!(partial_engine.vads(&process, &Job::default()).is_err());
+        let mut diagnostics = Vec::new();
+        let regions = partial_engine
+            .inspect_process_vads(&process, &Job::default(), &mut diagnostics)
+            .unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!((regions[0].start, regions[0].end), (4096, 16384));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("进程 VAD 标注部分缺失")),
+            "{diagnostics:?}"
+        );
     }
 }
 

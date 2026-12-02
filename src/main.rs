@@ -718,6 +718,7 @@ fn main() -> Result<()> {
     }) = &cli.command
     {
         zero_tui::inspector::validate_space(*space, *pid)?;
+        zero_tui::inspector::validate_telescope_depth(*telescope_depth)?;
         anyhow::ensure!(cli.addresses.len() <= 1, "inspect 只接受一个 --address");
         let job = Job::new(|s| eprintln!("{s}"));
         let symbols = symbols

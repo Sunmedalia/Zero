@@ -324,19 +324,38 @@ impl Linux<'_> {
             job,
         )
     }
-    /// Collect loaded Linux kernel module address ranges for inspector region annotation.
-    pub(crate) fn inspect_module_regions(&self, job: &Job) -> Result<Vec<(u64, u64, String)>> {
-        let Ok(modules) = self.listed_modules(job) else {
-            job.check()?;
-            return Ok(Vec::new());
+    /// Collect loaded Linux kernel module address ranges and append partial/truncation diagnostics
+    /// for inspector region annotation.
+    pub(crate) fn inspect_module_regions(
+        &self,
+        job: &Job,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Vec<(u64, u64, String)>> {
+        const LIMIT: usize = 4096;
+        let modules = match self.listed_modules(job) {
+            Ok(modules) => modules,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Linux 内核模块标注失败: {err:#}"));
+                return Ok(Vec::new());
+            }
         };
+        if modules.len() > LIMIT {
+            diagnostics.push(format!(
+                "Linux 内核模块标注达到上限 {LIMIT} 条（共 {} 条，其余模块未载入）",
+                modules.len()
+            ));
+        }
         let mut out = Vec::new();
-        for module in modules.into_iter().take(4096) {
+        let mut skipped = 0usize;
+        for module in modules.into_iter().take(LIMIT) {
             job.check()?;
             let Ok((start, end)) = self.module_range(module) else {
+                skipped += 1;
                 continue;
             };
             if start >= end {
+                skipped += 1;
                 continue;
             }
             let name = self
@@ -345,6 +364,9 @@ impl Linux<'_> {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("module@{module:#x}"));
             out.push((start, end, name));
+        }
+        if skipped > 0 {
+            diagnostics.push(format!("Linux 内核模块标注跳过 {skipped} 个不可读区间"));
         }
         Ok(out)
     }

@@ -466,6 +466,7 @@ impl App {
                 tab: InspectorTab::Hex,
                 scroll: 0,
                 selected_field: 0,
+                selected_slot: 0,
             });
         } else {
             self.open_input(InputKind::InspectAddress);
@@ -480,6 +481,7 @@ impl App {
             tab,
             scroll: 0,
             selected_field: 0,
+            selected_slot: 0,
         });
         self.start_work(Work::Inspect(query, tab));
     }
@@ -548,6 +550,7 @@ impl App {
         tab: InspectorTab,
         scroll: usize,
         selected_field: usize,
+        selected_slot: usize,
     ) {
         let inner_width = popup.width.saturating_sub(2) as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -791,7 +794,7 @@ impl App {
                             Style::default().fg(color_muted()).bg(color_surface()),
                         ));
                         let list_height = body_height.saturating_sub(1).max(1);
-                        let sel = selected_field.min(report.telescope.len().saturating_sub(1));
+                        let sel = selected_slot.min(report.telescope.len().saturating_sub(1));
                         let start = if sel >= scroll + list_height {
                             sel + 1 - list_height
                         } else if sel < scroll {
@@ -938,26 +941,39 @@ impl App {
             tab,
             scroll,
             selected_field,
+            selected_slot,
         } = &mut dialog
         else {
             self.dialog = Some(dialog);
             return;
         };
 
+        let clamp_field = |cur: &mut usize, report: Option<&crate::inspector::InspectReport>| {
+            let max = report
+                .and_then(|r| r.structure.as_ref())
+                .map_or(0, |s| s.fields.len().saturating_sub(1));
+            *cur = (*cur).min(max);
+        };
+        let clamp_slot = |cur: &mut usize, report: Option<&crate::inspector::InspectReport>| {
+            let max = report.map_or(0, |r| r.telescope.len().saturating_sub(1));
+            *cur = (*cur).min(max);
+        };
+
         match key.code {
             KeyCode::Char('1') => {
                 *tab = InspectorTab::Hex;
+                clamp_field(selected_field, self.inspector_report.as_deref());
                 *scroll = self.sync_hex_scroll_to_field(*selected_field);
             }
             KeyCode::Char('2') => {
                 *tab = InspectorTab::Struct;
-                let max = self
-                    .inspector_report
-                    .as_ref()
-                    .and_then(|r| r.structure.as_ref())
-                    .map_or(0, |s| s.fields.len().saturating_sub(1));
-                *selected_field = (*selected_field).min(max);
+                clamp_field(selected_field, self.inspector_report.as_deref());
                 *scroll = 0;
+                sync_list_scroll(
+                    *selected_field,
+                    scroll,
+                    self.inspector_list_height(InspectorTab::Struct),
+                );
             }
             KeyCode::Char('3') => {
                 *tab = InspectorTab::Disasm;
@@ -965,12 +981,13 @@ impl App {
             }
             KeyCode::Char('4') => {
                 *tab = InspectorTab::Telescope;
-                let max = self
-                    .inspector_report
-                    .as_ref()
-                    .map_or(0, |r| r.telescope.len().saturating_sub(1));
-                *selected_field = (*selected_field).min(max);
+                clamp_slot(selected_slot, self.inspector_report.as_deref());
                 *scroll = 0;
+                sync_list_scroll(
+                    *selected_slot,
+                    scroll,
+                    self.inspector_list_height(InspectorTab::Telescope),
+                );
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 *tab = if key.code == KeyCode::BackTab {
@@ -978,23 +995,32 @@ impl App {
                 } else {
                     tab.next()
                 };
-                if *tab == InspectorTab::Hex {
-                    *scroll = self.sync_hex_scroll_to_field(*selected_field);
-                } else {
-                    let max = match *tab {
-                        InspectorTab::Struct => self
-                            .inspector_report
-                            .as_ref()
-                            .and_then(|r| r.structure.as_ref())
-                            .map_or(0, |s| s.fields.len().saturating_sub(1)),
-                        InspectorTab::Telescope => self
-                            .inspector_report
-                            .as_ref()
-                            .map_or(0, |r| r.telescope.len().saturating_sub(1)),
-                        _ => 0,
-                    };
-                    *selected_field = (*selected_field).min(max);
-                    *scroll = 0;
+                match *tab {
+                    InspectorTab::Hex => {
+                        clamp_field(selected_field, self.inspector_report.as_deref());
+                        *scroll = self.sync_hex_scroll_to_field(*selected_field);
+                    }
+                    InspectorTab::Struct => {
+                        clamp_field(selected_field, self.inspector_report.as_deref());
+                        *scroll = 0;
+                        sync_list_scroll(
+                            *selected_field,
+                            scroll,
+                            self.inspector_list_height(InspectorTab::Struct),
+                        );
+                    }
+                    InspectorTab::Disasm => {
+                        *scroll = 0;
+                    }
+                    InspectorTab::Telescope => {
+                        clamp_slot(selected_slot, self.inspector_report.as_deref());
+                        *scroll = 0;
+                        sync_list_scroll(
+                            *selected_slot,
+                            scroll,
+                            self.inspector_list_height(InspectorTab::Telescope),
+                        );
+                    }
                 }
             }
             KeyCode::Char('n') if *tab == InspectorTab::Hex => {
@@ -1004,7 +1030,8 @@ impl App {
                     .and_then(|r| r.structure.as_ref())
                     && !st.fields.is_empty()
                 {
-                    *selected_field = (*selected_field + 1) % st.fields.len();
+                    let cur = (*selected_field).min(st.fields.len() - 1);
+                    *selected_field = (cur + 1) % st.fields.len();
                     *scroll = self.sync_hex_scroll_to_field(*selected_field);
                 }
             }
@@ -1015,10 +1042,11 @@ impl App {
                     .and_then(|r| r.structure.as_ref())
                     && !st.fields.is_empty()
                 {
-                    *selected_field = if *selected_field == 0 {
+                    let cur = (*selected_field).min(st.fields.len() - 1);
+                    *selected_field = if cur == 0 {
                         st.fields.len() - 1
                     } else {
-                        *selected_field - 1
+                        cur - 1
                     };
                     *scroll = self.sync_hex_scroll_to_field(*selected_field);
                 }
@@ -1129,7 +1157,7 @@ impl App {
                 let target = self
                     .inspector_report
                     .as_ref()
-                    .and_then(|r| r.telescope.get(*selected_field))
+                    .and_then(|r| r.telescope.get(*selected_slot))
                     .and_then(|slot| slot.follow_address);
                 if let Some(addr) = target {
                     self.push_inspector_history(*tab);
@@ -1141,50 +1169,162 @@ impl App {
                     return;
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if matches!(*tab, InspectorTab::Struct | InspectorTab::Telescope) {
+            KeyCode::Up | KeyCode::Char('k') => match *tab {
+                InspectorTab::Struct => {
                     *selected_field = selected_field.saturating_sub(1);
-                } else {
+                    sync_list_scroll(
+                        *selected_field,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Struct),
+                    );
+                }
+                InspectorTab::Telescope => {
+                    *selected_slot = selected_slot.saturating_sub(1);
+                    sync_list_scroll(
+                        *selected_slot,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Telescope),
+                    );
+                }
+                InspectorTab::Hex | InspectorTab::Disasm => {
                     *scroll = scroll.saturating_sub(1);
                 }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(max) = self.inspector_selectable_max(*tab) {
+            },
+            KeyCode::Down | KeyCode::Char('j') => match *tab {
+                InspectorTab::Struct => {
+                    let max = self.inspector_selectable_max(*tab).unwrap_or(0);
                     *selected_field = selected_field.saturating_add(1).min(max);
-                } else {
+                    sync_list_scroll(
+                        *selected_field,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Struct),
+                    );
+                }
+                InspectorTab::Telescope => {
+                    let max = self.inspector_selectable_max(*tab).unwrap_or(0);
+                    *selected_slot = selected_slot.saturating_add(1).min(max);
+                    sync_list_scroll(
+                        *selected_slot,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Telescope),
+                    );
+                }
+                InspectorTab::Hex | InspectorTab::Disasm => {
                     let max = self.inspector_max_scroll(*tab);
                     *scroll = scroll.saturating_add(1).min(max);
                 }
-            }
-            KeyCode::PageUp => {
-                if matches!(*tab, InspectorTab::Struct | InspectorTab::Telescope) {
+            },
+            KeyCode::PageUp => match *tab {
+                InspectorTab::Struct => {
                     *selected_field = selected_field.saturating_sub(10);
-                } else {
+                    sync_list_scroll(
+                        *selected_field,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Struct),
+                    );
+                }
+                InspectorTab::Telescope => {
+                    *selected_slot = selected_slot.saturating_sub(10);
+                    sync_list_scroll(
+                        *selected_slot,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Telescope),
+                    );
+                }
+                InspectorTab::Hex | InspectorTab::Disasm => {
                     *scroll = scroll.saturating_sub(10);
                 }
-            }
-            KeyCode::PageDown => {
-                if let Some(max) = self.inspector_selectable_max(*tab) {
+            },
+            KeyCode::PageDown => match *tab {
+                InspectorTab::Struct => {
+                    let max = self.inspector_selectable_max(*tab).unwrap_or(0);
                     *selected_field = selected_field.saturating_add(10).min(max);
-                } else {
+                    sync_list_scroll(
+                        *selected_field,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Struct),
+                    );
+                }
+                InspectorTab::Telescope => {
+                    let max = self.inspector_selectable_max(*tab).unwrap_or(0);
+                    *selected_slot = selected_slot.saturating_add(10).min(max);
+                    sync_list_scroll(
+                        *selected_slot,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Telescope),
+                    );
+                }
+                InspectorTab::Hex | InspectorTab::Disasm => {
                     let max = self.inspector_max_scroll(*tab);
                     *scroll = scroll.saturating_add(10).min(max);
                 }
-            }
+            },
             KeyCode::Home => {
                 *scroll = 0;
-                *selected_field = 0;
-            }
-            KeyCode::End => {
-                if let Some(max) = self.inspector_selectable_max(*tab) {
-                    *selected_field = max;
-                } else {
-                    *scroll = self.inspector_max_scroll(*tab);
+                match *tab {
+                    InspectorTab::Struct => *selected_field = 0,
+                    InspectorTab::Telescope => *selected_slot = 0,
+                    InspectorTab::Hex | InspectorTab::Disasm => {}
                 }
             }
+            KeyCode::End => match *tab {
+                InspectorTab::Struct => {
+                    let max = self.inspector_selectable_max(*tab).unwrap_or(0);
+                    *selected_field = max;
+                    sync_list_scroll(
+                        *selected_field,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Struct),
+                    );
+                }
+                InspectorTab::Telescope => {
+                    let max = self.inspector_selectable_max(*tab).unwrap_or(0);
+                    *selected_slot = max;
+                    sync_list_scroll(
+                        *selected_slot,
+                        scroll,
+                        self.inspector_list_height(InspectorTab::Telescope),
+                    );
+                }
+                InspectorTab::Hex | InspectorTab::Disasm => {
+                    *scroll = self.inspector_max_scroll(*tab);
+                }
+            },
             _ => {}
         }
         self.dialog = Some(dialog);
+    }
+
+    fn inspector_list_height(&self, tab: InspectorTab) -> usize {
+        let popup = self.hits.borrow().popup;
+        if popup.height == 0 {
+            return 10;
+        }
+        let header_lines = match &self.inspector_report {
+            Some(report) => {
+                4 + usize::from(!report.translations.is_empty())
+                    + usize::from(!report.diagnostics.is_empty())
+            }
+            None => 4,
+        };
+        let body_height = usize::from(popup.height.saturating_sub(2)).saturating_sub(header_lines);
+        match tab {
+            InspectorTab::Struct => {
+                let avail = body_height.saturating_sub(1);
+                let has_bytes = self
+                    .inspector_report
+                    .as_ref()
+                    .is_some_and(|r| !r.bytes.is_empty());
+                if avail >= 8 && has_bytes {
+                    let strip = (avail / 3).clamp(2, 4);
+                    avail.saturating_sub(strip + 1).max(2)
+                } else {
+                    avail.max(1)
+                }
+            }
+            InspectorTab::Telescope => body_height.saturating_sub(1).max(1),
+            InspectorTab::Hex | InspectorTab::Disasm => body_height.max(1),
+        }
     }
 
     fn inspector_selectable_max(&self, tab: InspectorTab) -> Option<usize> {
@@ -1222,13 +1362,21 @@ impl App {
     /// Open a VisiData-style descending Frequency Table for `column` (or the
     /// currently selected/sorted/leftmost visible column) over the current filtered index.
     pub(super) fn open_frequency_table(&mut self, column: Option<usize>) {
+        let _ = self.try_open_frequency_table(column);
+    }
+
+    fn try_open_frequency_table(&mut self, column: Option<usize>) -> bool {
         let Some(result) = self.result() else {
             self.status = "尚无结果；先运行插件".into();
-            return;
+            return false;
         };
         if result.columns.is_empty() {
             self.status = "当前结果不包含列".into();
-            return;
+            return false;
+        }
+        if self.view_pending() {
+            self.status = "结果索引构建中，请等待完成后再统计频次".into();
+            return false;
         }
         let col_count = result.columns.len();
         let target_col = column
@@ -1236,16 +1384,39 @@ impl App {
             .unwrap_or(0)
             .min(col_count.saturating_sub(1));
         let rows = self.visible();
+        if self.view_pending() {
+            self.status = "结果索引构建中，请等待完成后再统计频次".into();
+            return false;
+        }
         let Some(table) = rows.index.frequency_table(result, target_col, &|| false) else {
             self.status = "频次统计未能完成".into();
-            return;
+            return false;
         };
         self.selected_column = Some(target_col);
+        if table.truncated {
+            self.status = format!(
+                "频次聚合共 {} 个唯一值，已截断仅展示前 {} 项",
+                table.unique_values,
+                table.entries.len()
+            );
+        }
         self.dialog = Some(Dialog::Frequency {
             table,
             selected: 0,
             scroll: 0,
         });
+        true
+    }
+
+    fn frequency_visible_rows(&self) -> usize {
+        let hits = self.hits.borrow();
+        if hits.popup_list.height > 2 {
+            usize::from(hits.popup_list.height - 2)
+        } else if hits.popup.height > 4 {
+            usize::from(hits.popup.height - 4)
+        } else {
+            10
+        }
     }
 
     pub(super) fn draw_frequency_dialog(
@@ -1266,10 +1437,15 @@ impl App {
         } else {
             escaped(&self.query)
         };
+        let truncated_note = if table.truncated {
+            format!("（已截断，仅展示前 {} 项）", table.entries.len())
+        } else {
+            String::new()
+        };
         lines.push(Line::styled(
             truncate_with_ellipsis(
                 &format!(
-                    "共 {} 行 · {} 个唯一值 · 当前筛选: {query_desc}",
+                    "共 {} 行 · {} 个唯一值{truncated_note} · 当前筛选: {query_desc}",
                     table.total_rows, table.unique_values
                 ),
                 inner_width.max(8),
@@ -1288,10 +1464,10 @@ impl App {
         let fixed_tail = 2 + 7 + 2 + 6 + if bar_budget > 0 { 2 + bar_budget } else { 0 };
         let val_width = inner_width.saturating_sub(2 + fixed_tail).clamp(8, 44);
         let header_line = format!(
-            "  {}  {:>7}  {:>6}{}",
+            "  {}  {}  {}{}",
             pad_display_width("值", val_width),
-            "频次",
-            "占比",
+            pad_display_width_left("频次", 7),
+            pad_display_width_left("占比", 6),
             if bar_budget > 0 { "  分布" } else { "" }
         );
         lines.push(Line::styled(
@@ -1469,24 +1645,23 @@ impl App {
         };
 
         let len = table.entries.len();
+        let visible = self.frequency_visible_rows();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *selected = selected.saturating_sub(1);
-                if *selected < *scroll {
-                    *scroll = *selected;
-                }
+                sync_list_scroll(*selected, scroll, visible);
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 *selected = selected.saturating_add(1).min(len.saturating_sub(1));
+                sync_list_scroll(*selected, scroll, visible);
             }
             KeyCode::PageUp => {
                 *selected = selected.saturating_sub(10);
-                if *selected < *scroll {
-                    *scroll = *selected;
-                }
+                sync_list_scroll(*selected, scroll, visible);
             }
             KeyCode::PageDown => {
                 *selected = selected.saturating_add(10).min(len.saturating_sub(1));
+                sync_list_scroll(*selected, scroll, visible);
             }
             KeyCode::Home => {
                 *selected = 0;
@@ -1494,21 +1669,24 @@ impl App {
             }
             KeyCode::End => {
                 *selected = len.saturating_sub(1);
+                sync_list_scroll(*selected, scroll, visible);
             }
             KeyCode::Left | KeyCode::BackTab => {
                 let col_count = self.result().map_or(0, |r| r.columns.len());
                 if col_count > 1 {
                     let prev_col = (table.column_index + col_count - 1) % col_count;
-                    self.open_frequency_table(Some(prev_col));
-                    return;
+                    if self.try_open_frequency_table(Some(prev_col)) {
+                        return;
+                    }
                 }
             }
             KeyCode::Right | KeyCode::Tab => {
                 let col_count = self.result().map_or(0, |r| r.columns.len());
                 if col_count > 1 {
                     let next_col = (table.column_index + 1) % col_count;
-                    self.open_frequency_table(Some(next_col));
-                    return;
+                    if self.try_open_frequency_table(Some(next_col)) {
+                        return;
+                    }
                 }
             }
             KeyCode::Enter => {
@@ -1556,12 +1734,30 @@ impl App {
     }
 }
 
+fn sync_list_scroll(selected: usize, scroll: &mut usize, visible: usize) {
+    let visible = visible.max(1);
+    if selected < *scroll {
+        *scroll = selected;
+    } else if selected >= scroll.saturating_add(visible) {
+        *scroll = selected.saturating_add(1).saturating_sub(visible);
+    }
+}
+
 fn pad_display_width(text: &str, target: usize) -> String {
     let w = Span::raw(text).width();
     if w >= target {
         text.to_owned()
     } else {
         format!("{text}{}", " ".repeat(target - w))
+    }
+}
+
+fn pad_display_width_left(text: &str, target: usize) -> String {
+    let w = Span::raw(text).width();
+    if w >= target {
+        text.to_owned()
+    } else {
+        format!("{}{text}", " ".repeat(target - w))
     }
 }
 
@@ -1582,8 +1778,13 @@ fn frequency_bar(count: usize, max_count: usize, width: usize) -> String {
 }
 
 fn format_frequency_text(table: &crate::result_view::FrequencyTable, query: &str) -> String {
+    let truncated_note = if table.truncated {
+        format!(" · 已截断仅展示前 {} 项", table.entries.len())
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "频次聚合 · 列: {} (共 {} 行 · {} 个唯一值)\n",
+        "频次聚合 · 列: {} (共 {} 行 · {} 个唯一值{truncated_note})\n",
         escaped(&table.column_name),
         table.total_rows,
         table.unique_values
@@ -1765,6 +1966,7 @@ mod tests {
             tab: InspectorTab::Struct,
             scroll: 0,
             selected_field: 0,
+            selected_slot: 0,
         });
 
         let terminal = render_terminal(&app, 110, 32);
@@ -1840,6 +2042,7 @@ mod tests {
             tab: InspectorTab::Struct,
             scroll: 0,
             selected_field: 1, // `comm` at offset +0x10..+0x14 ("sshd")
+            selected_slot: 0,
         });
 
         // Switch from Struct to Hex via '1' -> keeps selected field linkage & highlights its bytes.
@@ -1897,6 +2100,7 @@ mod tests {
                     tab,
                     scroll: 0,
                     selected_field: 0,
+                    selected_slot: 0,
                 });
                 terminal.draw(|frame| app.draw(frame)).unwrap();
                 let popup = app.hits.borrow().popup;
@@ -1944,6 +2148,7 @@ mod tests {
             tab: InspectorTab::Hex,
             scroll: 0,
             selected_field: 0,
+            selected_slot: 0,
         });
 
         // Go back with Left -> pops q_a from history and pushes q_b to forward stack.
@@ -2101,6 +2306,7 @@ mod tests {
             tab: InspectorTab::Hex,
             scroll: 0,
             selected_field: 0,
+            selected_slot: 0,
         });
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let tele_btn = app
@@ -2124,5 +2330,208 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn memory_inspector_separates_struct_field_and_telescope_slot_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            dir.path().to_path_buf(),
+            dir.path().join("cache"),
+            Settings::default(),
+        );
+        let mut report = sample_inspector_report();
+        // Add extra telescope slots so telescope has 4 slots while struct only has 2 fields.
+        for idx in 2..4usize {
+            let addr = 0xffff_8880_0000_1000u64 + (idx as u64) * 8;
+            report.telescope.push(TelescopeSlot {
+                index: idx,
+                offset: (idx as u64) * 8,
+                address: addr,
+                word_size: 8,
+                valid: true,
+                raw_value: Some(0x1000 + idx as u64),
+                annotation: None,
+                hops: Vec::new(),
+                stop_reason: TelescopeStopReason::Value,
+                cycle_target: None,
+                preview: None,
+                follow_address: None,
+            });
+        }
+        app.inspector_report = Some(Arc::new(report));
+        app.dialog = Some(Dialog::MemoryInspector {
+            tab: InspectorTab::Struct,
+            scroll: 0,
+            selected_field: 1, // `comm`
+            selected_slot: 0,
+        });
+
+        // Switch to Telescope ('4') and move selected_slot to high index 3 (out of Struct's 0..2).
+        app.dialog_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        for _ in 0..3 {
+            app.dialog_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::MemoryInspector {
+                tab: InspectorTab::Telescope,
+                selected_field: 1,
+                selected_slot: 3,
+                ..
+            })
+        ));
+
+        // Switch from Telescope to Hex ('1'): Struct<->Hex linkage keeps field 1 (`comm`) intact!
+        app.dialog_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::MemoryInspector {
+                tab: InspectorTab::Hex,
+                selected_field: 1,
+                selected_slot: 3,
+                ..
+            })
+        ));
+        let terminal = render_terminal(&app, 110, 32);
+        let hex_screen = compact_screen(&terminal);
+        assert!(hex_screen.contains("联动字段:comm"), "{hex_screen}");
+
+        // Pressing 'p' in Hex immediately steps from field 1 (`comm`) to field 0 (`parent`)
+        // without wasting a keypress on an out-of-range Telescope slot index.
+        app.dialog_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::MemoryInspector {
+                tab: InspectorTab::Hex,
+                selected_field: 0,
+                selected_slot: 3,
+                ..
+            })
+        ));
+
+        // Switching back to Telescope via BackTab preserves selected_slot == 3.
+        app.dialog_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::MemoryInspector {
+                tab: InspectorTab::Telescope,
+                selected_field: 0,
+                selected_slot: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn frequency_table_guards_view_pending_aligns_cjk_headers_syncs_scroll_and_shows_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            dir.path().to_path_buf(),
+            dir.path().join("cache"),
+            Settings::default(),
+        );
+        app.page = Page::Analysis;
+        app.focus = Focus::Content;
+        app.plugin = Plugin::Pslist;
+        let rows = (0..30usize)
+            .map(|i| vec![i.to_string(), "1".into(), format!("proc_{i:02}")])
+            .collect();
+        let result = Results {
+            plugin: Plugin::Pslist.name().into(),
+            columns: vec!["PID".into(), "PPID".into(), "Name".into()],
+            rows,
+            complete: true,
+            diagnostics: Vec::new(),
+            banner: String::new(),
+            symbol: String::new(),
+            page_table: 0,
+            historical: false,
+            system: "linux".into(),
+            kernel_identity: serde_json::Value::Null,
+        };
+        app.results
+            .insert(Plugin::Pslist.name().into(), Arc::new(result));
+
+        // 1. Guard against async ViewJob in flight: must not open Frequency dialog on stale rows.
+        let key = app.index_key(app.result_shared());
+        let (_tx, rx) = mpsc::channel();
+        *app.view_job.borrow_mut() = Some(ViewJob {
+            key,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            receiver: rx,
+        });
+        assert!(app.view_pending());
+        app.key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        assert!(app.dialog.is_none());
+        assert!(app.status.contains("结果索引构建中"), "{}", app.status);
+
+        // Clear view_job and open normally.
+        *app.view_job.borrow_mut() = None;
+        app.selected_column = Some(2);
+        app.key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        assert!(matches!(app.dialog, Some(Dialog::Frequency { .. })));
+
+        // 2. Display-width right alignment for CJK headers matches data row column positions.
+        assert_eq!(Span::raw(pad_display_width_left("频次", 7)).width(), 7);
+        assert_eq!(Span::raw(pad_display_width_left("占比", 6)).width(), 6);
+        let terminal = render_terminal(&app, 100, 16);
+        let buf = terminal.backend().buffer();
+        let popup = app.hits.borrow().popup;
+        let header_y = popup.y + 2;
+        let first_row_y = popup.y + 3;
+        let find_x = |y: u16, needle: &str| -> Option<u16> {
+            (popup.x..popup.right()).find(|&x| buf[(x, y)].symbol() == needle)
+        };
+        let header_dist_x = find_x(header_y, "分").expect("header should show 分布");
+        let row_bar_x = find_x(first_row_y, "█").expect("row 0 should draw full bar");
+        assert_eq!(
+            header_dist_x, row_bar_x,
+            "header '分布' column ({header_dist_x}) must align with data bar column ({row_bar_x})"
+        );
+
+        // 3. Scroll sync on End / PageDown -> Up moves selection cleanly inside viewport.
+        let visible = app.frequency_visible_rows();
+        assert!(visible < 30, "expected scrolling list, visible={visible}");
+        app.dialog_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let scroll_at_end = match &app.dialog {
+            Some(Dialog::Frequency {
+                selected, scroll, ..
+            }) => {
+                assert_eq!(*selected, 29);
+                assert_eq!(*scroll, 30usize.saturating_sub(visible));
+                *scroll
+            }
+            _ => panic!("expected Frequency dialog"),
+        };
+        app.dialog_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        match &app.dialog {
+            Some(Dialog::Frequency {
+                selected, scroll, ..
+            }) => {
+                assert_eq!(*selected, 28);
+                assert_eq!(
+                    *scroll, scroll_at_end,
+                    "Up from bottom must move cursor inside viewport without scrolling immediately"
+                );
+            }
+            _ => panic!("expected Frequency dialog"),
+        }
+
+        // 4. Truncation notice renders in dialog summary and copied text.
+        if let Some(Dialog::Frequency { table, .. }) = app.dialog.as_mut() {
+            table.unique_values = 12_345;
+            table.truncated = true;
+            let text = format_frequency_text(table, "");
+            assert!(text.contains("12345") && text.contains("已截断"), "{text}");
+        }
+        let terminal = render_terminal(&app, 100, 16);
+        let screen = compact_screen(&terminal);
+        assert!(
+            screen.contains("12345个唯一值（已截断，仅展示前30项）"),
+            "{screen}"
+        );
     }
 }

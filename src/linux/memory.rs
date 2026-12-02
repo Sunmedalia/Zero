@@ -33,39 +33,73 @@ struct Histent {
     histnum: u64,
 }
 impl Linux<'_> {
-    /// Collect one process's VMAs (start, end, rwxp permissions, path/label) for inspector annotation.
+    /// Collect one process's VMAs (start, end, rwxp permissions, path/label) and append any
+    /// partial/truncation diagnostics for inspector annotation.
     pub(crate) fn inspect_process_vmas(
         &self,
         task: u64,
         job: &Job,
+        diagnostics: &mut Vec<String>,
     ) -> Result<Vec<(u64, u64, String, String)>> {
-        let Ok(mm) = self.number(task, "task_struct", "mm") else {
-            job.check()?;
-            return Ok(Vec::new());
+        const LIMIT: usize = 65_536;
+        let mm = match self.number(task, "task_struct", "mm") {
+            Ok(mm) => mm,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Linux 进程 VMA 标注读取 mm 失败: {err:#}"));
+                return Ok(Vec::new());
+            }
         };
         if mm == 0 {
             return Ok(Vec::new());
         }
         let mut dummy = self.result(Plugin::Maps);
-        let Ok(nodes) = self.vma_nodes(mm, job, &mut dummy) else {
-            job.check()?;
-            return Ok(Vec::new());
+        let nodes = match self.vma_nodes(mm, job, &mut dummy) {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Linux 进程 VMA 标注失败: {err:#}"));
+                return Ok(Vec::new());
+            }
         };
+        if !dummy.diagnostics.is_empty() {
+            diagnostics.push(format!(
+                "Linux 进程 VMA 标注部分缺失 ({} 条): {}",
+                dummy.diagnostics.len(),
+                dummy
+                    .diagnostics
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if nodes.len() > LIMIT {
+            diagnostics.push(format!(
+                "Linux 进程 VMA 标注达到上限 {LIMIT} 条（共 {} 条，其余区间未载入）",
+                nodes.len()
+            ));
+        }
         let root = self.process_root(task).ok();
         let start_brk = self.number(mm, "mm_struct", "start_brk").ok();
         let brk = self.number(mm, "mm_struct", "brk").ok();
         let start_stack = self.number(mm, "mm_struct", "start_stack").ok();
         let vdso = self.number(mm, "mm_struct", "context.vdso").ok();
         let mut out = Vec::new();
-        for node in nodes.into_iter().take(65_536) {
+        let mut skipped = 0usize;
+        for node in nodes.into_iter().take(LIMIT) {
             job.check()?;
             let Ok(start) = self.number(node, "vm_area_struct", "vm_start") else {
+                skipped += 1;
                 continue;
             };
             let Ok(end) = self.number(node, "vm_area_struct", "vm_end") else {
+                skipped += 1;
                 continue;
             };
             if start >= end {
+                skipped += 1;
                 continue;
             }
             let flags = self.number(node, "vm_area_struct", "vm_flags").unwrap_or(0);
@@ -106,6 +140,9 @@ impl Linux<'_> {
                 }
             };
             out.push((start, end, perm, path));
+        }
+        if skipped > 0 {
+            diagnostics.push(format!("Linux 进程 VMA 标注跳过 {skipped} 个不可读区间"));
         }
         Ok(out)
     }
