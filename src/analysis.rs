@@ -95,6 +95,8 @@ pub struct Options {
     pub arch: crate::windows::Architecture,
     pub pid: Option<u32>,
     pub pids: Vec<u32>,
+    /// Thread ID filter for `windows.callstack`.
+    pub tid: Option<u32>,
     pub maxsize: Option<i64>,
     pub unresolved: bool,
     pub include_threads: bool,
@@ -380,6 +382,10 @@ fn analyze_internal(
     ensure!(
         options.pids.is_empty() || request.plugin.accepts_pid_list(),
         "此插件不支持 PID 列表"
+    );
+    ensure!(
+        options.tid.is_none() || request.plugin == Plugin::WinCallstack,
+        "tid 仅支持 windows.callstack"
     );
     ensure!(
         options.maxsize.is_none()
@@ -757,6 +763,35 @@ mod pe_query_tests {
         assert!(query.validate(Plugin::WinPESymbols).is_ok());
         query.addresses.resize(4097, 0);
         assert!(query.validate(Plugin::WinPESymbols).is_err());
+    }
+
+    #[test]
+    fn tid_option_is_rejected_for_non_callstack_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.raw");
+        let request = Request {
+            image: &missing,
+            symbols: dir.path(),
+            choice: None,
+            plugin: Plugin::WinThreads,
+            cache: dir.path(),
+            use_cache: false,
+            network: false,
+        };
+        let mut session = Session::default();
+        let error = analyze(
+            &mut session,
+            &request,
+            None,
+            &Options {
+                tid: Some(1234),
+                ..Default::default()
+            },
+            &crate::Job::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("windows.callstack"));
     }
 
     #[test]

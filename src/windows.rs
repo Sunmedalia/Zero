@@ -22,6 +22,7 @@ mod address_space;
 mod amcache;
 mod analyze;
 mod artifacts;
+mod callstack;
 mod codec;
 mod compatibility;
 mod compressed;
@@ -73,6 +74,7 @@ mod thread_symbols;
 mod timeline;
 mod truecrypt;
 mod unhooked_system_calls;
+mod unwind;
 mod user_artifacts;
 mod user_layout;
 mod userassist;
@@ -359,6 +361,7 @@ impl Windows<'_> {
             WinCrashinfo => {
                 bail!("windows.crashinfo 仅适用于崩溃转储/小型转储容器，RAW 镜像没有转储头")
             }
+            WinCallstack => self.callstack(options, None, job),
             WinDebugRegisters => self.debug_registers(None, job),
             WinPoolScanner => self.pool_scanner(job),
             WinWindowStations => self.window_stations(job),

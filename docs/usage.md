@@ -1347,3 +1347,29 @@ DriverIrp／DriverModule 的驱动候选与参考共享池约束恢复；DriverS
 - `linux.pagecache.files` / `linux.pagecache.recover_fs`：支持 `--tmpfs-only`（仅限 `tmpfs` 超级块）与 `--archive`（原子流式打包导出 `recovered_fs.tar.gz` / `recovered_tmpfs.tar.gz`，并在 `kernel_identity.recovered_archive` 记录 SHA256 与文件数）。
 - `linux.check_syscall`：64 位 x86 内核同时检查 `ia32_sys_call_table`，并在 ISF 缺失数组长度时提供相邻符号间距与有界 Capstone 反汇编回退（附明确 partial 诊断）。
 - 多 PID 批量筛选：`--pids`（与 `--pid` 取并集）现已覆盖 22 个 Windows 进程插件及 `linux.process_spoofing`、`linux.vmayarascan`。
+
+### Windows 精确调用栈展开（`windows.callstack`）
+
+`windows.callstack`（别名 `windows.callstack.CallStack`）采用纯 Rust 跨架构调用栈展开引擎，支持 Windows 完整／位图崩溃转储（`PAGE/DUMP`、`PAGE/DU64`、`SDMP`/`FDMP`）、内核 triage 转储、用户态 `MDMP` minidump 以及常规 RAW／休眠镜像的活动线程调用栈还原。
+
+```sh
+# 崩溃转储／triage／minidump 故障调用栈
+zero --offline analyze --image crash.dmp --symbols symbols/kernel.json \
+  --plugin windows.callstack --output exports/callstack.json
+# 用户态 minidump（无需内核符号）或按线程 ID 筛选
+zero --offline analyze --image app.dmp --plugin windows.callstack --tid 3060 \
+  --output exports/minidump-callstack.json
+# 常规镜像指定 PID／线程的活动调用栈
+zero --offline analyze --image memory.raw --symbols symbols/kernel.json \
+  --plugin windows.callstack --pids 4,1234 --tid 1238 --output exports/thread-stack.json
+```
+
+输出十列：`PID`、`Process`、`TID`、`Frame`、`IP`、`SP`、`Module`、`Symbol`、`Trust`、`Details`。
+
+- **展开层次与置信度（`Trust`）**：
+  - `context`：第 0 帧直接来自转储头部 `ContextRecord`、triage/minidump `CONTEXT`、KPRCB `ProcessorState.ContextFrame`、`_KTRAP_FRAME` 或 `_KSWITCH_FRAME`。
+  - `unwind_info`：按 PE 异常目录 `.pdata` 精确展开——x64 支持 `RUNTIME_FUNCTION` 二分查找与 `UNWIND_INFO`/`UNWIND_CODE`（`UWOP_PUSH_NONVOL`、`UWOP_ALLOC_LARGE`、`UWOP_ALLOC_SMALL`、`UWOP_SET_FPREG`、`UWOP_SAVE_NONVOL`、`UWOP_SAVE_NONVOL_FAR`、`UWOP_SAVE_XMM128` 跳过、`UWOP_PUSH_MACHFRAME` 与 `UNW_FLAG_CHAININFO` 链式展开）；ARM64 支持打包与扩展 `.xdata` 展开码。
+  - `frame_pointer`：x86 EBP、x64 RBP 或 ARM64 X29/FP 帧指针链展开。
+  - `stack_scan`：缺少或损坏 `.pdata` 且帧链不可用时的有界启发式栈扫描兜底（单步扫描上限 256 个栈字，命中已加载模块后即恢复精确展开，并显式标为部分结果）。
+- **符号与参数**：符号按精确内核 ISF／模块 RSDS PDB（优先）或 PE 导出表（回退）格式化为 `module!symbol+offset`，缺少符号名时显示 `module+rva`。CLI 支持 `--pid`、`--pids` 与 `--tid`；MCP `zero_analyze` 对应 `pid`、`pids`、`tid`；TUI 参数弹窗（`P`）同步提供 PID 列表与 TID 筛选。`windows.crashinfo` 在 `kernel_identity.callstack` 中附带离线故障栈预览与 `windows.callstack` 联动提示。
+- **边界与诊断**：单线程最多展开 128 帧；遇到缺页、损坏 `.pdata`、栈指针循环／倒退或达到帧数上限时保留已展开前缀并标记 `complete: false` 与显式诊断，绝不伪造帧。因可能读取外部模块 PDB，本插件不复用成功结果缓存。

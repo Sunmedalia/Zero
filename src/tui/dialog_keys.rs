@@ -338,6 +338,13 @@ impl App {
                             Default::default()
                         },
                         pids,
+                        tid: if self.plugin == Plugin::WinCallstack
+                            && !fields.at(34)?.trim().is_empty()
+                        {
+                            Some(fields.at(34)?.trim().parse::<u32>().context("TID 无效")?)
+                        } else {
+                            None
+                        },
                         unresolved: self.plugin == Plugin::PsCallStack
                             && fields
                                 .at(16)?
@@ -492,14 +499,14 @@ impl App {
                     )
                     .copied()
                     .unwrap_or(*field);
-                *cursor = if *field != 6 && *field < 34 {
+                *cursor = if *field != 6 && *field < 35 {
                     fields.get(*field).map_or(0, String::len)
                 } else {
                     0
                 };
                 *selected = true;
             } else if *field != 6
-                && *field < 34
+                && *field < 35
                 && let Some(text) = fields.get_mut(*field)
             {
                 edit_input(text, cursor, selected, key);

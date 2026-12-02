@@ -177,7 +177,7 @@ pub(crate) fn analyze_resolved(
             &image.digest,
             &isf.digest,
             &format!(
-                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:maxsize={:?}:filter={:?}:corrupt={}",
+                "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{:?}:{}:{}:{layouts_digest}:pids={:?}:tid={:?}:maxsize={:?}:filter={:?}:corrupt={}",
                 request.plugin.name(),
                 options.pid,
                 options.hive,
@@ -192,6 +192,7 @@ pub(crate) fn analyze_resolved(
                 options.pattern.as_deref().unwrap_or_default(),
                 yara_cache_id,
                 options.pids,
+                options.tid,
                 options.maxsize,
                 options.plugin_filter,
                 options.include_corrupt
@@ -204,6 +205,7 @@ pub(crate) fn analyze_resolved(
         && !matches!(
             request.plugin,
             Plugin::WinPESymbols
+                | Plugin::WinCallstack
                 | Plugin::WinSuspendedThreads
                 | Plugin::WinDebugRegisters
                 | Plugin::WinUnhookedSystemCalls
@@ -260,6 +262,8 @@ pub(crate) fn analyze_resolved(
             Some((request.cache, request.network)),
             job,
         )?
+    } else if request.plugin == Plugin::WinCallstack {
+        engine.callstack(options, Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinDebugRegisters {
         engine.debug_registers(Some((request.cache, request.network)), job)?
     } else if request.plugin == Plugin::WinSuspendedThreads {
@@ -318,6 +322,7 @@ pub(crate) fn analyze_resolved(
         && !matches!(
             request.plugin,
             Plugin::WinPESymbols
+                | Plugin::WinCallstack
                 | Plugin::WinSuspendedThreads
                 | Plugin::WinDebugRegisters
                 | Plugin::WinUnhookedSystemCalls

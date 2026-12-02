@@ -61,7 +61,9 @@ Windows 10 RAW 样本额外验证了 4 个 WOW64 进程（PID 4428、5684、5932
 
 `autoruns` 输出 Run/RunOnce、Winlogon、IFEO 和当前 ControlSet 的服务配置原始值，支持 `--hive` 限定；不会展开环境变量或把所有值判为恶意，也不涵盖所有持久化机制。现代 hive 同时存在新旧 HMAP 字段时优先使用 PermanentBinAddress/BlockOffset；已验证的 Registry 进程映射用于读取其用户地址中的 hive 页。
 
-`crashinfo` 可直接读取容器中的故障码、异常地址和实际保存的控制／整数寄存器组（暂不解析 FP／SIMD／debug 寄存器），无需完整内核符号。PAGE triage 转储支持 x86／x64／ARM64 的虚拟数据块、原始栈范围、异常记录和保存的驱动清单，均有合成测试；调用栈不自动展开。`windows.modules` 在 triage 上只列出保存记录；范围转储使用保存的虚拟地址，沿用统一接口时 `--pid 0` 表示内核范围，实际不建立进程归属。未保存范围报缺页，不补零。summary 类型仍只开放头部。
+`crashinfo` 可直接读取容器中的故障码、异常地址和实际保存的控制／整数寄存器组（暂不解析 FP／SIMD／debug 寄存器），无需完整内核符号，并支持从完整／位图 `PAGE/DUMP`、`PAGE/DU64` 头部提取故障线程 `ContextRecord` 与 `ExceptionRecord`，同时在 `kernel_identity.callstack` 中附带面向 triage／minidump 的故障栈预览与 `windows.callstack` 联动提示。PAGE triage 转储支持 x86／x64／ARM64 的虚拟数据块、原始栈范围、异常记录和保存的驱动清单，均有合成测试。`windows.modules` 在 triage 上只列出保存记录；范围转储使用保存的虚拟地址，沿用统一接口时 `--pid 0` 表示内核范围，实际不建立进程归属。未保存范围报缺页，不补零。summary 类型仍只开放头部。
+
+新增 `windows.callstack` 插件，采用纯 Rust 跨架构调用栈展开引擎（参考 `rust-minidump` Stackwalker）：x64 按 PE `.pdata`（`RUNTIME_FUNCTION` 二分查找）与 `UNWIND_INFO`/`UNWIND_CODE`（含 `UWOP_PUSH_NONVOL`、`UWOP_ALLOC_LARGE`/`SMALL`、`UWOP_SET_FPREG`、`UWOP_SAVE_NONVOL`/`FAR`、`UWOP_SAVE_XMM128` 跳过、`UWOP_PUSH_MACHFRAME`、`UNW_FLAG_CHAININFO`）精确展开；ARM64 支持 `.pdata` 打包与扩展 `.xdata` 展开码及 FP 帧链回退；x86 支持 EBP 帧链与有界启发式栈扫描兜底。每帧显式标注来源置信度（`context` / `unwind_info` / `frame_pointer` / `stack_scan`）并结合精确 PDB/ISF 或 PE 导出表解析为 `module!symbol+offset`，缺页、损坏 `.pdata`、栈循环或超过 128 帧上限均保留已展开前缀并输出显式部分诊断，绝不伪造帧。当前覆盖完整／位图 crashdump、triage 转储、用户态 MDMP minidump 及 RAW 活动线程（支持 `--pid`/`--pids`/`--tid`），均经合成测试验证，矩阵全部标注为 `synthetic`，尚无全量真实转储验收。
 
 公开用户 minidump 验收样本来自 [rust-minidump testdata/test.dmp](https://github.com/rust-minidump/rust-minidump/blob/main/testdata/test.dmp)，Windows XP x86，SHA256 `24b0ea7794b2d2523c46c9aea72c03ccbb0ab88ad76d8258d3752c7b71d233ff`；保存到 `images/rust-minidump-test.dmp` 后随 `make windows-acceptance` 验证异常 `0xc0000005`、地址 `0x40429e` 和三组上下文。合法的重复 UnusedStream 被忽略，非 Windows 平台不会按 Windows minidump 分析。
 
@@ -114,21 +116,21 @@ Windows 10 RAW 样本额外验证了 4 个 WOW64 进程（PID 4428、5684、5932
 <!-- windows-compatibility:start -->
 | 系统 | 构建 | 架构：真实 / 合成 / 待验证 / 不支持插件数 | 真实样本范围 |
 | --- | --- | --- | --- |
-| Windows Server 2003 | 3790 | x86: 26 / 21 / 48 / 9; x64: 0 / 31 / 66 / 7 | 3790 x86 raw |
-| Windows Server 2003 R2 | 3790 | x86: 0 / 26 / 69 / 9; x64: 0 / 31 / 66 / 7 | 待采集 |
-| Windows Server 2008 | 6001, 6002 | x86: 25 / 17 / 53 / 9; x64: 0 / 30 / 68 / 6 | 6001 x86 raw |
-| Windows Server 2008 R2 | 7600, 7601 | x64: 0 / 29 / 69 / 6 | 待采集 |
-| Windows Server 2012 | 9200 | x64: 14 / 23 / 61 / 6 | 9200 x64 raw |
-| Windows Server 2012 R2 | 9600 | x64: 14 / 23 / 61 / 6 | 9600 x64 raw |
-| Windows Server 2016 | 14393 | x64: 2 / 29 / 69 / 4 | 14393 x64 kernel-triage |
-| Windows Server 2019 | 17763 | x64: 14 / 24 / 64 / 2 | 17763 x64 kernel-crash |
-| Windows Server 2022 | 20348 | x64: 14 / 24 / 64 / 2 | 20348 x64 kernel-crash |
-| Windows Server 2025 | 26100 | x64: 0 / 29 / 73 / 2 | 待采集 |
-| Windows 7 | 7600, 7601 | x86: 0 / 24 / 71 / 9; x64: 24 / 19 / 55 / 6 | 7601 x64 raw |
-| Windows 8 | 9200 | x86: 0 / 24 / 71 / 9; x64: 0 / 29 / 69 / 6 | 待采集 |
-| Windows 8.1 | 9600 | x86: 0 / 24 / 71 / 9; x64: 0 / 29 / 69 / 6 | 待采集 |
-| Windows 10 | 10240, 10586, 14393, 15063, 16299, 17134, 17763, 18362, 18363, 19041, 19042, 19043, 19044, 19045 | x86: 0 / 26 / 69 / 9; x64: 54 / 17 / 31 / 2 | 15063 x64 raw, 19041 x64 kernel-crash |
-| Windows 11 | 22000, 22621, 22631, 26100, 26200 | x64: 45 / 22 / 35 / 2 | 22000 x64 raw |
+| Windows Server 2003 | 3790 | x86: 26 / 22 / 48 / 9; x64: 0 / 32 / 66 / 7 | 3790 x86 raw |
+| Windows Server 2003 R2 | 3790 | x86: 0 / 27 / 69 / 9; x64: 0 / 32 / 66 / 7 | 待采集 |
+| Windows Server 2008 | 6001, 6002 | x86: 25 / 18 / 53 / 9; x64: 0 / 31 / 68 / 6 | 6001 x86 raw |
+| Windows Server 2008 R2 | 7600, 7601 | x64: 0 / 30 / 69 / 6 | 待采集 |
+| Windows Server 2012 | 9200 | x64: 14 / 24 / 61 / 6 | 9200 x64 raw |
+| Windows Server 2012 R2 | 9600 | x64: 14 / 24 / 61 / 6 | 9600 x64 raw |
+| Windows Server 2016 | 14393 | x64: 2 / 30 / 69 / 4 | 14393 x64 kernel-triage |
+| Windows Server 2019 | 17763 | x64: 14 / 25 / 64 / 2 | 17763 x64 kernel-crash |
+| Windows Server 2022 | 20348 | x64: 14 / 25 / 64 / 2 | 20348 x64 kernel-crash |
+| Windows Server 2025 | 26100 | x64: 0 / 30 / 73 / 2 | 待采集 |
+| Windows 7 | 7600, 7601 | x86: 0 / 25 / 71 / 9; x64: 24 / 20 / 55 / 6 | 7601 x64 raw |
+| Windows 8 | 9200 | x86: 0 / 25 / 71 / 9; x64: 0 / 30 / 69 / 6 | 待采集 |
+| Windows 8.1 | 9600 | x86: 0 / 25 / 71 / 9; x64: 0 / 30 / 69 / 6 | 待采集 |
+| Windows 10 | 10240, 10586, 14393, 15063, 16299, 17134, 17763, 18362, 18363, 19041, 19042, 19043, 19044, 19045 | x86: 0 / 27 / 69 / 9; x64: 54 / 18 / 31 / 2 | 15063 x64 raw, 19041 x64 kernel-crash |
+| Windows 11 | 22000, 22621, 22631, 26100, 26200 | x64: 45 / 23 / 35 / 2 | 22000 x64 raw |
 <!-- windows-compatibility:end -->
 
 表格由 `python3 scripts/windows_compatibility.py` 生成；`--check` 检查同步状态。构建列表表示识别目标，不能解释为每个构建和插件都已通过真实验收。RAW 和内核 crash 是本轮优先范围，休眠／用户 minidump 沿用既有受限支持；ARM64 沿用既有范围，不计入本轮 x86／x64 矩阵。

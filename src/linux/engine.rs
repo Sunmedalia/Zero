@@ -385,6 +385,7 @@ impl Linux<'_> {
             | WinDriverscan
             | WinSvcscan
             | WinCrashinfo
+            | WinCallstack
             | WinAutoruns
             | WinEnvars
             | WinThreads

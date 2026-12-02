@@ -1,6 +1,6 @@
 //! Microsoft CONTEXT integer/control subsets. Respect ContextFlags, never invent registers.
 use super::*;
-pub(super) fn parse(
+pub(in crate::windows) fn parse(
     bytes: &[u8],
     arch: Architecture,
     tid: Option<u32>,
@@ -89,6 +89,8 @@ pub(super) fn parse(
         thread_id: tid,
         file_offset: offset,
         registers,
+        stack: None,
+        exception: false,
     })
 }
 #[cfg(test)]
