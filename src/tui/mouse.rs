@@ -542,7 +542,10 @@ impl App {
                 && point.y > hits.popup.y
                 && point.y < hits.popup.bottom().saturating_sub(1)
             {
-                let list = if matches!(self.dialog, Some(Dialog::Plugins { .. })) {
+                let list = if matches!(
+                    self.dialog,
+                    Some(Dialog::Plugins { .. } | Dialog::Frequency { .. })
+                ) {
                     hits.popup_list
                 } else {
                     hits.popup
@@ -593,6 +596,12 @@ impl App {
                     }
                     Some(Dialog::Sort { column }) if index < count => {
                         *column = index;
+                        true
+                    }
+                    Some(Dialog::Frequency {
+                        table, selected, ..
+                    }) if index < table.entries.len() => {
+                        *selected = index;
                         true
                     }
                     Some(Dialog::Symbols { labels, selected }) if index < labels.len() => {
@@ -668,6 +677,7 @@ impl App {
                     {
                         self.descending = self.sort == Some(column) && !self.descending;
                         self.sort = Some(column);
+                        self.selected_column = Some(column);
                         self.row = 0;
                     }
                 } else if point.y > hits.result.y + 1
@@ -678,6 +688,13 @@ impl App {
                         && index < hits.row_offset.saturating_add(self.page_rows())
                     {
                         self.row = index;
+                        if let Some(column) = hits
+                            .columns
+                            .iter()
+                            .position(|rect| rect.x <= point.x && point.x < rect.right())
+                        {
+                            self.selected_column = Some(column);
+                        }
                         if let Some(tree) = self.plugin.tree_columns()
                             && self.history.is_none()
                             && hits

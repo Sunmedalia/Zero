@@ -216,6 +216,7 @@ pub(crate) fn fixture() -> (Vec<u8>, Isf) {
     b[0x25000..0x25008].copy_from_slice(b"b=c\0d\0\0\0");
     let isf = Isf {
         slide: std::sync::atomic::AtomicU64::new(0),
+        x86_la57: std::sync::atomic::AtomicBool::new(false),
         validation_diagnostics: Default::default(),
         data,
         label: "fixture".into(),
@@ -701,6 +702,48 @@ fn syscall_table_uses_pointer_width_for_count_stride_and_reads() {
             }
         }
     }
+}
+
+#[test]
+fn check_syscall_covers_ia32_table_and_next_symbol_length_fallback() {
+    let (mut b, mut isf) = fixture();
+    isf.data["base_types"]["pointer"]["size"] = json!(8);
+    // 故意省略 type.count 和 symbol_sizes，验证按下一符号间距推断长度并标注 partial 诊断。
+    isf.data["symbols"]["sys_call_table"] = json!({"address":0x18000});
+    isf.data["symbols"]["ia32_sys_call_table"] = json!({"address":0x18010});
+    isf.data["symbols"]["after_ia32_table"] = json!({"address":0x18020});
+    isf.data["symbols"]["_stext"] = json!({"address":0x19000});
+    isf.data["symbols"]["_etext"] = json!({"address":0x1a000});
+    isf.data["symbols"]["modules"] = json!({"address":0x17000});
+    isf.data["user_types"]["module"] = json!({"size":16,"fields":{
+        "list":{"offset":0,"type":{"kind":"struct","name":"list_head"}}
+    }});
+    put(&mut b, 0x17000, 0x17000);
+    put(&mut b, 0x17008, 0x17000);
+    // sys_call_table[0..2] -> kernel text
+    put(&mut b, 0x18000, 0x19000);
+    put(&mut b, 0x18008, 0x19010);
+    // ia32_sys_call_table[0] -> kernel text, [1] -> outside known ranges (hooked!)
+    put(&mut b, 0x18010, 0x19020);
+    put(&mut b, 0x18018, 0x1c000);
+    let i = image(&b);
+    let linux = engine(&i, &isf);
+    let mut result = linux.result(Plugin::CheckSyscall);
+    linux.check_syscall(&mut result, &Job::default()).unwrap();
+    assert!(!result.complete, "inferred length must mark partial");
+    assert_eq!(result.rows.len(), 4);
+    assert_eq!(result.rows[0][0], "sys_call_table");
+    assert_eq!(result.rows[2][0], "ia32_sys_call_table");
+    assert_eq!(result.rows[3][0], "ia32_sys_call_table");
+    assert_eq!(result.rows[3][5], "OutsideKnownExecutableRanges");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("按下一符号") && d.contains("sys_call_table")),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]

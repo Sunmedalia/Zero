@@ -42,22 +42,73 @@ impl Windows<'_> {
             }
             return Ok(r);
         }
-        let hive = options.hive.context("注册表键查询需要 hive 地址")?;
-        ensure!(hives.contains(&hive), "hive 不在已验证列表中");
-        let hhive = self.field(hive, "_CMHIVE", "Hive")?;
-        let root_cell = self.registry_index(hhive, &options.key, job)?;
-        if !options.recurse {
-            self.emit_printkey_node(hive, hhive, &options.key, root_cell, &mut r, job)?;
+        if let Some(hive) = options.hive {
+            ensure!(hives.contains(&hive), "hive 不在已验证列表中");
+            self.printkey_in_hive(hive, &options.key, options.recurse, &mut r, job)?;
             return Ok(r);
+        }
+        // 未指定 --hive 时自动遍历所有已验证 hive：
+        // 指定 --key 时在各 hive 中查找，单 hive 键不存在跳过；读取损坏 hive 记诊断。
+        for hive in hives {
+            job.check()?;
+            if r.rows.len() >= MAX_OBJECTS {
+                Self::issue(
+                    &mut r,
+                    format!("hive {hive:#x}"),
+                    format!("全 hive 查询达到 {MAX_OBJECTS} 行上限"),
+                );
+                break;
+            }
+            match self.printkey_in_hive(hive, &options.key, options.recurse, &mut r, job) {
+                Ok(()) => {}
+                Err(e) => {
+                    job.check()?;
+                    let msg = format!("{e:#}");
+                    if !options.key.is_empty() && msg.starts_with("注册表键不存在:") {
+                        continue;
+                    }
+                    Self::issue(&mut r, format!("hive {hive:#x}"), msg);
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    fn printkey_in_hive(
+        &self,
+        hive: u64,
+        key: &str,
+        recurse: bool,
+        r: &mut Results,
+        job: &Job,
+    ) -> Result<()> {
+        let hhive = self.field(hive, "_CMHIVE", "Hive")?;
+        let base_root = self.registry_root(hhive)?;
+        let root_cell = if key.is_empty() {
+            base_root
+        } else {
+            let mut probe = self.result(Plugin::WinPrintkey);
+            let res = self.registry_index_partial(hhive, base_root, key, job, &mut probe, false);
+            if !probe.complete {
+                r.complete = false;
+                for diag in probe.diagnostics {
+                    r.diagnostics.push(format!("hive {hive:#x}: {diag}"));
+                }
+            }
+            res?
+        };
+        if !recurse {
+            self.emit_printkey_node(hive, hhive, key, root_cell, r, job)?;
+            return Ok(());
         }
         const MAX_RECURSE_DEPTH: usize = 64;
         let mut seen = HashSet::new();
-        let mut stack = vec![(options.key.clone(), root_cell, 0usize)];
+        let mut stack = vec![(key.to_owned(), root_cell, 0usize)];
         while let Some((key_path, cell, depth)) = stack.pop() {
             job.check()?;
             if !seen.insert(cell) {
                 Self::issue(
-                    &mut r,
+                    r,
                     format!("hive {hive:#x} cell {cell:#x}"),
                     "检测到子键循环，已跳过",
                 );
@@ -65,18 +116,18 @@ impl Windows<'_> {
             }
             if r.rows.len() >= MAX_OBJECTS {
                 Self::issue(
-                    &mut r,
+                    r,
                     format!("hive {hive:#x}"),
                     format!("递归遍历达到 {MAX_OBJECTS} 行上限"),
                 );
                 break;
             }
-            match self.emit_printkey_node(hive, hhive, &key_path, cell, &mut r, job) {
+            match self.emit_printkey_node(hive, hhive, &key_path, cell, r, job) {
                 Ok(children) => {
                     if depth >= MAX_RECURSE_DEPTH {
                         if !children.is_empty() {
                             Self::issue(
-                                &mut r,
+                                r,
                                 format!("hive {hive:#x} {key_path}"),
                                 format!("递归深度超过 {MAX_RECURSE_DEPTH} 层上限"),
                             );
@@ -94,11 +145,11 @@ impl Windows<'_> {
                 }
                 Err(e) => {
                     job.check()?;
-                    Self::issue(&mut r, format!("hive {hive:#x} {key_path}"), e);
+                    Self::issue(r, format!("hive {hive:#x} {key_path}"), e);
                 }
             }
         }
-        Ok(r)
+        Ok(())
     }
 
     fn emit_printkey_node(
@@ -921,7 +972,7 @@ impl Windows<'_> {
         r: &mut Results,
         case_sensitive: bool,
     ) -> Result<u32> {
-        for part in key.split('\\').filter(|s| !s.is_empty()) {
+        for part in key.split(['\\', '/']).filter(|s| !s.is_empty()) {
             job.check()?;
             let node = self.cell(hive, cell)?;
             let mut found = None;
@@ -1818,5 +1869,72 @@ mod ownership_tests {
         assert_eq!(dumped.rows[0][1], "SYSTEM");
         assert_eq!(dumped.kernel_identity["dumped_hives"][0]["path"], "SYSTEM");
         assert_eq!(filtered.path().read_dir().unwrap().count(), 1);
+
+        // 3. Printkey without --hive searches across all verified hives and cleanly skips missing keys.
+        let all_hives = engine
+            .run(
+                Plugin::WinPrintkey,
+                &Options {
+                    hive: None,
+                    key: "Child\\Leaf".into(),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(all_hives.complete, "{:?}", all_hives.diagnostics);
+        assert_eq!(all_hives.rows.len(), 2);
+        assert_eq!(all_hives.rows[0][0], hex(K + 0x3000));
+        assert_eq!(all_hives.rows[1][0], hex(K + 0x3100));
+        assert_eq!(all_hives.rows[0][3], "Leaf");
+
+        let missing = engine
+            .run(
+                Plugin::WinPrintkey,
+                &Options {
+                    hive: None,
+                    key: "DoesNotExist".into(),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(missing.complete, "{:?}", missing.diagnostics);
+        assert!(missing.rows.is_empty());
+
+        // 4. Unreadable sibling during no-hive lookup must preserve partial diagnostics even when target key is missing.
+        // Mark Child's nk cell (cell 0x120 @ PA 0x11120) as unallocated (+88) so registry_index_partial records a sibling error.
+        let mut corrupt = b.clone();
+        corrupt[0x11120..0x11124].copy_from_slice(&88i32.to_le_bytes());
+        let img_corrupt = image(&corrupt);
+        let engine_corrupt = Windows {
+            vm: Memory::new(&img_corrupt, 0x5000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let partial_missing = engine_corrupt
+            .run(
+                Plugin::WinPrintkey,
+                &Options {
+                    hive: None,
+                    key: "DoesNotExist".into(),
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(partial_missing.rows.is_empty());
+        assert!(
+            !partial_missing.complete,
+            "incomplete hive view must not claim complete absence"
+        );
+        assert!(
+            partial_missing
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(&hex(K + 0x3000)) && d.contains("registry sibling")),
+            "diagnostics={:?}",
+            partial_missing.diagnostics
+        );
     }
 }

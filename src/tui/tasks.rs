@@ -53,11 +53,6 @@ impl App {
             self.windows_parameters();
             return;
         }
-        if self.plugin == Plugin::WinPrintkey && self.analysis_options.hive.is_none() {
-            self.windows_parameters();
-            self.status = "printkey 必须填写 hive 地址".into();
-            return;
-        }
         if self.image.is_some() && self.job.is_none() {
             if self.assets_may_be_stale() {
                 self.refresh_assets();
@@ -375,6 +370,8 @@ impl App {
                             length: query.length,
                             struct_name: query.struct_name.as_deref(),
                             disasm: true,
+                            telescope: true,
+                            telescope_depth: crate::inspector::DEFAULT_TELESCOPE_DEPTH,
                         };
                         match crate::inspector::inspect(&mut session, &req, &worker_job)? {
                             crate::inspector::InspectOutcome::Ready(report) => {
@@ -991,7 +988,7 @@ impl App {
                         q.symbol_name = None;
                     }
                     self.status = format!(
-                        "内存检查 {:#x} ({}) · 1 Hex / 2 结构体 / 3 反汇编 · Enter 跟随指针",
+                        "内存检查 {:#x} ({}) · 1 Hex / 2 结构体 / 3 反汇编 / 4 指针链 · ←/→ 历史 · Enter 跟随",
                         report.address, report.space
                     );
                     self.inspector_report = Some(Arc::new(*report));

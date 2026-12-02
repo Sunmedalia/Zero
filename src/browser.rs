@@ -23,6 +23,16 @@ pub enum FileKind {
     Symbols,
     Other,
 }
+const IMAGE_EXTENSIONS: &[&str] = &[
+    ".raw", ".bin", ".lime", ".avml", ".mem", ".dump", ".gz", ".zst", ".xz", ".dmp", ".vmem",
+    ".vmsn", ".vmss", ".vmsst", ".elf", ".core", ".img", ".aff4", ".kdump", ".vmcore",
+];
+
+fn is_image_file_name(name: &str) -> bool {
+    !name.ends_with(".json.xz")
+        && (name == "vmcore" || IMAGE_EXTENSIONS.iter().any(|s| name.ends_with(s)))
+}
+
 pub fn file_kind(path: &Path) -> FileKind {
     let name = path
         .file_name()
@@ -36,13 +46,7 @@ pub fn file_kind(path: &Path) -> FileKind {
         && !name.starts_with("banners_plain")
     {
         FileKind::Symbols
-    } else if [
-        ".raw", ".bin", ".lime", ".avml", ".mem", ".dump", ".gz", ".zst", ".xz", ".dmp", ".vmem",
-        ".vmsn", ".vmss", ".vmsst", ".elf", ".core", ".img",
-    ]
-    .iter()
-    .any(|s| name.ends_with(s))
-    {
+    } else if is_image_file_name(&name) {
         FileKind::Image
     } else {
         FileKind::Other
@@ -61,16 +65,7 @@ pub fn entries(root: &Path, filter: Filter) -> Result<Vec<Entry>> {
             || metadata.is_file()
                 && match filter {
                     Filter::Files => true,
-                    Filter::Images => {
-                        !name.ends_with(".json.xz")
-                            && [
-                                ".raw", ".bin", ".lime", ".avml", ".mem", ".dump", ".gz", ".zst",
-                                ".xz", ".dmp", ".vmem", ".vmsn", ".vmss", ".vmsst", ".elf",
-                                ".core", ".img",
-                            ]
-                            .iter()
-                            .any(|s| name.ends_with(s))
-                    }
+                    Filter::Images => is_image_file_name(&name),
                     Filter::Symbols => {
                         [".json", ".json.xz", ".zip"]
                             .iter()
@@ -138,6 +133,10 @@ mod tests {
             "cloud.avml",
             "dump.raw.zst",
             "dump.raw.xz",
+            "capture.aff4",
+            "crash.kdump",
+            "linux.vmcore",
+            "vmcore",
         ] {
             let path = dir.path().join(name);
             fs::write(&path, b"")?;
@@ -147,7 +146,7 @@ mod tests {
         fs::write(&isf, b"")?;
         assert_eq!(file_kind(&isf), FileKind::Symbols);
         let images = entries(dir.path(), Filter::Images)?;
-        assert_eq!(images.len(), 9);
+        assert_eq!(images.len(), 13);
         assert!(!images.iter().any(|e| e.path.ends_with("kernel.json.xz")));
         Ok(())
     }

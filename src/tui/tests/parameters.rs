@@ -542,6 +542,26 @@ fn vadwalk_pid_list_is_available_without_regex_controls() {
 }
 
 #[test]
+fn windows_callstack_exposes_pid_list_and_tid_parameters() {
+    let mut app = app();
+    app.windows = true;
+    app.select_plugin(Plugin::WinCallstack);
+    app.windows_parameters();
+    assert_eq!(plugin_label(Plugin::WinCallstack), "callstack");
+    assert_eq!(app.parameter_fields(false), vec![2, 34, 6]);
+    let before = app.request_key();
+    if let Some(Dialog::WindowsParameters { fields, .. }) = &mut app.dialog {
+        fields[2] = "4,1234".into();
+        fields[34] = "5678".into();
+    }
+    app.dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(app.dialog.is_none());
+    assert_eq!(app.analysis_options.pids, [4, 1234]);
+    assert_eq!(app.analysis_options.tid, Some(5678));
+    assert_ne!(before, app.request_key());
+}
+
+#[test]
 fn pe_symbol_parameters_validate_and_separate_query_views() {
     let mut app = app();
     app.select_os(crate::analysis::Os::Windows);

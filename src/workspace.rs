@@ -55,6 +55,16 @@ impl Asset {
             "zstd"
         } else if name.ends_with(".xz") {
             "xz"
+        } else if name.ends_with(".aff4") {
+            "AFF4"
+        } else if name.ends_with(".kdump")
+            || name.ends_with(".vmcore")
+            || self
+                .path
+                .file_name()
+                .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case("vmcore"))
+        {
+            "Linux kdump"
         } else if name.ends_with(".avml") {
             "AVML"
         } else if name.ends_with(".lime") {

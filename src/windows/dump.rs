@@ -93,11 +93,23 @@ pub(super) fn record_pe_manifest(
     }));
 }
 impl Windows<'_> {
+    #[cfg(test)]
     pub(super) fn run_dump(
         &self,
         p: Plugin,
         options: &DumpOptions,
         analysis: &Options,
+        job: &Job,
+    ) -> Result<Results> {
+        self.run_dump_with_resources(p, options, analysis, None, job)
+    }
+
+    pub(super) fn run_dump_with_resources(
+        &self,
+        p: Plugin,
+        options: &DumpOptions,
+        analysis: &Options,
+        resources: Option<(&std::path::Path, bool)>,
         job: &Job,
     ) -> Result<Results> {
         options.validate(p)?;
@@ -108,23 +120,30 @@ impl Windows<'_> {
             return self.dump_hives(options, analysis, job);
         }
         if p == Plugin::WinTimeliner {
-            return self.timeliner_with_dump(Some(options), job);
+            return self.timeliner_with_options(analysis, Some(options), resources, job);
         }
         if p == Plugin::WinMalfind {
             let (processes, diagnostics) = self.processes_partial(job)?;
             let mut r = self.result(Plugin::WinMalfind);
             r.complete = diagnostics.is_empty();
             r.diagnostics = diagnostics;
+            let mut pid_filter = Self::options_pid_set(analysis);
+            if options.pid > 0 {
+                pid_filter
+                    .get_or_insert_with(HashSet::new)
+                    .insert(u64::from(options.pid));
+            }
             let mut total_dumped = 0u64;
-            for process in processes
-                .into_iter()
-                .filter(|proc| options.pid == 0 || proc.pid == u64::from(options.pid))
-            {
+            for process in processes.into_iter().filter(|proc| {
+                pid_filter
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&proc.pid))
+            }) {
                 job.check()?;
                 if let Err(e) = self.vad_result_with_dump(
                     &process,
                     Plugin::WinMalfind,
-                    &Options::default(),
+                    analysis,
                     Some(options),
                     &mut total_dumped,
                     &mut r,
@@ -143,6 +162,9 @@ impl Windows<'_> {
         if p == Plugin::WinModdump {
             return self.run_moddump(options, job);
         }
+        if p == Plugin::WinDumpfiles {
+            return self.run_dumpfiles_dispatch(options, analysis, job);
+        }
         let (processes, diagnostics) = self.processes_partial(job)?;
         let process = processes
             .into_iter()
@@ -155,7 +177,6 @@ impl Windows<'_> {
         match p {
             Plugin::WinVaddump => return self.run_vaddump(&process, &vm, options, r, job),
             Plugin::WinDlldump => return self.run_dlldump(&process, &vm, options, r, job),
-            Plugin::WinDumpfiles => return self.run_dumpfiles(&process, options, r, job),
             _ => {}
         }
         let mut regions = if p == Plugin::WinMemdump {
@@ -1695,5 +1716,75 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn malfind_dump_respects_analysis_pids_without_dumping_other_processes() {
+        let (mut b, mut isf) = fixture();
+        isf.data["user_types"]["_EPROCESS"]["fields"]["VadRoot"] =
+            serde_json::json!({"offset": 120, "type": {"kind": "pointer"}});
+        isf.data["user_types"]["_RTL_BALANCED_NODE"] = serde_json::json!({
+            "size": 24,
+            "fields": {
+                "LeftChild": {"offset": 0, "type": {"kind": "pointer"}},
+                "RightChild": {"offset": 8, "type": {"kind": "pointer"}},
+                "ParentValue": {"offset": 16, "type": {"kind": "pointer"}}
+            }
+        });
+        isf.data["user_types"]["_MMVAD_SHORT"] = serde_json::json!({
+            "size": 56,
+            "fields": {
+                "VadNode": {"offset": 0, "type": {"kind": "struct", "name": "_RTL_BALANCED_NODE"}},
+                "StartingVpn": {"offset": 24, "type": {"kind": "base", "name": "u64"}},
+                "EndingVpn": {"offset": 32, "type": {"kind": "base", "name": "u64"}},
+                "u": {"offset": 40, "type": {"kind": "struct", "name": "_MMVAD_FLAGS"}}
+            }
+        });
+        isf.data["user_types"]["_MMVAD_FLAGS"] = serde_json::json!({
+            "size": 16,
+            "fields": {
+                "Protection": {"offset": 0, "type": {"kind": "base", "name": "u64"}},
+                "PrivateMemory": {"offset": 8, "type": {"kind": "base", "name": "u64"}}
+            }
+        });
+        isf.invalidate_layouts();
+        put(&mut b, 0x1000, 0x2003);
+        // Non-zero RWX shellcode bytes at VA 0x9000 (PA 0x11000) so malfind flags both PID 4 and PID 8.
+        b[0x11000..0x11006].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x90, 0xc3]);
+        // VAD node @K+0x1e000 (PA 0x26000): PAGE_EXECUTE_READWRITE (prot 6), PrivateMemory=1
+        put(&mut b, 0x26000 + 16, K + 0x1e000);
+        put(&mut b, 0x26000 + 24, 9);
+        put(&mut b, 0x26000 + 32, 9);
+        put(&mut b, 0x26000 + 40, 6);
+        put(&mut b, 0x26000 + 48, 1);
+        // Both System (PID 4 @ PA 0x9000) and child (PID 8 @ PA 0xa000) have the suspicious RWX VAD.
+        put(&mut b, 0x9000 + 120, K + 0x1e000);
+        put(&mut b, 0xa000 + 120, K + 0x1e000);
+
+        let img = image(&b);
+        let engine = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dump_opts = DumpOptions {
+            pid: 0,
+            directory: dir.path().into(),
+            start: None,
+            end: None,
+            pe_layout: PeLayout::Raw,
+        };
+        let analysis = Options {
+            pids: vec![8],
+            ..Options::default()
+        };
+        let r = engine
+            .run_dump(Plugin::WinMalfind, &dump_opts, &analysis, &Job::default())
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], "8");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }

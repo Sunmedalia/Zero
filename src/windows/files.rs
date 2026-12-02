@@ -1,6 +1,6 @@
-//! 从文件缓存提取驻留文件内容，对齐 vol3 dumpfiles 的 ControlArea 页收集：
-//! DataSectionObject(.dat) 与 ImageSectionObject(.img) 两类缓存；SharedCacheMap
-//! 的 VACB 视图不在此列。字节直接来自物理驻留页，空洞保持稀疏，绝不伪造。
+//! 从文件缓存提取驻留文件内容，覆盖 DataSectionObject(.dat)、
+//! ImageSectionObject(.img) 与 SharedCacheMap(.vacb) 三类缓存。
+//! 字节直接来自驻留页，空洞保持稀疏，绝不伪造。
 use super::dump::sanitized_component;
 use super::*;
 use sha2::{Digest, Sha256};
@@ -8,8 +8,30 @@ use std::io::Write;
 
 const FILE_DEVICE_DISK: u64 = 0x7;
 const FILE_DEVICE_NETWORK_FILE_SYSTEM: u64 = 0x14;
-/// 单个文件的 PTE 收集上限：256 MiB / 4 KiB。
+/// 单个文件的页收集上限：256 MiB / 4 KiB。
 const MAX_FILE_PAGES: u64 = 65536;
+/// 每个 Windows Cache Manager VACB 视图覆盖 256 KiB。
+const VACB_BLOCK: u64 = 0x40000;
+const VACB_OFFSET_SHIFT: u32 = 18;
+const VACB_LEVEL_SHIFT: u32 = 7;
+const VACB_SIZE_OF_FIRST_LEVEL: u64 = 1u64 << (VACB_OFFSET_SHIFT + VACB_LEVEL_SHIFT);
+const VACB_ARRAY: u64 = 0x80;
+const VACB_MAX_LEVEL: usize = 7;
+const VACB_FILEOFFSET_MASK: u64 = !0xffffu64;
+/// 多级 VACB 索引数组访问上限，防止损坏树退化为指数遍历。
+const MAX_VACB_ARRAYS: usize = 4096;
+/// 单个 SharedCacheMap 最多记录的 VACB 诊断条数。
+const MAX_VACB_ISSUES: usize = 32;
+
+fn push_vacb_issue(issues: &mut Vec<String>, scm: u64, msg: String) {
+    if issues.len() < MAX_VACB_ISSUES {
+        issues.push(format!("SharedCacheMap {scm:#x}: {msg}"));
+    } else if issues.len() == MAX_VACB_ISSUES {
+        issues.push(format!(
+            "SharedCacheMap {scm:#x}: 其余 VACB 诊断已截断（超过 {MAX_VACB_ISSUES} 条）"
+        ));
+    }
+}
 
 /// ISF 位域描述（bit_position, bit_length）。
 type Bits = (u64, u64);
@@ -65,16 +87,37 @@ fn pte_frame(entry: u64, layout: &PteLayout) -> Option<u64> {
     }
 }
 
-/// (物理页, 文件偏移) 收集结果。
+/// 驻留文件页的来源：ControlArea PTE 给出物理页，SharedCacheMap VACB 给出内核虚拟页。
+#[derive(Clone, Copy, Debug)]
+enum PageSource {
+    Physical(u64),
+    Virtual(u64),
+}
+
+/// (文件偏移 → 页来源) 收集结果。
 struct CachedFile {
     cache: &'static str,
     name: String,
-    pages: BTreeMap<u64, u64>,
+    pages: BTreeMap<u64, PageSource>,
+}
+
+type CacheCollection = (Vec<(&'static str, BTreeMap<u64, PageSource>)>, Vec<String>);
+
+fn matches_name_filter(name: &str, analysis: &Options) -> bool {
+    let Some(needle) = analysis.name_filter.as_deref().filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if analysis.ignore_case {
+        name.to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    } else {
+        name.contains(needle)
+    }
 }
 
 impl Windows<'_> {
     /// 校验并收集一个 _CONTROL_AREA 的全部驻留页（Subsection 单链表）。
-    fn control_area_pages(&self, ca: u64, job: &Job) -> Result<BTreeMap<u64, u64>> {
+    fn control_area_pages(&self, ca: u64, job: &Job) -> Result<BTreeMap<u64, PageSource>> {
         let isf = self.vm.isf;
         // vol3 CONTROL_AREA.is_valid：Segment 回指且尺寸吻合。
         let segment = self.number(ca, "_CONTROL_AREA", "Segment")?;
@@ -123,7 +166,9 @@ impl Windows<'_> {
                     let entry = self.vm.uint(address, usize::try_from(layout.size)?)?;
                     if let Some(frame) = pte_frame(entry, &layout)
                         && frame != 0
-                        && pages.insert(start + index * 4096, frame << 12).is_none()
+                        && pages
+                            .insert(start + index * 4096, PageSource::Physical(frame << 12))
+                            .is_none()
                     {
                         ensure!(
                             pages.len() <= usize::try_from(MAX_FILE_PAGES)?,
@@ -141,41 +186,382 @@ impl Windows<'_> {
         Ok(pages)
     }
 
-    /// 一个 FILE_OBJECT 的两类缓存；DeviceType 限定磁盘文件（排除管道/TCP 等）。
-    fn file_caches(
+    /// 收集单个 `_VACB` 视图（256 KiB）内所有驻留 4 KiB 页。
+    fn collect_vacb(
         &self,
-        file_object: u64,
+        scm: u64,
+        vacb: u64,
+        max_file_offset: u64,
+        seen_vacbs: &mut HashSet<u64>,
+        pages: &mut BTreeMap<u64, PageSource>,
         job: &Job,
-    ) -> Result<Vec<(&'static str, BTreeMap<u64, u64>)>> {
-        let device = self.number(file_object, "_FILE_OBJECT", "DeviceObject")?;
+    ) -> Result<()> {
+        if vacb == 0 || !self.vm.kernel(vacb) || !seen_vacbs.insert(vacb) {
+            return Ok(());
+        }
+        if self.number(vacb, "_VACB", "SharedCacheMap")? != scm {
+            return Ok(());
+        }
+        let base = self.number(vacb, "_VACB", "BaseAddress")?;
+        if base == 0 || !self.vm.kernel(base) || !base.is_multiple_of(4096) {
+            return Ok(());
+        }
+        let file_offset =
+            self.number(vacb, "_VACB", "Overlay.FileOffset.QuadPart")? & VACB_FILEOFFSET_MASK;
+        if file_offset >= max_file_offset {
+            return Ok(());
+        }
+        let view_end = add(base, VACB_BLOCK)?;
+        let mut va = base;
+        let mut probe = [0u8; 1];
+        while va < view_end {
+            job.check()?;
+            if let Some(skip_to) = self.vm.absent_end(va, view_end) {
+                va = skip_to.max(add(va, 4096)?);
+                continue;
+            }
+            let page_off = va - base;
+            let dest_off = file_offset
+                .checked_add(page_off)
+                .context("VACB 文件偏移溢出")?;
+            if dest_off >= max_file_offset {
+                break;
+            }
+            let source = if let Ok(phys) = self.vm.translate(va)
+                && self.vm.image.read(phys, &mut probe).is_ok()
+            {
+                Some(PageSource::Physical(phys))
+            } else if self.vm.read(va, &mut probe).is_ok() {
+                Some(PageSource::Virtual(va))
+            } else {
+                None
+            };
+            if let Some(source) = source
+                && pages.insert(dest_off, source).is_none()
+            {
+                ensure!(
+                    pages.len() <= usize::try_from(MAX_FILE_PAGES)?,
+                    "SharedCacheMap 文件页数超限"
+                );
+            }
+            va = add(va, 4096)?;
+        }
+        Ok(())
+    }
+
+    /// 递归遍历多级稀疏 VACB 索引数组（每级 128 项，最大深度受 limit_depth <= 7 约束）。
+    #[allow(clippy::too_many_arguments)]
+    fn walk_vacb_index_array(
+        &self,
+        scm: u64,
+        array_ptr: u64,
+        level: usize,
+        limit_depth: usize,
+        max_file_offset: u64,
+        seen_arrays: &mut HashSet<u64>,
+        array_limit_hit: &mut bool,
+        seen_vacbs: &mut HashSet<u64>,
+        pages: &mut BTreeMap<u64, PageSource>,
+        issues: &mut Vec<String>,
+        job: &Job,
+    ) -> Result<()> {
+        job.check()?;
+        if level > limit_depth || !self.vm.kernel(array_ptr) {
+            return Ok(());
+        }
+        if seen_arrays.contains(&array_ptr) {
+            return Ok(());
+        }
+        if seen_arrays.len() >= MAX_VACB_ARRAYS {
+            if !*array_limit_hit {
+                *array_limit_hit = true;
+                push_vacb_issue(
+                    issues,
+                    scm,
+                    format!("VACB 索引数组超过 {MAX_VACB_ARRAYS} 项上限"),
+                );
+            }
+            return Ok(());
+        }
+        seen_arrays.insert(array_ptr);
+        let ptr_size = self.vm.pointer_size() as u64;
+        for index in 0..VACB_ARRAY {
+            job.check()?;
+            let Ok(entry) = self.vm.pointer(add(array_ptr, index * ptr_size)?) else {
+                continue;
+            };
+            if entry == 0 || !self.vm.kernel(entry) {
+                continue;
+            }
+            if self
+                .number(entry, "_VACB", "SharedCacheMap")
+                .is_ok_and(|owner| owner == scm)
+            {
+                if let Err(e) =
+                    self.collect_vacb(scm, entry, max_file_offset, seen_vacbs, pages, job)
+                {
+                    job.check()?;
+                    if pages.len() >= usize::try_from(MAX_FILE_PAGES)? {
+                        return Err(e);
+                    }
+                    push_vacb_issue(issues, scm, format!("VACB {entry:#x}: {e:#}"));
+                }
+            } else if level < limit_depth {
+                self.walk_vacb_index_array(
+                    scm,
+                    entry,
+                    level + 1,
+                    limit_depth,
+                    max_file_offset,
+                    seen_arrays,
+                    array_limit_hit,
+                    seen_vacbs,
+                    pages,
+                    issues,
+                    job,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验并收集 `_SHARED_CACHE_MAP` 的全部驻留 VACB 视图页。
+    fn shared_cache_map_pages(
+        &self,
+        scm: u64,
+        issues: &mut Vec<String>,
+        job: &Job,
+    ) -> Result<BTreeMap<u64, PageSource>> {
+        let isf = self.vm.isf;
+        ensure!(
+            isf.has_field("_SHARED_CACHE_MAP", "FileSize")
+                && isf.has_field("_SHARED_CACHE_MAP", "SectionSize")
+                && isf.has_field("_SHARED_CACHE_MAP", "ValidDataLength")
+                && isf.has_field("_SHARED_CACHE_MAP", "InitialVacbs")
+                && isf.has_field("_SHARED_CACHE_MAP", "Vacbs")
+                && isf.has_field("_VACB", "BaseAddress")
+                && isf.has_field("_VACB", "SharedCacheMap")
+                && isf.has_field("_VACB", "Overlay"),
+            "符号缺少 SharedCacheMap / VACB 定义"
+        );
+        let file_size = self.number(scm, "_SHARED_CACHE_MAP", "FileSize.QuadPart")? as i64;
+        let valid_data_len =
+            self.number(scm, "_SHARED_CACHE_MAP", "ValidDataLength.QuadPart")? as i64;
+        let section_size = self.number(scm, "_SHARED_CACHE_MAP", "SectionSize.QuadPart")? as i64;
+        ensure!(
+            file_size > 0 && valid_data_len > 0,
+            "SharedCacheMap 大小无效"
+        );
+        ensure!(
+            section_size >= 0 && (file_size >= valid_data_len || valid_data_len == i64::MAX),
+            "SharedCacheMap 有效数据长度不一致"
+        );
+        let section_size_u64 = section_size as u64;
+        let max_file_offset = section_size_u64.max(file_size as u64);
+        let ptr_size = self.vm.pointer_size() as u64;
+        let initial_addr = self.field(scm, "_SHARED_CACHE_MAP", "InitialVacbs")?;
+        let mut seen_vacbs = HashSet::new();
+        let mut pages = BTreeMap::new();
+
+        // InitialVacbs 覆盖最多 4 个 256 KiB 视图（1 MiB）。
+        let initial_blocks = max_file_offset.div_ceil(VACB_BLOCK).min(4);
+        for index in 0..initial_blocks {
+            job.check()?;
+            if let Ok(vacb) = self.vm.pointer(add(initial_addr, index * ptr_size)?)
+                && vacb != 0
+                && self.vm.kernel(vacb)
+                && let Err(e) =
+                    self.collect_vacb(scm, vacb, max_file_offset, &mut seen_vacbs, &mut pages, job)
+            {
+                job.check()?;
+                if pages.len() >= usize::try_from(MAX_FILE_PAGES)? {
+                    return Err(e);
+                }
+                push_vacb_issue(issues, scm, format!("VACB {vacb:#x}: {e:#}"));
+            }
+        }
+
+        let vacbs = self.number(scm, "_SHARED_CACHE_MAP", "Vacbs")?;
+        if vacbs == 0 || !self.vm.kernel(vacbs) || vacbs == initial_addr {
+            return Ok(pages);
+        }
+
+        if section_size_u64 <= VACB_SIZE_OF_FIRST_LEVEL {
+            // ≤ 32 MiB：单级 VACB 指针数组（最多 128 项）。
+            let count = section_size_u64.div_ceil(VACB_BLOCK).min(VACB_ARRAY);
+            for index in 0..count {
+                job.check()?;
+                let Ok(entry) = self.vm.pointer(add(vacbs, index * ptr_size)?) else {
+                    continue;
+                };
+                if entry != 0
+                    && self.vm.kernel(entry)
+                    && let Err(e) = self.collect_vacb(
+                        scm,
+                        entry,
+                        max_file_offset,
+                        &mut seen_vacbs,
+                        &mut pages,
+                        job,
+                    )
+                {
+                    job.check()?;
+                    if pages.len() >= usize::try_from(MAX_FILE_PAGES)? {
+                        return Err(e);
+                    }
+                    push_vacb_issue(issues, scm, format!("VACB {entry:#x}: {e:#}"));
+                }
+            }
+        } else {
+            // > 32 MiB：多级稀疏 VACB 索引树（每级 128 项，最多 7 级）。
+            let bits = 64 - section_size_u64.saturating_sub(1).leading_zeros();
+            let depth = bits
+                .saturating_sub(VACB_OFFSET_SHIFT)
+                .div_ceil(VACB_LEVEL_SHIFT);
+            let limit_depth = usize::try_from(depth)
+                .unwrap_or(VACB_MAX_LEVEL)
+                .clamp(2, VACB_MAX_LEVEL);
+            let mut seen_arrays = HashSet::new();
+            let mut array_limit_hit = false;
+            self.walk_vacb_index_array(
+                scm,
+                vacbs,
+                1,
+                limit_depth,
+                max_file_offset,
+                &mut seen_arrays,
+                &mut array_limit_hit,
+                &mut seen_vacbs,
+                &mut pages,
+                issues,
+                job,
+            )?;
+        }
+        Ok(pages)
+    }
+
+    /// 给定 DeviceObject 与 SectionObjectPointer，提取三类缓存（DataSection/ImageSection/SharedCacheMap）。
+    /// 单类缓存损坏记录诊断而不影响其余两类缓存的提取。
+    fn file_caches_from_pointers(
+        &self,
+        device: u64,
+        pointers: u64,
+        job: &Job,
+    ) -> Result<CacheCollection> {
         ensure!(self.vm.kernel(device), "DeviceObject 无效");
         let device_type = self.number(device, "_DEVICE_OBJECT", "DeviceType")?;
         ensure!(
             device_type == FILE_DEVICE_DISK || device_type == FILE_DEVICE_NETWORK_FILE_SYSTEM,
             "非磁盘文件对象"
         );
-        let pointers = self.number(file_object, "_FILE_OBJECT", "SectionObjectPointer")?;
         ensure!(self.vm.kernel(pointers), "SectionObjectPointer 无效");
         let mut out = Vec::new();
+        let mut issues = Vec::new();
         for (field, cache) in [
             ("DataSectionObject", "DataSection"),
             ("ImageSectionObject", "ImageSection"),
         ] {
-            let read = (|| -> Result<Option<u64>> {
-                let ca = self.number(pointers, "_SECTION_OBJECT_POINTERS", field)?;
-                if ca == 0 || !self.vm.kernel(ca) {
-                    return Ok(None);
+            let ca = match self.number(pointers, "_SECTION_OBJECT_POINTERS", field) {
+                Ok(ca) if ca != 0 && self.vm.kernel(ca) => ca,
+                _ => continue,
+            };
+            match self.control_area_pages(ca, job) {
+                Ok(pages) => out.push((cache, pages)),
+                Err(e) => {
+                    job.check()?;
+                    issues.push(format!("{cache} {ca:#x}: {e:#}"));
                 }
-                Ok(Some(ca))
-            })();
-            match read {
-                Ok(Some(ca)) => out.push((cache, self.control_area_pages(ca, job)?)),
-                Ok(None) => {}
-                // 单个缓存不可用不影响另一类。
-                Err(_) => {}
             }
         }
-        Ok(out)
+        if self
+            .vm
+            .isf
+            .has_field("_SECTION_OBJECT_POINTERS", "SharedCacheMap")
+            && self.vm.isf.has_field("_SHARED_CACHE_MAP", "FileSize")
+            && self.vm.isf.has_field("_VACB", "BaseAddress")
+            && let Ok(scm) = self.number(pointers, "_SECTION_OBJECT_POINTERS", "SharedCacheMap")
+            && scm != 0
+            && self.vm.kernel(scm)
+        {
+            match self.shared_cache_map_pages(scm, &mut issues, job) {
+                Ok(pages) => out.push(("SharedCacheMap", pages)),
+                Err(e) => {
+                    job.check()?;
+                    issues.push(format!("SharedCacheMap {scm:#x}: {e:#}"));
+                }
+            }
+        }
+        Ok((out, issues))
+    }
+
+    /// 虚拟地址 `_FILE_OBJECT` 的文件名与三类缓存。
+    fn virtual_file_caches(
+        &self,
+        file_object: u64,
+        analysis: &Options,
+        job: &Job,
+    ) -> Result<Option<(Vec<CachedFile>, Vec<String>)>> {
+        let name = self
+            .vm
+            .unicode(self.field(file_object, "_FILE_OBJECT", "FileName")?)
+            .unwrap_or_default();
+        if !matches_name_filter(&name, analysis) {
+            return Ok(None);
+        }
+        let device = self.number(file_object, "_FILE_OBJECT", "DeviceObject")?;
+        let pointers = self.number(file_object, "_FILE_OBJECT", "SectionObjectPointer")?;
+        let (caches, issues) = self.file_caches_from_pointers(device, pointers, job)?;
+        let files = caches
+            .into_iter()
+            .filter(|(_, pages)| !pages.is_empty())
+            .map(|(cache, pages)| CachedFile {
+                cache,
+                name: name.clone(),
+                pages,
+            })
+            .collect();
+        Ok(Some((files, issues)))
+    }
+
+    /// 物理地址 `_FILE_OBJECT`（如 filescan 发现的孤立对象）的文件名与三类缓存。
+    fn physical_file_caches(
+        &self,
+        phys: u64,
+        analysis: &Options,
+        job: &Job,
+    ) -> Result<Option<(Vec<CachedFile>, Vec<String>)>> {
+        let name = (|| -> Result<String> {
+            let fn_off = self.vm.isf.offset("_FILE_OBJECT", "FileName")?;
+            let us = add(phys, fn_off)?;
+            let len = self.physical_field(us, "_UNICODE_STRING", "Length")?;
+            let max = self.physical_field(us, "_UNICODE_STRING", "MaximumLength")?;
+            ensure!(len % 2 == 0 && len <= max && len <= 65534, "无效文件名长度");
+            if len == 0 {
+                return Ok(String::new());
+            }
+            let buf = self.physical_field(us, "_UNICODE_STRING", "Buffer")?;
+            ensure!(self.vm.kernel(buf), "物理 FILE_OBJECT 文件名缓冲无效");
+            let mut bytes = vec![0u8; usize::try_from(len)?];
+            self.vm.read(buf, &mut bytes)?;
+            Ok(crate::bytes::utf16_lossy(&bytes))
+        })()
+        .unwrap_or_default();
+        if !matches_name_filter(&name, analysis) {
+            return Ok(None);
+        }
+        let device = self.physical_field(phys, "_FILE_OBJECT", "DeviceObject")?;
+        let pointers = self.physical_field(phys, "_FILE_OBJECT", "SectionObjectPointer")?;
+        let (caches, issues) = self.file_caches_from_pointers(device, pointers, job)?;
+        let files = caches
+            .into_iter()
+            .filter(|(_, pages)| !pages.is_empty())
+            .map(|(cache, pages)| CachedFile {
+                cache,
+                name: name.clone(),
+                pages,
+            })
+            .collect();
+        Ok(Some((files, issues)))
     }
 
     /// 该进程涉及的 FILE_OBJECT：句柄表 + 文件映射 VAD，去重。
@@ -199,19 +585,7 @@ impl Windows<'_> {
             for vad in self.vads(process, job)? {
                 job.check()?;
                 let read = (|| -> Result<()> {
-                    let control = if layout.direct_control {
-                        self.number(vad.address, "_MMVAD", "ControlArea")?
-                    } else {
-                        let subsection = self.number(vad.address, "_MMVAD", "Subsection")?;
-                        if subsection == 0 {
-                            return Ok(());
-                        }
-                        self.number(subsection, "_SUBSECTION", "ControlArea")?
-                    };
-                    if control == 0 {
-                        return Ok(());
-                    }
-                    let file_object = self.number(control, "_CONTROL_AREA", "FilePointer")?;
+                    let (_, file_object) = self.vad_control_and_file(vad.address, &layout)?;
                     if file_object != 0 && self.vm.kernel(file_object) {
                         files.push(file_object);
                     }
@@ -232,61 +606,153 @@ impl Windows<'_> {
         Ok(out)
     }
 
-    /// windows.dumpfiles：进程句柄与文件映射 VAD 涉及的驻留文件内容。
-    pub(super) fn run_dumpfiles(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cached_files(
         &self,
-        process: &Process,
+        caches: Vec<CachedFile>,
+        issues: Vec<String>,
+        pid: u32,
+        file_object: u64,
         options: &DumpOptions,
-        mut r: Results,
+        total: &mut u64,
+        r: &mut Results,
+        job: &Job,
+    ) -> Result<()> {
+        for issue in issues {
+            Self::issue(r, format!("文件 {file_object:#x}"), issue);
+        }
+        for cached in caches {
+            job.check()?;
+            match self.write_cached_file(&cached, pid, file_object, options, total, job) {
+                Ok(row) => r.rows.push(row),
+                Err(e) => {
+                    job.check()?;
+                    Self::issue(r, format!("文件 {file_object:#x}"), e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// windows.dumpfiles 总入口：支持单 PID、跨进程 `--name` 过滤、以及显式虚拟/物理 FILE_OBJECT 地址。
+    pub(super) fn run_dumpfiles_dispatch(
+        &self,
+        options: &DumpOptions,
+        analysis: &Options,
         job: &Job,
     ) -> Result<Results> {
-        crate::dump::directory(&options.directory)?;
-        let mut total = 0u64;
-        let file_objects = self.file_objects(process, &mut r, job)?;
-        for file_object in file_objects {
-            job.check()?;
-            let read = (|| -> Result<Vec<CachedFile>> {
-                let name = self
-                    .vm
-                    .unicode(self.field(file_object, "_FILE_OBJECT", "FileName")?)
-                    .unwrap_or_default();
-                self.file_caches(file_object, job)?
-                    .into_iter()
-                    .filter(|(_, pages)| !pages.is_empty())
-                    .map(|(cache, pages)| {
-                        Ok(CachedFile {
-                            cache,
-                            name: name.clone(),
-                            pages,
-                        })
-                    })
-                    .collect()
-            })();
-            let caches = match read {
-                Ok(caches) => caches,
-                Err(e) => {
-                    Self::issue(&mut r, hex(file_object), e);
-                    continue;
-                }
-            };
-            for cached in caches {
+        let mut virt_targets = Vec::new();
+        if let Some(start) = options.start {
+            virt_targets.push(start);
+        }
+        virt_targets.extend(analysis.vma_addresses.iter().copied());
+        let mut seen_virt = HashSet::new();
+        virt_targets.retain(|addr| seen_virt.insert(*addr));
+
+        let mut phys_targets = analysis.phys_addresses.clone();
+        let mut seen_phys = HashSet::new();
+        phys_targets.retain(|addr| seen_phys.insert(*addr));
+
+        let has_explicit_targets = !virt_targets.is_empty() || !phys_targets.is_empty();
+        if has_explicit_targets {
+            ensure!(
+                options.pid == 0,
+                "windows.dumpfiles 不能同时指定 --pid 和 --address / --physaddr / --start"
+            );
+            crate::dump::directory(&options.directory)?;
+            let mut r = self.result(Plugin::WinDumpfiles);
+            let mut total = 0u64;
+            for file_object in virt_targets {
                 job.check()?;
-                let write = (|| -> Result<Vec<String>> {
-                    let written = self.write_cached_file(
-                        &cached,
-                        u32::try_from(process.pid)?,
+                match self.virtual_file_caches(file_object, analysis, job) {
+                    Ok(Some((caches, issues))) => self.emit_cached_files(
+                        caches,
+                        issues,
+                        0,
                         file_object,
                         options,
                         &mut total,
+                        &mut r,
                         job,
-                    )?;
-                    Ok(written)
-                })();
-                match write {
-                    Ok(row) => r.rows.push(row),
+                    )?,
+                    Ok(None) => {}
                     Err(e) => {
                         job.check()?;
-                        Self::issue(&mut r, format!("文件 {file_object:#x}"), e);
+                        Self::issue(&mut r, hex(file_object), e);
+                    }
+                }
+            }
+            for phys in phys_targets {
+                job.check()?;
+                match self.physical_file_caches(phys, analysis, job) {
+                    Ok(Some((caches, issues))) => self.emit_cached_files(
+                        caches, issues, 0, phys, options, &mut total, &mut r, job,
+                    )?,
+                    Ok(None) => {}
+                    Err(e) => {
+                        job.check()?;
+                        Self::issue(&mut r, format!("phys {phys:#x}"), e);
+                    }
+                }
+            }
+            return Ok(r);
+        }
+
+        let has_name_filter = analysis
+            .name_filter
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        ensure!(
+            options.pid > 0 || has_name_filter,
+            "windows.dumpfiles 需要指定 --pid、--address/--start、--physaddr 或 --name"
+        );
+        let (processes, diagnostics) = self.processes_partial(job)?;
+        let mut r = self.result(Plugin::WinDumpfiles);
+        r.complete = diagnostics.is_empty();
+        r.diagnostics = diagnostics;
+        let selected: Vec<Process> = if options.pid > 0 {
+            let process = processes
+                .into_iter()
+                .find(|proc| proc.pid == u64::from(options.pid))
+                .context("目标 PID 不存在")?;
+            vec![process]
+        } else {
+            processes
+        };
+        crate::dump::directory(&options.directory)?;
+        let mut total = 0u64;
+        let mut dumped_objects = HashSet::new();
+        for process in selected {
+            job.check()?;
+            let pid = u32::try_from(process.pid)?;
+            let file_objects = match self.file_objects(&process, &mut r, job) {
+                Ok(files) => files,
+                Err(e) => {
+                    job.check()?;
+                    Self::issue(&mut r, format!("PID {}", process.pid), e);
+                    continue;
+                }
+            };
+            for file_object in file_objects {
+                job.check()?;
+                if !dumped_objects.insert(file_object) {
+                    continue;
+                }
+                match self.virtual_file_caches(file_object, analysis, job) {
+                    Ok(Some((caches, issues))) => self.emit_cached_files(
+                        caches,
+                        issues,
+                        pid,
+                        file_object,
+                        options,
+                        &mut total,
+                        &mut r,
+                        job,
+                    )?,
+                    Ok(None) => {}
+                    Err(e) => {
+                        job.check()?;
+                        Self::issue(&mut r, hex(file_object), e);
                     }
                 }
             }
@@ -307,10 +773,10 @@ impl Windows<'_> {
         let mut position = 0u64;
         let mut data = 0u64;
         let mut pages = 0u64;
-        let extension = if cached.cache == "ImageSection" {
-            "img"
-        } else {
-            "dat"
+        let extension = match cached.cache {
+            "ImageSection" => "img",
+            "SharedCacheMap" => "vacb",
+            _ => "dat",
         };
         let base = sanitized_component(
             cached
@@ -322,7 +788,7 @@ impl Windows<'_> {
         let mut tmp = tempfile::NamedTempFile::new_in(&options.directory)?;
         let mut hash = Sha256::new();
         let zeros = [0; 4096];
-        for (offset, physical) in &cached.pages {
+        for (offset, source) in &cached.pages {
             job.check()?;
             let gap = offset.checked_sub(position).context("文件偏移倒置")?;
             Self::account(total, gap)?;
@@ -335,7 +801,10 @@ impl Windows<'_> {
             }
             position += gap;
             let mut page = vec![0; 4096];
-            self.vm.image.read(*physical, &mut page)?;
+            match *source {
+                PageSource::Physical(physical) => self.vm.image.read(physical, &mut page)?,
+                PageSource::Virtual(va) => self.vm.read(va, &mut page)?,
+            }
             tmp.write_all(&page)?;
             hash.update(&page);
             position += 4096;
@@ -516,9 +985,9 @@ mod tests {
             .collect();
         b[0x26600..0x26600 + name.len()].copy_from_slice(&name);
 
-        let image = image(&b);
+        let img = image(&b);
         let engine = Windows {
-            vm: Memory::new(&image, 0x1000, &isf, None),
+            vm: Memory::new(&img, 0x1000, &isf, None),
             base: K,
             pdb: PdbIdentity::from_isf(&isf).unwrap(),
         };
@@ -596,9 +1065,9 @@ mod tests {
         // Segment.ControlArea 指向别处：校验失败。
         put(&mut b, 0x26100, K + 0x1e140);
         put(&mut b, 0x26140, K + 0x1ffff);
-        let image = image(&b);
+        let img = image(&b);
         let engine = Windows {
-            vm: Memory::new(&image, 0x1000, &isf, None),
+            vm: Memory::new(&img, 0x1000, &isf, None),
             base: K,
             pdb: PdbIdentity::from_isf(&isf).unwrap(),
         };
@@ -606,5 +1075,270 @@ mod tests {
             .control_area_pages(K + 0x1e100, &Job::default())
             .unwrap_err();
         assert!(r.to_string().contains("回指不一致"));
+    }
+
+    /// SharedCacheMap VACB（InitialVacbs 与多级稀疏 Vacbs）导出 `.vacb`、
+    /// 物理 FILE_OBJECT 地址导出以及 `--name`/`--ignore-case` 过滤。
+    #[test]
+    fn dumpfiles_extracts_shared_cache_map_vacb_physical_and_filtered() {
+        let (mut b, mut isf) = fixture();
+        let ptr = |offset| serde_json::json!({"offset":offset,"type":{"kind":"pointer"}});
+        let u64f =
+            |offset| serde_json::json!({"offset":offset,"type":{"kind":"base","name":"u64"}});
+        isf.data["user_types"]["_LARGE_INTEGER"] = serde_json::json!({
+            "size": 8,
+            "fields": {"QuadPart": u64f(0)}
+        });
+        isf.data["user_types"]["_VACB_OVERLAY"] = serde_json::json!({
+            "size": 8,
+            "fields": {"FileOffset": {"offset": 0, "type": {"kind": "struct", "name": "_LARGE_INTEGER"}}}
+        });
+        isf.data["user_types"]["_VACB"] = serde_json::json!({
+            "size": 24,
+            "fields": {
+                "BaseAddress": ptr(0),
+                "SharedCacheMap": ptr(8),
+                "Overlay": {"offset": 16, "type": {"kind": "struct", "name": "_VACB_OVERLAY"}}
+            }
+        });
+        isf.data["user_types"]["_SHARED_CACHE_MAP"] = serde_json::json!({
+            "size": 64,
+            "fields": {
+                "FileSize": {"offset": 0, "type": {"kind": "struct", "name": "_LARGE_INTEGER"}},
+                "SectionSize": {"offset": 8, "type": {"kind": "struct", "name": "_LARGE_INTEGER"}},
+                "ValidDataLength": {"offset": 16, "type": {"kind": "struct", "name": "_LARGE_INTEGER"}},
+                "Vacbs": ptr(24),
+                "InitialVacbs": {"offset": 32, "type": {"kind": "array", "count": 4, "subtype": {"kind": "pointer"}}}
+            }
+        });
+        isf.data["user_types"]["_FILE_OBJECT"] = serde_json::json!({
+            "size": 32,
+            "fields": {
+                "DeviceObject": ptr(0),
+                "SectionObjectPointer": ptr(8),
+                "FileName": {"offset": 16, "type": {"kind": "struct", "name": "_UNICODE_STRING"}}
+            }
+        });
+        isf.data["user_types"]["_DEVICE_OBJECT"] = serde_json::json!({
+            "size": 8,
+            "fields": {"DeviceType": {"offset": 0, "type": {"kind": "base", "name": "u32"}}}
+        });
+        isf.data["user_types"]["_SECTION_OBJECT_POINTERS"] = serde_json::json!({
+            "size": 24,
+            "fields": {
+                "DataSectionObject": ptr(0),
+                "SharedCacheMap": ptr(8),
+                "ImageSectionObject": ptr(16)
+            }
+        });
+        isf.data["base_types"]["u32"] = serde_json::json!({"size": 4});
+        isf.invalidate_layouts();
+
+        // 在 fixture 内核页表（PT @ 0x4000）将 K+0x40000 映射到物理 0x15000 作为 VACB 缓存页。
+        // fixture 中 PT[i] 映射 K + i*0x1000；0x40000 对应 index 0x40 = 64。
+        put(&mut b, 0x4000 + 64 * 8, 0x15003);
+        b[0x15000..0x16000].fill(0x5C);
+
+        // 构造位于物理 0x26300（同时映射为 K+0x1e300）的 FILE_OBJECT。
+        let file_object_phys = 0x26300usize;
+        let file_object_va = K + 0x1e300;
+        let device_va = K + 0x1e400;
+        let sop_va = K + 0x1e500;
+        let name_va = K + 0x1e600;
+        let scm_va = K + 0x1e700;
+        let vacb_va = K + 0x1e800;
+
+        put(&mut b, file_object_phys, device_va);
+        put(&mut b, file_object_phys + 8, sop_va);
+        let name_utf16: Vec<u8> = r"\Users\Alice\Secret.DOCX"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        b[file_object_phys + 16..file_object_phys + 18]
+            .copy_from_slice(&(name_utf16.len() as u16).to_le_bytes());
+        b[file_object_phys + 18..file_object_phys + 20]
+            .copy_from_slice(&((name_utf16.len() + 2) as u16).to_le_bytes());
+        put(&mut b, file_object_phys + 24, name_va);
+        b[0x26600..0x26600 + name_utf16.len()].copy_from_slice(&name_utf16);
+        b[0x26400..0x26404].copy_from_slice(&7u32.to_le_bytes()); // FILE_DEVICE_DISK
+        put(&mut b, 0x26500 + 8, scm_va); // SharedCacheMap
+
+        // SCM: FileSize = 4096, SectionSize = 0x40000, ValidDataLength = 4096, InitialVacbs[0] = vacb_va。
+        put(&mut b, 0x26700, 4096);
+        put(&mut b, 0x26708, VACB_BLOCK);
+        put(&mut b, 0x26710, 4096);
+        put(&mut b, 0x26718, scm_va + 32); // Vacbs == &InitialVacbs[0]
+        put(&mut b, 0x26720, vacb_va);
+
+        // VACB: BaseAddress = K + 0x40000, SharedCacheMap = scm_va, FileOffset = 0x0000_0003（低 16 位为引用计数）。
+        put(&mut b, 0x26800, K + 0x40000);
+        put(&mut b, 0x26808, scm_va);
+        put(&mut b, 0x26810, 0x0003);
+
+        let img = image(&b);
+        let engine = Windows {
+            vm: Memory::new(&img, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+
+        // 1. 按物理地址 + 忽略大小写过滤提取 .vacb。
+        let dir = tempfile::tempdir().unwrap();
+        let r = engine
+            .run_dump(
+                Plugin::WinDumpfiles,
+                &DumpOptions {
+                    pid: 0,
+                    directory: dir.path().into(),
+                    start: None,
+                    end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
+                },
+                &Options {
+                    phys_addresses: vec![file_object_phys as u64],
+                    name_filter: Some("secret.docx".into()),
+                    ignore_case: true,
+                    ..Options::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(r.complete, "{:?}", r.diagnostics);
+        assert_eq!(r.rows.len(), 1);
+        let row = &r.rows[0];
+        assert_eq!(row[0], "0");
+        assert_eq!(row[1], "SharedCacheMap");
+        assert_eq!(row[2], hex(file_object_phys as u64));
+        assert_eq!(row[3], r"\Users\Alice\Secret.DOCX");
+        assert_eq!(row[4], "4096");
+        assert_eq!(row[5], "1");
+        assert_eq!(
+            row[6],
+            format!("{:x}", Sha256::digest(&b[0x15000..0x16000]))
+        );
+        assert_eq!(std::fs::read(&row[7]).unwrap(), &b[0x15000..0x16000]);
+        assert!(row[7].ends_with("-vacb.vacb"), "{}", row[7]);
+
+        // 2. 大小写敏感过滤未命中时返回 0 行且无误报。
+        let dir2 = tempfile::tempdir().unwrap();
+        let r2 = engine
+            .run_dump(
+                Plugin::WinDumpfiles,
+                &DumpOptions {
+                    pid: 0,
+                    directory: dir2.path().into(),
+                    start: Some(file_object_va),
+                    end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
+                },
+                &Options {
+                    name_filter: Some("secret.docx".into()),
+                    ignore_case: false,
+                    ..Options::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(r2.complete);
+        assert!(r2.rows.is_empty());
+
+        // 3. 测试 > 32 MiB 多级稀疏 VACB 索引树（level 1 -> level 2 -> VACB + 防环自指）。
+        let mut b2 = b.clone();
+        // SectionSize = 64 MiB，Vacbs 指向二级树根 @ K+0x1f000（物理 0x27000）。
+        put(&mut b2, 0x26700, 64 * 1024 * 1024);
+        put(&mut b2, 0x26708, 64 * 1024 * 1024);
+        put(&mut b2, 0x26710, 64 * 1024 * 1024);
+        put(&mut b2, 0x26718, K + 0x1f000); // Vacbs -> L1 array
+        put(&mut b2, 0x26720, 0); // 清空 InitialVacbs[0]，确保必须通过多级树找到 VACB
+        // L1[0] = 自指环（验证防环），L1[1] = L2 array @ K+0x1f400（物理 0x27400）。
+        put(&mut b2, 0x27000, K + 0x1f000);
+        put(&mut b2, 0x27008, K + 0x1f400);
+        // L2[0] = vacb_va。
+        put(&mut b2, 0x27400, vacb_va);
+        let image2 = image(&b2);
+        let engine2 = Windows {
+            vm: Memory::new(&image2, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let mut scm_issues = Vec::new();
+        let pages = engine2
+            .shared_cache_map_pages(scm_va, &mut scm_issues, &Job::default())
+            .unwrap();
+        assert!(scm_issues.is_empty(), "{scm_issues:?}");
+        assert_eq!(pages.len(), 1);
+        assert!(pages.contains_key(&0));
+
+        // 4. 验证 EOF 截断、VACB 读错诊断与 MAX_VACB_ARRAYS 上限诊断。
+        let mut b3 = b.clone();
+        // 映射第二页 K+0x41000 -> PA 0x16000，但 SectionSize=4096, FileSize=4096，不得写出超 EOF 的第 2 页。
+        put(&mut b3, 0x4000 + 65 * 8, 0x16003);
+        b3[0x16000..0x17000].fill(0xAA);
+        put(&mut b3, 0x26700, 4096); // FileSize
+        put(&mut b3, 0x26708, 4096); // SectionSize
+        put(&mut b3, 0x26710, 4096); // ValidDataLength
+        let img3 = image(&b3);
+        let engine3 = Windows {
+            vm: Memory::new(&img3, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let mut issues3 = Vec::new();
+        let clamped = engine3
+            .shared_cache_map_pages(scm_va, &mut issues3, &Job::default())
+            .unwrap();
+        assert!(issues3.is_empty(), "{issues3:?}");
+        assert_eq!(clamped.len(), 1);
+        assert!(clamped.contains_key(&0));
+        assert!(!clamped.contains_key(&4096));
+
+        // InitialVacbs[1] 指向不可读内核地址，必须记录诊断而不是静默吞错。
+        put(&mut b3, 0x26708, VACB_BLOCK * 2); // SectionSize 覆盖 2 个 InitialVacbs 槽
+        put(&mut b3, 0x26728, K + 0x9000_0000); // InitialVacbs[1] 不可读
+        let img4 = image(&b3);
+        let engine4 = Windows {
+            vm: Memory::new(&img4, 0x1000, &isf, None),
+            base: K,
+            pdb: PdbIdentity::from_isf(&isf).unwrap(),
+        };
+        let mut issues4 = Vec::new();
+        let _ = engine4
+            .shared_cache_map_pages(scm_va, &mut issues4, &Job::default())
+            .unwrap();
+        assert!(
+            issues4.iter().any(|m| m.contains("VACB")),
+            "issues4={issues4:?}"
+        );
+
+        // 达到 MAX_VACB_ARRAYS 上限时记录诊断并安全返回。
+        let mut seen_arrays: HashSet<u64> = (0..MAX_VACB_ARRAYS as u64)
+            .map(|i| K + 0x10_0000 + i * 8)
+            .collect();
+        let mut limit_hit = false;
+        let mut seen_vacbs = HashSet::new();
+        let mut pages_lim = BTreeMap::new();
+        let mut issues_lim = Vec::new();
+        engine4
+            .walk_vacb_index_array(
+                scm_va,
+                K + 0x1f000,
+                1,
+                2,
+                VACB_BLOCK * 2,
+                &mut seen_arrays,
+                &mut limit_hit,
+                &mut seen_vacbs,
+                &mut pages_lim,
+                &mut issues_lim,
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(limit_hit);
+        assert!(
+            issues_lim
+                .iter()
+                .any(|m| m.contains(&MAX_VACB_ARRAYS.to_string())),
+            "issues_lim={issues_lim:?}"
+        );
     }
 }

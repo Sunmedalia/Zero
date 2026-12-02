@@ -129,6 +129,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -236,6 +237,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -427,6 +429,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -534,6 +537,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -662,6 +666,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -769,6 +774,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -978,6 +984,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -1105,6 +1112,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -1278,6 +1286,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -1452,6 +1461,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -1598,6 +1608,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -1773,6 +1784,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -1948,6 +1960,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -2077,6 +2090,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -2184,6 +2198,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -2388,6 +2403,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -2495,6 +2511,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -2622,6 +2639,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -2729,6 +2747,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -2869,6 +2888,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         },
         "x64": {
@@ -2976,6 +2996,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },
@@ -3236,6 +3257,7 @@
           "windows.mftscan.ads": "synthetic",
           "windows.mftscan.resident_data": "synthetic",
           "windows.yarascan": "synthetic",
+          "windows.callstack": "synthetic",
           "windows.findevil": "synthetic"
         }
       },

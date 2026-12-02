@@ -40,7 +40,7 @@ use std::sync::{
 };
 
 // Add windows.findevil deep PE-sieve/Moneta anomaly detection, realign/unmap PE dump reconstruction, and FindEvil cross-plugin triage scoring.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-135");
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-139");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,

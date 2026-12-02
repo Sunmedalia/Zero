@@ -6,7 +6,7 @@
 
 ## 工具与快照分页
 
-工具包括 `zero_plugins`、`zero_symbols`、`zero_symbols_generate`、`zero_diagnose`、`zero_doctor`、`zero_analyze`、`zero_results`、`zero_dump` 和 `zero_cache_list`。
+工具包括 `zero_plugins`、`zero_symbols`、`zero_symbols_generate`、`zero_diagnose`、`zero_doctor`、`zero_analyze`、`zero_results`、`zero_dump`、`zero_dossier`、`zero_triage`、`zero_inspect`、`zero_yara_library_*` 和 `zero_cache_list`。其中 `zero_inspect` 支持 `view: "all"|"hex"|"struct"|"disasm"|"telescope"`、`telescope: true` 与 `telescope_depth`（1–16，默认 6），返回只读地址翻译、Hex/ASCII、ISF/PDB 结构体字段、Capstone 反汇编以及带内核符号／模块、进程 VMA／VAD 权限路径和字符串／反汇编预览的有界递归指针链。
 
 1. 调用 `zero_analyze`，传入镜像、插件、精确符号以及可选 `limit`、`output`。默认返回 50 行，最多 200 行，并返回 `result_id`。
 2. 用 `zero_results` 传入 `result_id`、`offset: next_offset` 和 `limit`，直到 `next_offset` 为 null。
@@ -60,3 +60,5 @@ cargo test --locked --test native mcp_
 （`kernel` 或 `processes`）及 `module`（模块文件名），另提供 `symbol_names`
 字符串数组或 `addresses` 字符串数组。地址字符串支持十进制和 `0x`，避免 JSON
 数值丢失 64 位精度。列表最多 4096 项；两者同时提供时名称优先。
+
+`zero_analyze` 的 YARA 扫描插件（`linux.yarascan`、`windows.yarascan`、`linux.vmayarascan`、`windows.vadyarascan`）支持 `pattern`、`yara_file`、`yara_rules`、`yara_library`／`yara_sets` 四选一输入。规则模式下还支持 `yara_vars`（对象，值为字符串／整数／布尔，传入 `define_global`）与 `yara_tags`（标签名数组，匹配任一标签即保留），并在返回结果的 `kernel_identity.yara_rule_metadata` 中附带命中规则的 `tags` 与 `meta`。`linux.vmayarascan` 与 `windows.vadyarascan` 同时接受 `pid` 与 `pids` 进程列表。本地规则库可通过 `zero_yara_library_list`、`zero_yara_library_add`、`zero_yara_library_remove`、`zero_yara_library_set_enabled` 与 `zero_yara_library_check` 管理。

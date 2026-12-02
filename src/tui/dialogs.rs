@@ -59,6 +59,7 @@ impl App {
             // Detail text is wrapped prose; it wants width more than anything.
             Dialog::KernelDiagnostics { .. }
             | Dialog::MemoryInspector { .. }
+            | Dialog::Frequency { .. }
             | Dialog::Detail { .. }
             | Dialog::GenerateSymbols { .. }
             | Dialog::KernelPackages { .. } => screen.width.saturating_sub(6).min(90) as usize,
@@ -83,6 +84,7 @@ impl App {
             Dialog::Quit { .. } => 5,
             Dialog::System { .. } => 2,
             Dialog::Sort { .. } => self.result().map_or(4, |r| r.columns.len()).cells(),
+            Dialog::Frequency { table, .. } => table.entries.len().max(3).saturating_add(5).cells(),
             Dialog::Symbols { labels, .. } => labels.len().cells(),
             Dialog::Links { matches, .. } => matches.len().cells(),
             Dialog::Commands { .. } => self.available_commands("").len().cells(),
@@ -199,7 +201,15 @@ impl App {
                     tab,
                     scroll,
                     selected_field,
-                } => self.draw_memory_inspector(frame, popup, *tab, *scroll, *selected_field),
+                    selected_slot,
+                } => self.draw_memory_inspector(
+                    frame,
+                    popup,
+                    *tab,
+                    *scroll,
+                    *selected_field,
+                    *selected_slot,
+                ),
                 Dialog::GenerateSymbols { .. } => self.draw_generation(frame, popup, dialog),
                 Dialog::KernelPackages { packages, selected } => {
                     self.draw_kernel_packages(frame, popup, packages, *selected)
@@ -265,6 +275,7 @@ impl App {
                         "路径关键词过滤（可选）",
                         "YARA 规则文件或目录（.yar/.yara；可选）",
                         "内联 YARA 规则源码（可选）",
+                        "TID（可选，筛选指定线程）",
                     ];
                     let mut lines = vec![Line::raw(if self.windows {
                         "Ctrl+T 展开／收起 Windows 高级配置"
@@ -499,7 +510,7 @@ impl App {
                             (2u16).min(inner.height.saturating_sub(top)),
                         );
                         self.hits.borrow_mut().dump_fields.push((rect, index));
-                        if index == *field && index < 34 && !selected && row + 1 >= offset {
+                        if index == *field && index < 35 && !selected && row + 1 >= offset {
                             let x = inner.x
                                 + (Span::raw(escaped(fields.get(index).map_or("", |text| {
                                     text.get(..(*cursor).min(text.len())).unwrap_or(text)
@@ -1271,6 +1282,11 @@ impl App {
                     );
                     self.hits.borrow_mut().popup_offset = state.offset();
                 }
+                Dialog::Frequency {
+                    table,
+                    selected,
+                    scroll,
+                } => self.draw_frequency_dialog(frame, popup, table, *selected, *scroll),
                 Dialog::Symbols { labels, selected } => {
                     let mut state = ListState::default().with_selected(Some(*selected));
                     frame.render_stateful_widget(

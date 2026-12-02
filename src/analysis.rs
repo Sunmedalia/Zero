@@ -95,6 +95,8 @@ pub struct Options {
     pub arch: crate::windows::Architecture,
     pub pid: Option<u32>,
     pub pids: Vec<u32>,
+    /// Thread ID filter for `windows.callstack`.
+    pub tid: Option<u32>,
     pub maxsize: Option<i64>,
     pub unresolved: bool,
     pub include_threads: bool,
@@ -103,12 +105,22 @@ pub struct Options {
     pub files_only: bool,
     pub netns: Option<u64>,
     pub vma_addresses: Vec<u64>,
+    /// Physical addresses of `_FILE_OBJECT` structures for `windows.dumpfiles`.
+    pub phys_addresses: Vec<u64>,
     pub hexdump_size: Option<usize>,
     pub show_all_dirty_pages: bool,
     pub mntns: Option<u64>,
     pub mount_format: bool,
     pub file_types: Vec<String>,
     pub find: Option<String>,
+    /// Filter `linux.pagecache.files` / `linux.pagecache.recover_fs` to `tmpfs` superblocks only.
+    pub tmpfs_only: bool,
+    /// Package recovered files from `linux.pagecache.recover_fs` into an atomic `.tar.gz` archive.
+    pub archive: bool,
+    /// Filter source plugins executed by `windows.timeliner` / `linux.timeliner`.
+    pub plugin_filter: Vec<String>,
+    /// Retain partially corrupt/unlinked network candidates in `windows.netscan` / `windows.netstat`.
+    pub include_corrupt: bool,
     pub kallsyms: KallsymsOptions,
     pub hive: Option<u64>,
     pub key: String,
@@ -129,6 +141,10 @@ pub struct Options {
     /// Inline YARA rule source text for YARA scan plugins.
     pub yara_rules: Option<String>,
     pub yara_library: Option<YaraLibrarySelection>,
+    /// External global variables (`KEY=VALUE`) for YARA rule scans.
+    pub yara_vars: std::collections::BTreeMap<String, crate::yara::YaraVar>,
+    /// Optional rule tag filter (matches rules carrying any specified tag) for YARA rule scans.
+    pub yara_tags: Vec<String>,
     /// Local decimal-offset strings output consumed by windows.strings.Strings.
     pub strings_file: Option<std::path::PathBuf>,
     /// Signed lower bound for windows.truecrypt.Passphrase lengths.
@@ -176,6 +192,20 @@ fn validate_inputs(plugin: Plugin, options: &Options) -> Result<()> {
             "--pattern / --yara-file / --yara-rules 仅用于 YARA 或正则扫描插件"
         );
     }
+    if !options.yara_vars.is_empty() {
+        ensure!(
+            plugin.is_yara_scan() && options.pattern.is_none(),
+            "yara-var 仅用于 YARA 规则扫描（--yara-file / --yara-rules / 规则库）"
+        );
+        crate::yara::validate_yara_vars(&options.yara_vars)?;
+    }
+    if !options.yara_tags.is_empty() {
+        ensure!(
+            plugin.is_yara_scan() && options.pattern.is_none(),
+            "yara-tag 仅用于 YARA 规则扫描（--yara-file / --yara-rules / 规则库）"
+        );
+        crate::yara::normalize_yara_tags(&options.yara_tags)?;
+    }
     Ok(())
 }
 
@@ -214,19 +244,30 @@ pub(crate) fn validate_and_compile_pattern(
         crate::byte_regex::ByteRegex::compile(text, false)?;
         Ok(None)
     } else if let Some(selection) = &options.yara_library {
-        let (spec, diagnostics, manifest) =
-            crate::yara_library::compile_with_manifest(cache, selection, persist_baseline, job)?;
+        let (spec, diagnostics, manifest) = crate::yara_library::compile_with_manifest(
+            cache,
+            selection,
+            &options.yara_vars,
+            &options.yara_tags,
+            persist_baseline,
+            job,
+        )?;
         Ok(Some(CompiledYaraScan {
             spec,
             diagnostics,
             manifest: Some(manifest),
         }))
     } else if plugin.is_yara_scan() {
+        let compile_options = crate::yara::YaraCompileOptions {
+            vars: options.yara_vars.clone(),
+            tags: options.yara_tags.clone(),
+        };
         Ok(Some(CompiledYaraScan {
-            spec: crate::yara::YaraSpec::from_inputs(
+            spec: crate::yara::YaraSpec::from_inputs_with_options(
                 options.pattern.as_deref(),
                 options.yara_file.as_deref(),
                 options.yara_rules.as_deref(),
+                &compile_options,
             )?,
             diagnostics: Vec::new(),
             manifest: None,
@@ -343,6 +384,10 @@ fn analyze_internal(
         "此插件不支持 PID 列表"
     );
     ensure!(
+        options.tid.is_none() || request.plugin == Plugin::WinCallstack,
+        "tid 仅支持 windows.callstack"
+    );
+    ensure!(
         options.maxsize.is_none()
             || request.plugin.is_regex_scan()
             || matches!(request.plugin, Plugin::LinuxMaps | Plugin::LinuxMalfind),
@@ -385,8 +430,19 @@ fn analyze_internal(
     );
     ensure!(
         options.vma_addresses.is_empty()
-            || matches!(request.plugin, Plugin::LinuxMaps | Plugin::WinVadinfo),
-        "vma_addresses / --address 仅支持 linux.proc.Maps / windows.vadinfo"
+            || matches!(
+                request.plugin,
+                Plugin::LinuxMaps | Plugin::WinVadinfo | Plugin::WinDumpfiles
+            ),
+        "vma_addresses / --address 仅支持 linux.proc.Maps / windows.vadinfo / windows.dumpfiles"
+    );
+    ensure!(
+        options.phys_addresses.len() <= 4096,
+        "物理地址列表超过 4096 项"
+    );
+    ensure!(
+        options.phys_addresses.is_empty() || request.plugin == Plugin::WinDumpfiles,
+        "phys_addresses / --physaddr 仅支持 windows.dumpfiles"
     );
     ensure!(
         (options.hexdump_size.is_none() && !options.show_all_dirty_pages)
@@ -421,6 +477,35 @@ fn analyze_internal(
         "find 仅支持 linux.pagecache.Files / InodePages / RecoverFs"
     );
     ensure!(
+        !options.tmpfs_only
+            || matches!(
+                request.plugin,
+                Plugin::LinuxPagecacheFiles | Plugin::LinuxPagecacheRecoverFs
+            ),
+        "tmpfs-only 仅支持 linux.pagecache.Files / linux.pagecache.RecoverFs"
+    );
+    ensure!(
+        !options.archive || request.plugin == Plugin::LinuxPagecacheRecoverFs,
+        "archive 仅支持 linux.pagecache.RecoverFs"
+    );
+    ensure!(
+        !options.archive || dump.is_some(),
+        "archive 需要配合 --dump-dir 使用"
+    );
+    ensure!(
+        options.plugin_filter.is_empty()
+            || matches!(
+                request.plugin,
+                Plugin::WinTimeliner | Plugin::LinuxTimeliner
+            ),
+        "plugin-filter 仅支持 windows.timeliner / linux.timeliner"
+    );
+    ensure!(
+        !options.include_corrupt
+            || matches!(request.plugin, Plugin::WinNetscan | Plugin::WinNetstat),
+        "include-corrupt 仅支持 windows.netscan / windows.netstat"
+    );
+    ensure!(
         !options.plain_taints || request.plugin == Plugin::Modxview,
         "plain_taints 仅支持 linux.malware.modxview.Modxview"
     );
@@ -438,8 +523,11 @@ fn analyze_internal(
     );
     ensure!(
         (options.name_filter.is_none() && !options.ignore_case)
-            || matches!(request.plugin, Plugin::WinDlllist | Plugin::WinHivelist),
-        "name / ignore_case 仅支持 windows.dlllist / windows.hivelist"
+            || matches!(
+                request.plugin,
+                Plugin::WinDlllist | Plugin::WinHivelist | Plugin::WinDumpfiles
+            ),
+        "name / ignore_case 仅支持 windows.dlllist / windows.hivelist / windows.dumpfiles"
     );
     if let Some(dump) = dump {
         dump.validate(request.plugin)?;
@@ -638,6 +726,22 @@ mod pe_query_tests {
         .err()
         .unwrap();
         assert!(error.to_string().contains("其他插件"));
+        // archive without --dump-dir must fail before opening the image.
+        request.plugin = Plugin::LinuxPagecacheRecoverFs;
+        let archive_only = Options {
+            archive: true,
+            ..Default::default()
+        };
+        let error = analyze(
+            &mut session,
+            &request,
+            None,
+            &archive_only,
+            &crate::Job::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("--dump-dir"));
     }
     #[test]
     fn validates_required_parameters_and_rejects_cross_plugin_options() {
@@ -659,5 +763,96 @@ mod pe_query_tests {
         assert!(query.validate(Plugin::WinPESymbols).is_ok());
         query.addresses.resize(4097, 0);
         assert!(query.validate(Plugin::WinPESymbols).is_err());
+    }
+
+    #[test]
+    fn tid_option_is_rejected_for_non_callstack_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.raw");
+        let request = Request {
+            image: &missing,
+            symbols: dir.path(),
+            choice: None,
+            plugin: Plugin::WinThreads,
+            cache: dir.path(),
+            use_cache: false,
+            network: false,
+        };
+        let mut session = Session::default();
+        let error = analyze(
+            &mut session,
+            &request,
+            None,
+            &Options {
+                tid: Some(1234),
+                ..Default::default()
+            },
+            &crate::Job::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("windows.callstack"));
+    }
+
+    #[test]
+    fn yara_vars_and_tags_require_rule_scan_inputs() {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("flag".into(), crate::yara::YaraVar::Bool(true));
+
+        let with_rule = Options {
+            yara_rules: Some("rule r : c2 { condition: flag }".into()),
+            yara_vars: vars.clone(),
+            yara_tags: vec!["c2".into()],
+            ..Options::default()
+        };
+        assert!(validate_inputs(Plugin::LinuxYarascan, &with_rule).is_ok());
+        assert!(validate_inputs(Plugin::Vmayarascan, &with_rule).is_ok());
+        assert!(validate_inputs(Plugin::WinVadyarascan, &with_rule).is_ok());
+
+        let with_pattern_var = Options {
+            pattern: Some("needle".into()),
+            yara_vars: vars.clone(),
+            ..Options::default()
+        };
+        assert!(
+            validate_inputs(Plugin::LinuxYarascan, &with_pattern_var)
+                .unwrap_err()
+                .to_string()
+                .contains("yara-var")
+        );
+
+        let with_pattern_tag = Options {
+            pattern: Some("needle".into()),
+            yara_tags: vec!["c2".into()],
+            ..Options::default()
+        };
+        assert!(
+            validate_inputs(Plugin::LinuxYarascan, &with_pattern_tag)
+                .unwrap_err()
+                .to_string()
+                .contains("yara-tag")
+        );
+
+        let non_yara_var = Options {
+            yara_vars: vars,
+            ..Options::default()
+        };
+        assert!(
+            validate_inputs(Plugin::Banners, &non_yara_var)
+                .unwrap_err()
+                .to_string()
+                .contains("yara-var")
+        );
+        let regex_tag = Options {
+            pattern: Some("needle".into()),
+            yara_tags: vec!["c2".into()],
+            ..Options::default()
+        };
+        assert!(
+            validate_inputs(Plugin::VmaRegExScan, &regex_tag)
+                .unwrap_err()
+                .to_string()
+                .contains("yara-tag")
+        );
     }
 }

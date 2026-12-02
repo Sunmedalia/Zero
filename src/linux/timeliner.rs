@@ -85,8 +85,73 @@ pub(crate) fn write_bodyfile(
     Ok((filename, written, format!("{:x}", hash.finalize())))
 }
 
+const LINUX_TIMELINE_SOURCES: &[(Plugin, &[&str])] = &[
+    (
+        Plugin::LinuxBoottime,
+        &[
+            "linux.boottime.full",
+            "boottime.full",
+            "linux.boottime",
+            "boottime",
+        ],
+    ),
+    (
+        Plugin::LinuxPslist,
+        &["linux.pslist.full", "pslist.full", "linux.pslist", "pslist"],
+    ),
+    (
+        Plugin::LinuxLsof,
+        &["linux.lsof.full", "lsof.full", "linux.lsof", "lsof"],
+    ),
+    (
+        Plugin::LinuxPagecacheFiles,
+        &[
+            "linux.pagecache.files",
+            "pagecache.files",
+            "pagecache",
+            "files",
+        ],
+    ),
+    (
+        Plugin::LinuxBash,
+        &["linux.bash.full", "bash.full", "linux.bash", "bash"],
+    ),
+];
+
+fn resolve_linux_plugin_filter(filters: &[String]) -> Result<Option<HashSet<Plugin>>> {
+    if filters.is_empty() {
+        return Ok(None);
+    }
+    let mut selected = HashSet::new();
+    for raw in filters {
+        let needle = raw.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let lower = needle.to_ascii_lowercase();
+        let found = LINUX_TIMELINE_SOURCES
+            .iter()
+            .find(|(_, aliases)| aliases.iter().any(|a| *a == lower))
+            .map(|(plugin, _)| *plugin);
+        let Some(plugin) = found else {
+            bail!(
+                "linux.timeliner --plugin-filter 包含不支持的源插件 {needle:?}；可选: boottime, pslist, lsof, pagecache.files, bash"
+            );
+        };
+        selected.insert(plugin);
+    }
+    Ok((!selected.is_empty()).then_some(selected))
+}
+
 impl Linux<'_> {
-    pub(super) fn linux_timeliner(&self, dump: Option<&DumpOptions>, job: &Job) -> Result<Results> {
+    pub(super) fn linux_timeliner(
+        &self,
+        options: &Options,
+        dump: Option<&DumpOptions>,
+        job: &Job,
+    ) -> Result<Results> {
+        let selected = resolve_linux_plugin_filter(&options.plugin_filter)?;
+        let wanted = |plugin: Plugin| selected.as_ref().is_none_or(|set| set.contains(&plugin));
         let mut r = self.result(Plugin::LinuxTimeliner);
         let mut events: Vec<(String, &'static str, &'static str, String)> = Vec::new();
         let mut collect = |plugin_name: &'static str,
@@ -130,39 +195,49 @@ impl Linux<'_> {
         };
 
         let opts = Options::default();
-        collect(
-            Plugin::LinuxBoottime.name(),
-            self.namespace_boottimes(job),
-            &[(1, "System boot", &[0])],
-        )?;
-        collect(
-            Plugin::LinuxPslist.name(),
-            self.process_details_with_options(&opts, None, job),
-            &[(9, "Process created", &[0, 3])],
-        )?;
-        collect(
-            Plugin::LinuxLsof.name(),
-            self.linux_lsof(&opts, job),
-            &[
-                (9, "File changed", &[0, 2, 4]),
-                (10, "File modified", &[0, 2, 4]),
-                (11, "File accessed", &[0, 2, 4]),
-            ],
-        )?;
-        collect(
-            Plugin::LinuxPagecacheFiles.name(),
-            self.linux_pagecache_files(&opts, job),
-            &[
-                (9, "Pagecache accessed", &[12, 3]),
-                (10, "Pagecache modified", &[12, 3]),
-                (11, "Pagecache changed", &[12, 3]),
-            ],
-        )?;
-        collect(
-            Plugin::LinuxBash.name(),
-            self.linux_bash(&opts, job),
-            &[(2, "Bash command", &[0, 1, 3])],
-        )?;
+        if wanted(Plugin::LinuxBoottime) {
+            collect(
+                Plugin::LinuxBoottime.name(),
+                self.namespace_boottimes(job),
+                &[(1, "System boot", &[0])],
+            )?;
+        }
+        if wanted(Plugin::LinuxPslist) {
+            collect(
+                Plugin::LinuxPslist.name(),
+                self.process_details_with_options(&opts, None, job),
+                &[(9, "Process created", &[0, 3])],
+            )?;
+        }
+        if wanted(Plugin::LinuxLsof) {
+            collect(
+                Plugin::LinuxLsof.name(),
+                self.linux_lsof(&opts, job),
+                &[
+                    (9, "File changed", &[0, 2, 4]),
+                    (10, "File modified", &[0, 2, 4]),
+                    (11, "File accessed", &[0, 2, 4]),
+                ],
+            )?;
+        }
+        if wanted(Plugin::LinuxPagecacheFiles) {
+            collect(
+                Plugin::LinuxPagecacheFiles.name(),
+                self.linux_pagecache_files(&opts, job),
+                &[
+                    (9, "Pagecache accessed", &[12, 3]),
+                    (10, "Pagecache modified", &[12, 3]),
+                    (11, "Pagecache changed", &[12, 3]),
+                ],
+            )?;
+        }
+        if wanted(Plugin::LinuxBash) {
+            collect(
+                Plugin::LinuxBash.name(),
+                self.linux_bash(&opts, job),
+                &[(2, "Bash command", &[0, 1, 3])],
+            )?;
+        }
 
         events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
@@ -183,6 +258,16 @@ impl Linux<'_> {
                 );
             }
         }
+        if let Some(allowed) = &selected {
+            if !r.kernel_identity.is_object() {
+                r.kernel_identity = serde_json::json!({});
+            }
+            if let Some(obj) = r.kernel_identity.as_object_mut() {
+                let mut names: Vec<_> = allowed.iter().map(|p| p.name()).collect();
+                names.sort();
+                obj.insert("plugin_filter".into(), serde_json::json!(names));
+            }
+        }
 
         r.rows = events
             .into_iter()
@@ -195,6 +280,17 @@ impl Linux<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_plugin_filter_resolves_aliases_and_rejects_unknown() {
+        let set = resolve_linux_plugin_filter(&["pslist".into(), "linux.bash.full".into()])
+            .unwrap()
+            .unwrap();
+        assert!(set.contains(&Plugin::LinuxPslist));
+        assert!(set.contains(&Plugin::LinuxBash));
+        assert_eq!(set.len(), 2);
+        assert!(resolve_linux_plugin_filter(&["invalid_source".into()]).is_err());
+    }
 
     #[test]
     fn parses_iso_timestamps_and_writes_sleuthkit_bodyfile() {

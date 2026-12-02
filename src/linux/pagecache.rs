@@ -6,6 +6,154 @@ use crate::bytes::JsonKey as _;
 use crate::dump::DumpOptions;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+
+fn sanitize_recover_relative(raw_path: &str, inode: u64) -> std::path::PathBuf {
+    let mut rel = std::path::PathBuf::new();
+    for part in raw_path.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        let clean: String = part
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        if !clean.is_empty() && clean != "." && clean != ".." {
+            rel.push(clean);
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(format!("inode_{inode:#x}.bin"));
+    }
+    rel
+}
+
+struct ArchiveEntry {
+    inode: u64,
+    raw_path: String,
+    size: u64,
+    rel: std::path::PathBuf,
+    pages: Vec<(u64, u64)>,
+}
+
+struct HashingWriter<'a> {
+    inner: &'a mut dyn Write,
+    hash: Sha256,
+    written: u64,
+}
+
+impl<'a> HashingWriter<'a> {
+    fn new(inner: &'a mut dyn Write) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> (u64, String) {
+        (self.written, format!("{:x}", self.hash.finalize()))
+    }
+}
+
+impl Write for HashingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if let Some(written) = buf.get(..n) {
+            self.hash.update(written);
+        }
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct PageStreamReader<'a> {
+    image: &'a crate::image::Image,
+    page_map: HashMap<u64, u64>,
+    size: u64,
+    offset: u64,
+    page_buf: [u8; 4096],
+    loaded_index: Option<u64>,
+    hash: Sha256,
+    missing_pages: u64,
+    job: &'a Job,
+}
+
+impl<'a> PageStreamReader<'a> {
+    fn new(image: &'a crate::image::Image, pages: &[(u64, u64)], size: u64, job: &'a Job) -> Self {
+        Self {
+            image,
+            page_map: pages.iter().copied().collect(),
+            size,
+            offset: 0,
+            page_buf: [0u8; 4096],
+            loaded_index: None,
+            hash: Sha256::new(),
+            missing_pages: 0,
+            job,
+        }
+    }
+
+    fn finish(self) -> (String, u64) {
+        (format!("{:x}", self.hash.finalize()), self.missing_pages)
+    }
+}
+
+impl Read for PageStreamReader<'_> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if self.offset >= self.size || dst.is_empty() {
+            return Ok(0);
+        }
+        self.job
+            .check()
+            .map_err(|e| io::Error::other(format!("{e:#}")))?;
+        let page_index = self.offset / 4096;
+        let in_page =
+            usize::try_from(self.offset % 4096).map_err(|e| io::Error::other(e.to_string()))?;
+        let page_limit = usize::try_from((self.size - page_index * 4096).min(4096))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if self.loaded_index != Some(page_index) {
+            let slice = self
+                .page_buf
+                .get_mut(..page_limit)
+                .ok_or_else(|| io::Error::other("页缓冲越界"))?;
+            if self
+                .page_map
+                .get(&page_index)
+                .copied()
+                .is_none_or(|paddr| self.image.read(paddr, slice).is_err())
+            {
+                slice.fill(0);
+                self.missing_pages += 1;
+            }
+            self.loaded_index = Some(page_index);
+        }
+        let avail = page_limit.saturating_sub(in_page);
+        let take = avail.min(dst.len());
+        let src = self
+            .page_buf
+            .get(in_page..in_page + take)
+            .ok_or_else(|| io::Error::other("页切片越界"))?;
+        let out = dst
+            .get_mut(..take)
+            .ok_or_else(|| io::Error::other("输出缓冲越界"))?;
+        out.copy_from_slice(src);
+        self.hash.update(src);
+        self.offset += take as u64;
+        Ok(take)
+    }
+}
 
 struct MountPath {
     root: String,
@@ -123,6 +271,9 @@ impl Linux<'_> {
             ("inode", "i_mapping"),
             ("address_space", "nrpages"),
         ])?;
+        if options.tmpfs_only {
+            self.require(&[("super_block", "s_type"), ("file_system_type", "name")])?;
+        }
 
         let mut result = self.result(Plugin::LinuxPagecacheFiles);
         let type_filter: HashSet<String> = options
@@ -146,6 +297,20 @@ impl Linux<'_> {
         for block in blocks {
             job.check()?;
             let read = (|| -> Result<()> {
+                if options.tmpfs_only {
+                    let stype = self.number(block, "super_block", "s_type")?;
+                    if stype == 0 {
+                        return Ok(());
+                    }
+                    let name_ptr = self.number(stype, "file_system_type", "name")?;
+                    if name_ptr == 0 {
+                        return Ok(());
+                    }
+                    let fstype = self.kernel_text(name_ptr, 128)?;
+                    if fstype != "tmpfs" {
+                        return Ok(());
+                    }
+                }
                 let device = self
                     .number(block, "super_block", "s_dev")
                     .ok()
@@ -658,6 +823,7 @@ impl Linux<'_> {
 
         let mut total_dumped = 0u64;
         let mut recovered_manifest = Vec::new();
+        let mut archive_entries: Vec<ArchiveEntry> = Vec::new();
         for mut row in files.rows {
             job.check()?;
             let file_type = row.get(5).cloned().unwrap_or_default();
@@ -706,45 +872,33 @@ impl Linux<'_> {
                         && !pages.is_empty()
                     {
                         let raw_path = row.get(12).map(String::as_str).unwrap_or("");
-                        let mut rel = std::path::PathBuf::new();
-                        for part in raw_path.split('/') {
-                            if part.is_empty() || part == "." || part == ".." {
-                                continue;
-                            }
-                            let clean: String = part
-                                .chars()
-                                .map(|c| {
-                                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                                        c
-                                    } else {
-                                        '_'
-                                    }
-                                })
-                                .take(64)
-                                .collect();
-                            if !clean.is_empty() && clean != "." && clean != ".." {
-                                rel.push(clean);
-                            }
+                        let rel = sanitize_recover_relative(raw_path, inode);
+                        if options.archive {
+                            archive_entries.push(ArchiveEntry {
+                                inode,
+                                raw_path: raw_path.to_owned(),
+                                size: inode_size,
+                                rel,
+                                pages,
+                            });
+                        } else {
+                            let (written, sha256, missing) = self.dump_inode_pages_file(
+                                (inode, inode_size),
+                                &pages,
+                                (&dump_opts.directory, &rel),
+                                &mut total_dumped,
+                                &mut result,
+                                job,
+                            )?;
+                            recovered_manifest.push(serde_json::json!({
+                                "inode": hex(inode),
+                                "path": raw_path,
+                                "file": rel.to_string_lossy(),
+                                "size": written,
+                                "sha256": sha256,
+                                "missing_pages": missing,
+                            }));
                         }
-                        if rel.as_os_str().is_empty() {
-                            rel.push(format!("inode_{inode:#x}.bin"));
-                        }
-                        let (written, sha256, missing) = self.dump_inode_pages_file(
-                            (inode, inode_size),
-                            &pages,
-                            (&dump_opts.directory, &rel),
-                            &mut total_dumped,
-                            &mut result,
-                            job,
-                        )?;
-                        recovered_manifest.push(serde_json::json!({
-                            "inode": hex(inode),
-                            "path": raw_path,
-                            "file": rel.to_string_lossy(),
-                            "size": written,
-                            "sha256": sha256,
-                            "missing_pages": missing,
-                        }));
                     }
                     Ok(resident_bytes)
                 })();
@@ -759,15 +913,115 @@ impl Linux<'_> {
             row.push(recovered_size.to_string());
             result.rows.push(row);
         }
-        if !recovered_manifest.is_empty() {
+        let mut archive_meta = None;
+        if let Some(dump_opts) = dump
+            && options.archive
+            && !archive_entries.is_empty()
+        {
+            let archive_name = if options.tmpfs_only {
+                "recovered_tmpfs.tar.gz"
+            } else {
+                "recovered_fs.tar.gz"
+            };
+            let mut used_paths = HashSet::new();
+            let mut archive_issues: Vec<(String, String)> = Vec::new();
+            let (archive_size, archive_sha256, archived_count) =
+                crate::dump::write_nested_artifact(
+                    &dump_opts.directory,
+                    std::path::Path::new(archive_name),
+                    job,
+                    |out| {
+                        let hw = HashingWriter::new(out);
+                        let gz = flate2::write::GzEncoder::new(hw, flate2::Compression::default());
+                        let mut tar = tar::Builder::new(gz);
+                        let mut count = 0usize;
+                        for entry in &archive_entries {
+                            let ArchiveEntry {
+                                inode,
+                                raw_path,
+                                size: inode_size,
+                                rel,
+                                pages,
+                            } = entry;
+                            job.check()?;
+                            if total_dumped
+                                .checked_add(*inode_size)
+                                .is_none_or(|n| n > crate::dump::MAX_DUMP_BYTES)
+                            {
+                                archive_issues.push((
+                                    format!("RecoverFs archive inode {}", hex(*inode)),
+                                    "归档导出将超过 256 MiB 上限，已跳过该文件".into(),
+                                ));
+                                continue;
+                            }
+                            let mut entry_path = rel.clone();
+                            let key = entry_path.to_string_lossy().into_owned();
+                            if !used_paths.insert(key) {
+                                let name = entry_path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "file".into());
+                                entry_path.set_file_name(format!("{name}.{inode:#x}"));
+                                used_paths.insert(entry_path.to_string_lossy().into_owned());
+                            }
+                            let mut header = tar::Header::new_gnu();
+                            header.set_size(*inode_size);
+                            header.set_mode(0o644);
+                            header.set_mtime(0);
+                            header.set_cksum();
+                            let mut reader =
+                                PageStreamReader::new(self.vm.image, pages, *inode_size, job);
+                            tar.append_data(&mut header, &entry_path, &mut reader)?;
+                            let (sha256, missing) = reader.finish();
+                            if missing > 0 {
+                                archive_issues.push((
+                                    format!("inode {}", hex(*inode)),
+                                    format!("归档导出有 {missing} 个未驻留/不可读页已补零"),
+                                ));
+                            }
+                            total_dumped += *inode_size;
+                            count += 1;
+                            recovered_manifest.push(serde_json::json!({
+                                "inode": hex(*inode),
+                                "path": raw_path,
+                                "file": entry_path.to_string_lossy(),
+                                "archive": archive_name,
+                                "size": *inode_size,
+                                "sha256": sha256,
+                                "missing_pages": missing,
+                            }));
+                        }
+                        let gz = tar.into_inner()?;
+                        let hw = gz.finish()?;
+                        let (size, sha256) = hw.finish();
+                        Ok((size, sha256, count))
+                    },
+                )?;
+            for (scope, msg) in archive_issues {
+                partial(&mut result, scope, anyhow::anyhow!(msg));
+            }
+            archive_meta = Some(serde_json::json!({
+                "file": archive_name,
+                "size": archive_size,
+                "sha256": archive_sha256,
+                "files": archived_count,
+                "tmpfs_only": options.tmpfs_only,
+            }));
+        }
+        if !recovered_manifest.is_empty() || archive_meta.is_some() {
             if !result.kernel_identity.is_object() {
                 result.kernel_identity = serde_json::json!({});
             }
             if let Some(identity) = result.kernel_identity.as_object_mut() {
-                identity.insert(
-                    "recovered_files".into(),
-                    serde_json::Value::Array(recovered_manifest),
-                );
+                if !recovered_manifest.is_empty() {
+                    identity.insert(
+                        "recovered_files".into(),
+                        serde_json::Value::Array(recovered_manifest),
+                    );
+                }
+                if let Some(meta) = archive_meta {
+                    identity.insert("recovered_archive".into(), meta);
+                }
             }
         }
         Ok(result)
@@ -1132,5 +1386,225 @@ mod tests {
             std::fs::read(dir3.path().join(&missing.rows[0][6])).unwrap(),
             [0; 12]
         );
+    }
+
+    #[test]
+    fn tmpfs_only_and_archive_recover_fs_writes_verifiable_tar_gz() {
+        let (mut b, mut isf) = fixture();
+        b.resize(0x22000, 0);
+        isf.data["symbols"]["vmemmap_base"] = json!({"address": 0x17000});
+        isf.data["symbols"]["super_blocks"] = json!({"address": 0x10000});
+        isf.data["user_types"]["super_block"] = json!({
+            "size": 48,
+            "fields": {
+                "s_list": {"offset": 0, "type": {"kind": "struct", "name": "list_head"}},
+                "s_inodes": {"offset": 16, "type": {"kind": "struct", "name": "list_head"}},
+                "s_dev": {"offset": 32, "type": {"kind": "base", "name": "u32"}},
+                "s_type": {"offset": 40, "type": {"kind": "pointer"}}
+            }
+        });
+        isf.data["user_types"]["file_system_type"] = json!({
+            "size": 8,
+            "fields": {"name": {"offset": 0, "type": {"kind": "pointer"}}}
+        });
+        isf.data["user_types"]["xarray"] = json!({
+            "size": 8,
+            "fields": {"xa_head": {"offset": 0, "type": {"kind": "pointer"}}}
+        });
+        isf.data["user_types"]["xa_node"] = json!({
+            "size": 16,
+            "fields": {"slots": {"offset": 0, "type": {"kind": "array", "count": 2, "subtype": {"kind": "pointer"}}}}
+        });
+        isf.data["user_types"]["address_space"] = json!({
+            "size": 24,
+            "fields": {
+                "nrpages": {"offset": 0, "type": {"kind": "base", "name": "u64"}},
+                "i_pages": {"offset": 8, "type": {"kind": "struct", "name": "xarray"}}
+            }
+        });
+        isf.data["user_types"]["page"] = json!({
+            "size": 64,
+            "fields": {
+                "flags": {"offset": 0, "type": {"kind": "base", "name": "u64"}},
+                "index": {"offset": 8, "type": {"kind": "base", "name": "u64"}}
+            }
+        });
+        isf.data["user_types"]["inode"] = json!({
+            "size": 64,
+            "fields": {
+                "i_mode": {"offset": 0, "type": {"kind": "base", "name": "u32"}},
+                "i_ino": {"offset": 8, "type": {"kind": "base", "name": "u64"}},
+                "i_size": {"offset": 16, "type": {"kind": "base", "name": "u64"}},
+                "i_mapping": {"offset": 24, "type": {"kind": "pointer"}},
+                "i_sb_list": {"offset": 32, "type": {"kind": "struct", "name": "list_head"}},
+                "i_dentry": {"offset": 48, "type": {"kind": "struct", "name": "list_head"}}
+            }
+        });
+        isf.data["user_types"]["dentry"]["fields"]["d_alias"] =
+            json!({"offset": 32, "type": {"kind": "struct", "name": "list_head"}});
+        isf.data["user_types"]["task_struct"]["fields"]["nsproxy"] =
+            json!({"offset": 72, "type": {"kind": "pointer"}});
+
+        let vmemmap: u64 = 0x18000;
+        put(&mut b, 0x17000, vmemmap);
+        // pfn 0x1a -> ext4 file; pfn 0x1b -> tmpfs file
+        let page_ext4 = vmemmap + 0x1a * 64;
+        let page_tmpfs = vmemmap + 0x1b * 64;
+        put(&mut b, page_ext4 as usize + 8, 0);
+        put(&mut b, page_tmpfs as usize + 8, 0);
+        b[0x1a000..0x1a009].copy_from_slice(b"EXT4_FILE");
+        b[0x1b000..0x1b00b].copy_from_slice(b"TMPFS_TOKEN");
+
+        // super_blocks: head(0x10000) <-> sb_ext4(0x11000) <-> sb_tmpfs(0x11100) <-> head
+        put(&mut b, 0x10000, 0x11000);
+        put(&mut b, 0x10008, 0x11100);
+        put(&mut b, 0x11000, 0x11100);
+        put(&mut b, 0x11008, 0x10000);
+        put(&mut b, 0x11100, 0x10000);
+        put(&mut b, 0x11108, 0x11000);
+
+        // fstype structs + strings
+        put(&mut b, 0x11028, 0x16000); // sb_ext4.s_type
+        put(&mut b, 0x16000, 0x16100);
+        b[0x16100..0x16105].copy_from_slice(b"ext4\0");
+        put(&mut b, 0x11128, 0x16010); // sb_tmpfs.s_type
+        put(&mut b, 0x16010, 0x16110);
+        b[0x16110..0x16116].copy_from_slice(b"tmpfs\0");
+
+        // sb_ext4 -> inode 0x12000; sb_tmpfs -> inode 0x12100
+        put(&mut b, 0x11010, 0x12020);
+        put(&mut b, 0x11018, 0x12020);
+        put(&mut b, 0x11110, 0x12120);
+        put(&mut b, 0x11118, 0x12120);
+
+        // ext4 inode 0x12000
+        put(&mut b, 0x12000, 0o100644);
+        put(&mut b, 0x12008, 10);
+        put(&mut b, 0x12010, 9);
+        put(&mut b, 0x12018, 0x12500);
+        put(&mut b, 0x12020, 0x11010);
+        put(&mut b, 0x12028, 0x11010);
+        put(&mut b, 0x12030, 0x13020);
+        put(&mut b, 0x12038, 0x13020);
+        put(&mut b, 0x12500, 1);
+        put(&mut b, 0x12508, page_ext4);
+
+        // tmpfs inode 0x12100
+        put(&mut b, 0x12100, 0o100600);
+        put(&mut b, 0x12108, 20);
+        put(&mut b, 0x12110, 11);
+        put(&mut b, 0x12118, 0x12520);
+        put(&mut b, 0x12120, 0x11110);
+        put(&mut b, 0x12128, 0x11110);
+        put(&mut b, 0x12130, 0x13120);
+        put(&mut b, 0x12138, 0x13120);
+        put(&mut b, 0x12520, 1);
+        put(&mut b, 0x12528, page_tmpfs);
+
+        // dentries
+        put(&mut b, 0x13000, 0x13000);
+        put(&mut b, 0x13100, 0x13100);
+
+        let img = image(&b);
+        let linux = engine(&img, &isf);
+
+        // All files returns 2 rows; tmpfs_only returns 1 row (inode 20)
+        let all = linux
+            .linux_pagecache_files(&Options::default(), &Job::default())
+            .unwrap();
+        assert_eq!(all.rows.len(), 2);
+
+        let tmpfs_opts = Options {
+            tmpfs_only: true,
+            archive: true,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let rec = linux
+            .linux_pagecache_recover_fs(
+                &tmpfs_opts,
+                Some(&DumpOptions {
+                    pid: 0,
+                    directory: dir.path().to_path_buf(),
+                    start: None,
+                    end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
+                }),
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(rec.complete, "{:?}", rec.diagnostics);
+        assert_eq!(rec.rows.len(), 1);
+        assert_eq!(rec.rows[0][3], "20");
+        assert_eq!(rec.rows[0][14], "11");
+
+        let archive_meta = &rec.kernel_identity["recovered_archive"];
+        assert_eq!(archive_meta["file"], "recovered_tmpfs.tar.gz");
+        assert_eq!(archive_meta["files"], 1);
+        assert_eq!(archive_meta["tmpfs_only"], true);
+        let archive_path = dir.path().join("recovered_tmpfs.tar.gz");
+        let raw_gz = std::fs::read(&archive_path).unwrap();
+        assert_eq!(raw_gz.len() as u64, archive_meta["size"].as_u64().unwrap());
+        let expected_sha = format!("{:x}", Sha256::digest(&raw_gz));
+        assert_eq!(archive_meta["sha256"], expected_sha);
+
+        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(raw_gz));
+        let mut tar_in = tar::Archive::new(gz);
+        let mut entries = Vec::new();
+        for item in tar_in.entries().unwrap() {
+            let mut entry = item.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            entries.push((path, data));
+        }
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, b"TMPFS_TOKEN");
+
+        // 单个 > 256 MiB 稀疏文件跳过并记诊断，不能中断后续小文件的归档导出。
+        let mut b_oversize = b.clone();
+        // 把 ext4 inode (0x12000，排在前面) 的 i_size 设为 300 MiB，仍保留 1 个驻留页；不限 tmpfs_only。
+        put(&mut b_oversize, 0x12010, 300 * 1024 * 1024);
+        let img_over = image(&b_oversize);
+        let dir_over = tempfile::tempdir().unwrap();
+        let rec_over = engine(&img_over, &isf)
+            .linux_pagecache_recover_fs(
+                &Options {
+                    archive: true,
+                    ..Default::default()
+                },
+                Some(&DumpOptions {
+                    pid: 0,
+                    directory: dir_over.path().to_path_buf(),
+                    start: None,
+                    end: None,
+                    pe_layout: crate::dump::PeLayout::Raw,
+                }),
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(!rec_over.complete);
+        assert!(
+            rec_over
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("256 MiB") && d.contains(&hex(0x12000))),
+            "diagnostics={:?}",
+            rec_over.diagnostics
+        );
+        let over_meta = &rec_over.kernel_identity["recovered_archive"];
+        assert_eq!(over_meta["file"], "recovered_fs.tar.gz");
+        assert_eq!(over_meta["files"], 1);
+        let raw_over = std::fs::read(dir_over.path().join("recovered_fs.tar.gz")).unwrap();
+        let gz_over = flate2::read::GzDecoder::new(std::io::Cursor::new(raw_over));
+        let mut tar_over = tar::Archive::new(gz_over);
+        let mut over_entries = Vec::new();
+        for item in tar_over.entries().unwrap() {
+            let mut entry = item.unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            over_entries.push(data);
+        }
+        assert_eq!(over_entries, vec![b"TMPFS_TOKEN".to_vec()]);
     }
 }

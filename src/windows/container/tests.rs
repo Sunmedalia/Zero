@@ -303,3 +303,68 @@ fn minidump_virtual_mapping_capabilities_and_atomic_range() {
     f.write_all(&bad).unwrap();
     assert!(Image::from_file(f, "overflow".into()).is_err());
 }
+
+#[test]
+fn dump_header_fault_ignores_page_sentinel_and_non_canonical_exception_address() {
+    // 1. PAGEDU64 pre-filled with repeating "PAGE" sentinel in ExceptionRecord.
+    let mut dump64 = vec![0u8; 8192];
+    for chunk in dump64.chunks_exact_mut(4) {
+        chunk.copy_from_slice(b"PAGE");
+    }
+    dump64[..8].copy_from_slice(b"PAGEDU64");
+    dump64[48..52].copy_from_slice(&0x8664u32.to_le_bytes());
+    dump64[56..60].copy_from_slice(&0x3bu32.to_le_bytes());
+    dump64[3992..3996].copy_from_slice(&3u32.to_le_bytes()); // summary-only
+    let img64 = image(&dump64);
+    let crash64 = img64
+        .windows_container
+        .as_ref()
+        .unwrap()
+        .crash
+        .as_ref()
+        .unwrap();
+    assert_eq!(crash64.exception_code, None);
+    assert_eq!(crash64.exception_address, None);
+    assert!(
+        img64
+            .windows_container
+            .as_ref()
+            .unwrap()
+            .contexts
+            .is_empty()
+    );
+
+    // 2. Real ExceptionCode + non-canonical ExceptionAddress -> keep code, drop bogus address.
+    dump64[0xf00..0xf04].copy_from_slice(&0xc000_0005u32.to_le_bytes());
+    put(&mut dump64, 0xf10, 0x1234_5678_9abc_def0);
+    let img64_noncanon = image(&dump64);
+    let crash_nc = img64_noncanon
+        .windows_container
+        .as_ref()
+        .unwrap()
+        .crash
+        .as_ref()
+        .unwrap();
+    assert_eq!(crash_nc.exception_code, Some(0xc000_0005));
+    assert_eq!(crash_nc.exception_address, None);
+
+    // 3. PAGEDUMP (x86) pre-filled with "PAGE" sentinel -> ignored cleanly.
+    let mut dump32 = vec![0u8; 4096];
+    for chunk in dump32.chunks_exact_mut(4) {
+        chunk.copy_from_slice(b"PAGE");
+    }
+    dump32[..8].copy_from_slice(b"PAGEDUMP");
+    dump32[32..36].copy_from_slice(&0x14cu32.to_le_bytes());
+    dump32[40..44].copy_from_slice(&0x1eu32.to_le_bytes());
+    dump32[3976..3980].copy_from_slice(&3u32.to_le_bytes());
+    let img32 = image(&dump32);
+    let crash32 = img32
+        .windows_container
+        .as_ref()
+        .unwrap()
+        .crash
+        .as_ref()
+        .unwrap();
+    assert_eq!(crash32.exception_code, None);
+    assert_eq!(crash32.exception_address, None);
+}

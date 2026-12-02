@@ -278,6 +278,7 @@ impl App {
             inspector_report: None,
             inspector_query: None,
             inspector_history: Vec::new(),
+            inspector_forward: Vec::new(),
             inspector_running: false,
             page: Page::Assets,
             section: AssetSection::Images,
@@ -337,6 +338,7 @@ impl App {
             history_source: None,
             query: String::new(),
             sort: None,
+            selected_column: None,
             descending: false,
             row: 0,
             collapsed: HashSet::new(),
@@ -524,6 +526,7 @@ impl App {
         self.inspector_report = None;
         self.inspector_query = None;
         self.inspector_history.clear();
+        self.inspector_forward.clear();
         self.object_version += 1;
         self.prepared_stamp = None;
         self.verified = None;
@@ -926,7 +929,7 @@ impl App {
                 .or_else(|| self.results.shared(self.plugin.name())),
         }
     }
-    fn index_key(&self, result: Option<&Arc<Results>>) -> ViewKey {
+    pub(super) fn index_key(&self, result: Option<&Arc<Results>>) -> ViewKey {
         let tree = if self.history.is_some() {
             None
         } else {
@@ -1414,18 +1417,64 @@ impl App {
     }
     pub(super) fn detail_text(&self) -> String {
         if let (Some(result), Some(row)) = (self.result(), self.visible().get(self.row)) {
-            result
+            let mut sections = result
                 .columns
                 .iter()
-                .zip(row)
-                .map(|(key, value)| format!("{}: {}", escaped(key), escaped(&value)))
-                .collect::<Vec<_>>()
-                .join("\n\n")
+                .zip(&row)
+                .map(|(key, value)| format!("{}: {}", escaped(key), escaped(value)))
+                .collect::<Vec<_>>();
+            if let Some(rule_col) = result.columns.iter().position(|col| col == "Rule")
+                && let Some(rule_name) = row.get(rule_col)
+                && let Some(entry) = result
+                    .kernel_identity
+                    .get("yara_rule_metadata")
+                    .and_then(|meta| meta.get(rule_name.as_str()))
+            {
+                if let Some(tags) = entry
+                    .get("tags")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(escaped)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|tags| !tags.is_empty())
+                {
+                    sections.push(format!("规则标签 (Tags): {}", tags.join(", ")));
+                }
+                if let Some(meta) = entry
+                    .get("meta")
+                    .and_then(serde_json::Value::as_object)
+                    .filter(|meta| !meta.is_empty())
+                {
+                    let lines = meta
+                        .iter()
+                        .map(|(k, v)| format!("  {}: {}", escaped(k), format_yara_meta_value(v)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    sections.push(format!("规则元信息 (Meta):\n{lines}"));
+                }
+            }
+            sections.join("\n\n")
         } else {
             "选择一行查看完整字段。".into()
         }
     }
     pub(super) fn result_column_count(&self) -> usize {
         self.result().map_or(0, |r| r.columns.len())
+    }
+}
+
+fn format_yara_meta_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => escaped(text),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(format_yara_meta_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => escaped(&other.to_string()),
     }
 }

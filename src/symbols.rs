@@ -18,6 +18,8 @@ use network::fetch_github;
 
 pub struct Isf {
     pub slide: std::sync::atomic::AtomicU64,
+    /// Validated x86_64 5-level paging (LA57) mode discovered for this kernel.
+    pub x86_la57: std::sync::atomic::AtomicBool,
     pub(crate) validation_diagnostics: RwLock<Vec<String>>,
     /// Field layouts are memoized on first lookup; mutate `user_types` only before reading.
     pub data: Value,
@@ -28,7 +30,7 @@ pub struct Isf {
     pub(crate) layouts: LayoutCache,
 }
 /// Resolved placement of one (possibly dotted or anonymous-member) field.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub offset: u64,
     pub size: u64,
@@ -147,6 +149,7 @@ impl Isf {
         let windows = data.key("metadata")["windows"].key("pdb").is_object();
         let isf = Self {
             slide: std::sync::atomic::AtomicU64::new(0),
+            x86_la57: std::sync::atomic::AtomicBool::new(false),
             validation_diagnostics: RwLock::default(),
             data,
             label,

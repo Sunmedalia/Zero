@@ -171,8 +171,8 @@ impl App {
     }
 }
 
-pub(super) const YARA_LIB_MODE_FIELD: usize = 34;
-pub(super) const YARA_LIB_GOTO_RULES_FIELD: usize = 35;
+pub(super) const YARA_LIB_MODE_FIELD: usize = 35;
+pub(super) const YARA_LIB_GOTO_RULES_FIELD: usize = 36;
 pub(super) const YARA_LIB_SET_FIELD_BASE: usize = 100;
 
 impl App {
@@ -262,6 +262,9 @@ impl App {
         if self.plugin == Plugin::PsCallStack {
             fields.push(16);
         }
+        if self.plugin == Plugin::WinCallstack {
+            fields.push(34);
+        }
         fields.push(6);
         fields
     }
@@ -296,6 +299,7 @@ impl App {
             View {
                 query: self.query.clone(),
                 sort: self.sort,
+                selected_column: self.selected_column,
                 descending: self.descending,
                 row: self.row,
                 collapsed: self.collapsed.clone(),
@@ -324,6 +328,7 @@ impl App {
         self.clear_column_interaction();
         self.query.clear();
         self.sort = None;
+        self.selected_column = None;
         self.row = 0;
         self.horizontal = 0;
         self.column_widths.clear();
@@ -333,6 +338,7 @@ impl App {
         self.clear_column_interaction();
         self.query = view.query;
         self.sort = view.sort;
+        self.selected_column = view.selected_column;
         self.descending = view.descending;
         self.row = view.row;
         self.collapsed = view.collapsed;
