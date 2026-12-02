@@ -166,7 +166,9 @@ flowchart TD
 
 - 结果标题显示插件与完整／部分／历史状态，底边显示筛选数量、可见行范围和结果来源：“重新分析 · 用时”表示引擎刚刚分析，“读取缓存 · 用时”表示读取了磁盘上的成功缓存；用时后的“（含镜像校验）”只在镜像没有预先校验时出现（例如选用后文件被改写），表示这次请求还读取了整个镜像。切回本次会话已经显示过的结果时不访问引擎，状态行写“本次会话已加载，未重新运行”；`r` 忽略缓存重新分析。底部状态栏在“内容 │”之后始终带一个来源标记：绿色“缓存读取”或蓝色“重新分析”，其他提示替换状态文字时它也保留。
 - 镜像内容摘要（3.6 GB 约 20 秒）在选用镜像时完成，见[资源库](#资源库)。新会话的第一个插件仍要定位内核和加载符号，之后同一会话的插件只做插件本身（多为毫秒级）。部分结果同样保存在本地（部分结果缓存），下次打开直接读取。在设置中打开“镜像摘要：文件未变时复用上次摘要”（见 9.1）后，新会话选用镜像时也不必完整读取。
-- `/` 实时筛选（Esc 撤销），`s` 选择排序列（再选同列反转），数字与十六进制按数值排序。
+- `/` 实时筛选（Esc 撤销），支持空格多词组合、`!keyword` 反选、`列名:值` 按列子串筛选、`列名:=值`（及 `列名:=""`）按列精确筛选与双引号值；`s` 选择排序列（再选同列反转），数字与十六进制按数值排序。
+- 非树视图按 `←`／`→` 或点击表头／单元格切换选中列；按 `F` 打开当前列的**频次聚合表**（降序频次、占比与条形分布），支持 `←`／`→` 切列、`Enter` 一键下钻、`!` 排除该值、`c` 复制与 `t` 展开标签页。
+- `x` 打开只读**内存检查器**：支持 `1` Hex、`2` 结构体（含底部 Hex 字节联动高亮，Hex 页 `n`／`p` 切字段）、`3` Capstone 反汇编与 `4` Telescope 智能指针链（有界递归、环检测、缺页边界、模块／符号／VMA／VAD 标注与字符串／反汇编预览）；`Enter` 跟随指针，`←`／`Backspace` 后退、`→` 前进并展示导航面包屑。
 - `[`／`]` 或 PgUp／PgDn 翻页；`n` 设置每页行数（1–10000，`auto`／`0` 自动填满）。终端变小时实际行数不超过可见高度，翻页不会跳过看不到的行。
 - 短列按内容收紧，长字段限宽；Alt+←/→ 横向滚动，`d` 查看完整字段。
 - `pstree` 显示可展开的进程树，←／→ 折叠／展开。
@@ -240,9 +242,9 @@ flowchart TD
 | Enter | 插件区运行当前插件，结果区展开树或打开详情 |
 | `p`／`R`／Ctrl+R／`r` | 搜索插件／运行／运行草稿／强制重跑 |
 | `P`（Windows 表单内 Ctrl+T） | 参数（高级配置） |
-| `/`／`s`／`n`／`[` `]` | 筛选／排序／每页行数／翻页 |
-| `d` | 字段详情；↑↓、PgUp／PgDn、Home／End 滚动，`d`／Esc 关闭 |
-| ←／→ | 折叠／展开进程树 |
+| `/`／`F`／`s`／`n`／`[` `]` | 复合筛选（多词／`!反选`／`列:值`）／当前列频次聚合／排序／每页行数／翻页 |
+| `d`／`x` | 字段详情／只读内存检查器（`1..4` 切 Hex／结构体／反汇编／Telescope，`←/→` 历史面包屑） |
+| ←／→ | 进程树折叠／展开；非树结果表切换选中列 |
 | Alt+←／Alt+→ | 横向滚动 |
 | `e`／`D` | 导出／Dump |
 
@@ -371,7 +373,25 @@ zero symbols-generate --image sample.raw --elf vmlinux --config kernel.config --
 - `--offline` 不发起网络请求，可复用本地成品，或使用已缓存的官方索引、软件包和工具生成。清理符号／构建缓存只清理 `.zero/rust` 内的副本，不删除本地符号库成品。
 - 生成必须使用对应构建的完整调试内核，普通内核、headers、System.map 或同版本源码不能替代 DWARF 类型信息。生成后仍需通过完整 banner 校验；能生成符号不代表所有新内核插件都兼容。
 
-### 6.4 缓存
+### 6.4 内存检查器（`inspect`）
+
+只读检查内核虚拟地址、进程虚拟地址（`--space pid --pid <PID>`）或物理地址（`--space physical`），支持 Hex/ASCII、ISF/PDB 结构体、Capstone 反汇编与 pwndbg 风格 Telescope 指针链展开：
+
+```sh
+# 物理内存 Telescope 指针链展开（默认最大深度 6，自动环检测与缺页保护）
+zero --offline inspect --image images/memory.raw --space physical \
+  --address 0x1000 --length 128 --view telescope
+# 内核符号结构体 + 指针链 JSON 输出
+zero --offline inspect --image images/linux.raw --symbols symbols/linux.zip \
+  --symbol init_task --struct task_struct --telescope --telescope-depth 6 --json
+# 指定进程虚拟地址空间（自动标注 Linux VMA / Windows VAD rwx 权限与映射路径）
+zero --offline inspect --image images/memory.raw --symbols symbols/ \
+  --space pid --pid 1234 --address 0x7f0000001000 --view telescope
+```
+
+`--view` 可选 `all`、`hex`、`struct`、`disasm`、`telescope`；`--telescope` 可在 `--view all` 下同时启用指针链，`--telescope-depth` 限制递归深度（1–16，默认 6）。
+
+### 6.5 缓存
 
 ```sh
 zero cache list

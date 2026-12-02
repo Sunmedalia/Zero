@@ -761,6 +761,55 @@ impl Windows<'_> {
     fn modules_partial(&self, job: &Job, r: &mut Results) -> Result<Vec<KernelModule>> {
         self.module_entries(job, r, true)
     }
+    /// Collect loaded Windows kernel module ranges and append partial/truncation diagnostics
+    /// for inspector region annotation.
+    pub(crate) fn inspect_kernel_modules(
+        &self,
+        job: &Job,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Vec<(u64, u64, String, String)>> {
+        const LIMIT: usize = 4096;
+        let mut dummy = self.result(Plugin::WinModules);
+        let modules = match self.module_entries(job, &mut dummy, true) {
+            Ok(modules) => modules,
+            Err(err) => {
+                job.check()?;
+                diagnostics.push(format!("Windows 内核模块标注失败: {err:#}"));
+                return Ok(Vec::new());
+            }
+        };
+        if !dummy.diagnostics.is_empty() {
+            diagnostics.push(format!(
+                "Windows 内核模块标注部分缺失 ({} 条): {}",
+                dummy.diagnostics.len(),
+                dummy
+                    .diagnostics
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        if modules.len() > LIMIT {
+            diagnostics.push(format!(
+                "Windows 内核模块标注达到上限 {LIMIT} 条（共 {} 条，其余模块未载入）",
+                modules.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(modules.len().min(LIMIT));
+        for m in modules.into_iter().take(LIMIT) {
+            job.check()?;
+            if m.base == 0 || m.size == 0 {
+                continue;
+            }
+            let end = m.base.saturating_add(m.size);
+            if end > m.base {
+                out.push((m.base, end, m.name, m.path));
+            }
+        }
+        Ok(out)
+    }
     /// Ownership lookups need BaseDllName and ranges; do not read optional
     /// FullDllName pages unless the caller actually displays the path.
     fn module_entries(&self, job: &Job, r: &mut Results, paths: bool) -> Result<Vec<KernelModule>> {
