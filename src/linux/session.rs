@@ -322,7 +322,21 @@ impl Session {
             self.symbols.at(0)?.clone()
         };
         let identity = if let Some(spec) = &yara_spec {
-            format!("{}:{}", request.plugin.name(), spec.cache_identity())
+            if request.plugin == Plugin::Vmayarascan {
+                let pids: std::collections::BTreeSet<u32> =
+                    options.pids.iter().copied().chain(options.pid).collect();
+                if pids.is_empty() {
+                    format!("{}:{}", request.plugin.name(), spec.cache_identity())
+                } else {
+                    format!(
+                        "{}:{}:pids={pids:?}",
+                        request.plugin.name(),
+                        spec.cache_identity()
+                    )
+                }
+            } else {
+                format!("{}:{}", request.plugin.name(), spec.cache_identity())
+            }
         } else {
             match pattern {
                 Some(pattern) => format!("{}:{}", request.plugin.name(), pattern.source()),
@@ -503,6 +517,7 @@ impl Session {
         } else if request.plugin == Plugin::Vmayarascan {
             engine.vma_yara_scan(
                 yara_spec.context("linux.vmayarascan 缺少预编译的规则或字节模式")?,
+                options,
                 job,
             )?
         } else if request.plugin == Plugin::Kallsyms {

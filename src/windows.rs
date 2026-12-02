@@ -673,9 +673,16 @@ impl Windows<'_> {
         }
         let handle_layout = (p == Plugin::WinHandles).then(|| self.object_header_layout());
         let mut vad_yara_scanner = precompiled_yara.map(crate::yara::YaraSpec::scanner);
+        let pid_filter: std::collections::BTreeSet<u64> = options
+            .pids
+            .iter()
+            .copied()
+            .chain(options.pid)
+            .map(u64::from)
+            .collect();
         for process in processes
             .into_iter()
-            .filter(|p| options.pid.is_none_or(|pid| p.pid == u64::from(pid)))
+            .filter(|p| pid_filter.is_empty() || pid_filter.contains(&p.pid))
         {
             job.check()?;
             let mut output_limit = false;

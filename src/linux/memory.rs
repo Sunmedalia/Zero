@@ -330,19 +330,30 @@ impl Linux<'_> {
     ) -> Result<Results> {
         self.vma_yara_scan(
             &crate::yara::YaraSpec::Pattern(Box::new(pattern.clone())),
+            &crate::analysis::Options::default(),
             job,
         )
     }
 
-    /// vmayarascan: every readable VMA of each task, scanned with YARA-X rules or literal byte patterns.
-    pub(crate) fn vma_yara_scan(&self, spec: &crate::yara::YaraSpec, job: &Job) -> Result<Results> {
+    /// vmayarascan: every readable VMA of each matching task, scanned with YARA-X rules or literal byte patterns.
+    pub(crate) fn vma_yara_scan(
+        &self,
+        spec: &crate::yara::YaraSpec,
+        options: &crate::analysis::Options,
+        job: &Job,
+    ) -> Result<Results> {
         let (mut r, tasks) = self.tasks(Plugin::Vmayarascan, job)?;
         use crate::pattern::HIT_LIMIT;
         use crate::yara::StopReason;
 
+        let pids: std::collections::BTreeSet<u32> =
+            options.pids.iter().copied().chain(options.pid).collect();
         let mut scanner = spec.scanner();
         for task in tasks {
             job.check()?;
+            if !pids.is_empty() && !task.pid.parse::<u32>().is_ok_and(|pid| pids.contains(&pid)) {
+                continue;
+            }
             let read = (|| -> Result<bool> {
                 let mm = self.number(task.address, "task_struct", "mm")?;
                 if mm == 0 {
@@ -369,7 +380,7 @@ impl Linux<'_> {
                         );
                         continue;
                     }
-                    let scan = crate::yara::scan_region_with_scanner(
+                    let scan = crate::yara::scan_region_sparse_with_scanner(
                         &mut scanner,
                         start,
                         end,
@@ -377,6 +388,7 @@ impl Linux<'_> {
                         HIT_LIMIT.saturating_sub(r.rows.len()),
                         job,
                         |at, out| vm.read(at, out),
+                        |at, limit| vm.absent_end(at, limit),
                     )?;
                     unreadable += scan.unreadable;
                     if !scan.hits.is_empty() {
@@ -927,7 +939,7 @@ mod tests {
         )
         .unwrap();
         let result = engine(&image, &isf)
-            .vma_yara_scan(&spec, &Job::default())
+            .vma_yara_scan(&spec, &crate::analysis::Options::default(), &Job::default())
             .unwrap();
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.rows[0][2], "c2_beacon");
@@ -936,6 +948,43 @@ mod tests {
         assert_eq!(result.rows[1][2], "c2_beacon");
         assert_eq!(result.rows[1][3], "$magic");
         assert_eq!(result.rows[1][4], hex(0x200100));
+
+        // Pre-scan PID list filtering skips non-matching tasks cleanly.
+        let skipped = engine(&image, &isf)
+            .vma_yara_scan(
+                &spec,
+                &crate::analysis::Options {
+                    pids: vec![999_999],
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert!(skipped.rows.is_empty());
+        assert!(skipped.complete);
+
+        let matched_pid = result.rows[0][0].parse::<u32>().unwrap();
+        let matched = engine(&image, &isf)
+            .vma_yara_scan(
+                &spec,
+                &crate::analysis::Options {
+                    pids: vec![999_999, matched_pid],
+                    ..Default::default()
+                },
+                &Job::default(),
+            )
+            .unwrap();
+        assert_eq!(matched.rows.len(), 2);
+
+        // Conservative zero-entry sparse page-table skip jumps across unmapped 2 MiB PMD gaps
+        // without missing mapped pages.
+        let linux = engine(&image, &isf);
+        let (_, tasks) = linux.tasks(Plugin::Vmayarascan, &Job::default()).unwrap();
+        let vm = linux.process_vm(tasks[0].address).unwrap().unwrap();
+        assert_eq!(vm.absent_end(0x0, 0x40_0000), Some(0x20_0000));
+        assert_eq!(vm.absent_end(0x20_0000, 0x40_0000), None);
+        assert_eq!(vm.absent_end(0x20_1000, 0x40_0000), None);
+        assert_eq!(vm.absent_end(0x20_2000, 0x40_0000), Some(0x20_3000));
     }
 
     #[test]

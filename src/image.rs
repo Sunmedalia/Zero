@@ -1640,6 +1640,62 @@ impl<'a> VirtualMemory<'a> {
         }
         bail!("x86 页表缺少叶节点")
     }
+    /// Conservative skip hint for an explicit zero page-table entry in this
+    /// read-only image. Non-zero non-present entries and unreadable tables
+    /// produce no hint and continue through normal page-by-page reads.
+    pub(crate) fn absent_end(&self, va: u64, limit: u64) -> Option<u64> {
+        if let Some(kind) = self.linux32 {
+            if va > u64::from(u32::MAX) {
+                return None;
+            }
+            return self.with_mapper(kind, |mapper| mapper.absent_end(va, limit));
+        }
+        let bits = self
+            .image
+            .arm64_va_bits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if bits != 0 {
+            if !matches!(bits, 39 | 48) {
+                return None;
+            }
+            let mask = (1u64 << bits) - 1;
+            if va & !mask != 0 && va & !mask != !mask {
+                return None;
+            }
+            let mut table = self.root & 0x0000_ffff_ffff_f000;
+            let levels: &[u32] = if bits == 48 {
+                &[39, 30, 21, 12]
+            } else {
+                &[30, 21, 12]
+            };
+            for &shift in levels {
+                let entry = self.image.u64(table + ((va >> shift) & 511) * 8).ok()?;
+                if entry == 0 {
+                    return Some((va | ((1u64 << shift) - 1)).checked_add(1)?.min(limit));
+                }
+                if entry & 1 == 0 || entry & 2 == 0 || shift == 12 {
+                    return None;
+                }
+                table = entry & 0x0000_ffff_ffff_f000;
+            }
+            return None;
+        }
+        if va >> 47 != 0 && va >> 47 != 0x1ffff {
+            return None;
+        }
+        let mut table = self.root & 0x000f_ffff_ffff_f000;
+        for shift in [39, 30, 21, 12] {
+            let entry = self.image.u64(table + ((va >> shift) & 511) * 8).ok()?;
+            if entry == 0 {
+                return Some((va | ((1u64 << shift) - 1)).checked_add(1)?.min(limit));
+            }
+            if entry & 1 == 0 || entry & 128 != 0 || shift == 12 {
+                return None;
+            }
+            table = entry & 0x000f_ffff_ffff_f000;
+        }
+        None
+    }
     pub fn read(&self, mut va: u64, mut out: &mut [u8]) -> Result<()> {
         if let Some(kind) = self.linux32 {
             let end = va.checked_add(out.len() as u64).context("虚拟地址溢出")?;
