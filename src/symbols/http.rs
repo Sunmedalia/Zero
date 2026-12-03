@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     fs::File,
     io::{Read, Seek, Write},
+    net::IpAddr,
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::Duration,
@@ -20,7 +21,8 @@ pub(crate) struct Request<'a> {
     pub range: Option<&'a str>,
     pub limit: u64,
     pub timeout: Duration,
-    /// Only local plain-HTTP test servers clear this.
+    /// Cleared only for official plain-HTTP Ubuntu ddebs URLs (`packages::allow_plain_http`)
+    /// and local loopback test servers.
     pub https_only: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -55,6 +57,47 @@ fn is_tls_failure(error: &anyhow::Error) -> bool {
         )
     })
 }
+fn is_loopback_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+        } else if !tail.is_empty() {
+            return false;
+        }
+        ipv6
+    } else if let Some((h, port)) = host_port.split_once(':') {
+        if port.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        host_port
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
 fn attempt(request: &Request<'_>, roots: RootCerts, file: &File, job: &Job) -> Result<Response> {
     job.check()?;
     let mut builder = ureq::Agent::config_builder()
@@ -67,9 +110,10 @@ fn attempt(request: &Request<'_>, roots: RootCerts, file: &File, job: &Job) -> R
         .timeout_global(Some(request.timeout))
         .user_agent(concat!("zero/", env!("CARGO_PKG_VERSION")))
         .tls_config(TlsConfig::builder().root_certs(roots).build());
-    if !request.https_only {
-        // Plain-HTTP requests are strictly for local loopback test servers and
-        // must not be diverted through ambient HTTP(S)_PROXY settings.
+    if is_loopback_url(request.url) {
+        // Local loopback endpoints (e.g. unit-test HTTP/HTTPS mock servers) must
+        // not be diverted through ambient HTTP(S)_PROXY settings, while remote
+        // plain-HTTP pools like http://ddebs.ubuntu.com keep proxy support.
         builder = builder.proxy(None);
     }
     let agent = builder.build().new_agent();
@@ -415,5 +459,42 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn loopback_proxy_bypass_excludes_remote_plain_http_pools() {
+        for loopback in [
+            "http://127.0.0.1:8080/",
+            "https://127.0.0.1:8443/path",
+            "http://127.0.0.2/",
+            "http://[::1]:8080/",
+            "https://[::1]/",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://localhost:8080/",
+            "https://LOCALHOST/",
+            "http://sub.localhost/test",
+        ] {
+            assert!(
+                is_loopback_url(loopback),
+                "should treat as loopback: {loopback}"
+            );
+        }
+        for remote in [
+            "http://ddebs.ubuntu.com/pool/main/l/",
+            "http://ddebs.ubuntu.com/pool/main/l/linux/foo.ddeb",
+            "https://debuginfod.ubuntu.com/buildid/abc/debuginfo",
+            "https://archive.ubuntu.com/ubuntu/pool/main/l/",
+            "http://localhost.evil.test/",
+            "http://127.0.0.1.evil.test/",
+            "http://127.0.0.1@ddebs.ubuntu.com/",
+            "http://[::1]evil/",
+            "http://127.0.0.1:99999/",
+            "ftp://127.0.0.1/",
+        ] {
+            assert!(
+                !is_loopback_url(remote),
+                "must keep proxy for remote/invalid URL: {remote}"
+            );
+        }
     }
 }

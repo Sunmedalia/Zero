@@ -240,21 +240,17 @@ fn has_any_cached_debuginfo(cache: &Path) -> bool {
         .any(|entry| entry.path().join("debuginfo").is_file())
 }
 
-/// Validate debuginfod parameters before expensive image hashing or Build ID scanning.
-///
-/// Rejects malformed or non-HTTPS URLs immediately, normalizes an explicit Build ID
-/// when provided, and in online mode fails fast when no server is configured unless
-/// a matching local debuginfod cache artifact already exists.
-pub fn validate_request(
+fn validate_request_with_env(
     explicit_build_id: Option<&str>,
     debuginfod_urls: &[String],
+    env_urls: Option<&str>,
     cache: &Path,
     network: bool,
 ) -> Result<(Option<String>, Vec<String>)> {
     let normalized_id = explicit_build_id
         .map(build_id::normalize_build_id)
         .transpose()?;
-    let servers = configured_servers(debuginfod_urls)?;
+    let servers = parse_server_urls(debuginfod_urls, env_urls)?;
     if network && servers.is_empty() {
         let has_cached = match &normalized_id {
             Some(id) => cache
@@ -271,6 +267,27 @@ pub fn validate_request(
         );
     }
     Ok((normalized_id, servers))
+}
+
+/// Validate debuginfod parameters before expensive image hashing or Build ID scanning.
+///
+/// Rejects malformed or non-HTTPS URLs immediately, normalizes an explicit Build ID
+/// when provided, and in online mode fails fast when no server is configured unless
+/// a matching local debuginfod cache artifact already exists.
+pub fn validate_request(
+    explicit_build_id: Option<&str>,
+    debuginfod_urls: &[String],
+    cache: &Path,
+    network: bool,
+) -> Result<(Option<String>, Vec<String>)> {
+    let env_value = std::env::var("DEBUGINFOD_URLS").ok();
+    validate_request_with_env(
+        explicit_build_id,
+        debuginfod_urls,
+        env_value.as_deref(),
+        cache,
+        network,
+    )
 }
 
 pub fn debuginfo_endpoint(server_base: &str, build_id: &str) -> Result<String> {
@@ -692,24 +709,35 @@ mod tests {
         assert_eq!(servers, vec!["https://debuginfod.debian.net"]);
 
         // Online mode with no servers fails early when cache is empty, unless a cached ELF exists.
-        if std::env::var_os("DEBUGINFOD_URLS").is_none() {
-            let err =
-                validate_request(Some("aabbccdd01020304"), &[], dir.path(), true).unwrap_err();
-            assert!(
-                err.to_string().contains("未配置 debuginfod 服务器"),
-                "{err:#}"
-            );
+        let err = validate_request_with_env(Some("aabbccdd01020304"), &[], None, dir.path(), true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("未配置 debuginfod 服务器"),
+            "{err:#}"
+        );
 
-            let cached = dir.path().join("symbols/build/debuginfod/aabbccdd01020304");
-            fs::create_dir_all(&cached).unwrap();
-            fs::write(cached.join("debuginfo"), b"placeholder").unwrap();
-            let (id, servers) =
-                validate_request(Some("aabbccdd01020304"), &[], dir.path(), true).unwrap();
-            assert_eq!(id.as_deref(), Some("aabbccdd01020304"));
-            assert!(servers.is_empty());
-            let (id_none, servers_none) = validate_request(None, &[], dir.path(), true).unwrap();
-            assert_eq!(id_none, None);
-            assert!(servers_none.is_empty());
-        }
+        let (id_env, servers_env) = validate_request_with_env(
+            Some("aabbccdd01020304"),
+            &[],
+            Some("https://debuginfod.ubuntu.com/"),
+            dir.path(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(id_env.as_deref(), Some("aabbccdd01020304"));
+        assert_eq!(servers_env, vec!["https://debuginfod.ubuntu.com"]);
+
+        let cached = dir.path().join("symbols/build/debuginfod/aabbccdd01020304");
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("debuginfo"), b"placeholder").unwrap();
+        let (id, servers) =
+            validate_request_with_env(Some("aabbccdd01020304"), &[], None, dir.path(), true)
+                .unwrap();
+        assert_eq!(id.as_deref(), Some("aabbccdd01020304"));
+        assert!(servers.is_empty());
+        let (id_none, servers_none) =
+            validate_request_with_env(None, &[], None, dir.path(), true).unwrap();
+        assert_eq!(id_none, None);
+        assert!(servers_none.is_empty());
     }
 }
