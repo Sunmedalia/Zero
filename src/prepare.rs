@@ -266,8 +266,10 @@ pub fn prepare_debuginfod(
     job: &Job,
 ) -> Result<PathBuf> {
     job.check()?;
-    let (target_build_id, image_report) = match explicit_build_id {
-        Some(raw) => (build_id::normalize_build_id(raw)?, None),
+    let (normalized_build_id, servers) =
+        debuginfod::validate_request(explicit_build_id, debuginfod_urls, cache, network)?;
+    let (target_build_id, image_report) = match normalized_build_id {
+        Some(id) => (id, None),
         None => {
             job.report("提取并交叉校验镜像中的内核 GNU Build ID");
             let report = build_id::extract_from_image(image, job)?;
@@ -275,7 +277,6 @@ pub fn prepare_debuginfod(
             (id, Some(report))
         }
     };
-    let servers = debuginfod::configured_servers(debuginfod_urls)?;
     let artifact = debuginfod::fetch_debuginfo(&target_build_id, &servers, cache, network, job)?;
     let resolved_tool = match converter {
         IsfConverter::Dwarf2json => Some(match tool {
@@ -1146,6 +1147,51 @@ mod tests {
         store::atomic_write(&cached.with_extension("source.json"), b"{}")?;
         assert!(save_generated_symbol(&cached, &library, &job).is_err());
         assert_eq!(fs::read(&saved)?, b"existing different content");
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_debuginfod_validates_urls_before_scanning_image() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let raw = dir.path().join("no-build-id.raw");
+        fs::write(&raw, vec![0u8; 4096])?;
+        let cache = dir.path().join("cache");
+        let job = Job::default();
+        let image = Image::open(&raw, &cache, &job)?;
+
+        let err = prepare_debuginfod(
+            None,
+            &["http://debuginfod.debian.net".into()],
+            None,
+            None,
+            IsfConverter::NativeDwarf,
+            &image,
+            &cache,
+            false,
+            &job,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("HTTPS"),
+            "invalid URL must fail before Build ID image scan: {err:#}"
+        );
+
+        let err_loopback = prepare_debuginfod(
+            None,
+            &["https://127.0.0.1".into()],
+            None,
+            None,
+            IsfConverter::NativeDwarf,
+            &image,
+            &cache,
+            false,
+            &job,
+        )
+        .unwrap_err();
+        assert!(
+            err_loopback.to_string().contains("回环"),
+            "loopback URL must fail before Build ID image scan: {err_loopback:#}"
+        );
         Ok(())
     }
 }

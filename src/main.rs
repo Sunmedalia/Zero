@@ -853,6 +853,14 @@ fn main() -> Result<()> {
             !(selected_converter == zero_tui::prepare::IsfConverter::NativeDwarf && tool.is_some()),
             "--converter native-dwarf 不使用外部 --tool"
         );
+        if *debuginfod {
+            zero_tui::prepare::debuginfod::validate_request(
+                build_id.as_deref(),
+                debuginfod_urls,
+                &cache,
+                settings.remote_symbols,
+            )?;
+        }
         let job = Job::new(|s| eprintln!("{s}"));
         let mut session = linux::Session::default();
         let image = session.prepare_image(image, &cache, &job)?;

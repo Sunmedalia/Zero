@@ -11,7 +11,7 @@
 
 - **GNU Build-ID 与官方 HTTPS `debuginfod`**：从内核镜像与 ELF core `PT_NOTE` 自动提取 GNU Build-ID；`symbols-generate --debuginfod` 支持经官方 HTTPS 白名单或宿主 `DEBUGINFOD_URLS` 拉取并校验调试符号（#37）。
 - **实验性纯 Rust DWARF 转换后端**：`symbols-generate --converter native-dwarf` 提供不依赖 Go / `dwarf2json` 的纯 Rust DWARF→ISF 后端（默认保持 `dwarf2json`）（#37）。
-- **5 级页表（LA57）、Split BTF 与 ARM64 镜像符号**：支持 x86_64 LA57 5 级页表发现与翻译，扩展 `--from-image` 支持 Split BTF 与 ARM64 内核镜像（#37）。
+- **5 级页表（LA57）与 Split BTF 解析基础**：支持 x86_64 LA57 5 级页表发现与翻译，并在 `src/prepare/btf.rs` 新增内核模块 Split BTF 与多维数组解析/转换基础；`--from-image` 当前面向 x86_64 镜像（ARM64 或无 BTF 镜像自动校验复用精确本地 ISF）（#37）。
 - **ORC 栈展开（`linux.callstack` / `linux.pscallstack`）**：新增 Linux 内核 ORC（v1 / v2 / 5.15+）栈展开表解析，结合帧指针提升内核/任务调用栈准确性（#37）。
 
 ## Windows 跨架构栈展开、恶意内存降噪与 PE 重建

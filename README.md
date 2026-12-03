@@ -36,7 +36,7 @@ Zero 从本地内存镜像恢复进程、调用栈、模块、容器上下文、
 - **压缩镜像**：自动识别 `.gz`、`.zst`、`.xz`（流式解压缓存上限 256 GiB，支持中途取消与自动修复）。
 
 ### 2. 精确符号匹配与离线生成
-- **Linux 多源符号**：本地 ISF（`.json` / `.json.xz` / `.zip`）、[volatility3-symbols](https://github.com/Abyss-W4tcher/volatility3-symbols) 远程索引、**GNU Build-ID + 官方 HTTPS `debuginfod`**、Ubuntu / Debian / Kali 官方调试包自动查找，以及**无网络从镜像内置 BTF（含 Split BTF 与 ARM64）+ kallsyms + VMCOREINFO 生成**（`--from-image`）。
+- **Linux 多源符号**：本地 ISF（`.json` / `.json.xz` / `.zip`）、[volatility3-symbols](https://github.com/Abyss-W4tcher/volatility3-symbols) 远程索引、**GNU Build-ID + 官方 HTTPS `debuginfod`**、Ubuntu / Debian / Kali 官方调试包自动查找，以及**无网络从 x86_64 镜像内置 BTF + kallsyms + VMCOREINFO 生成**（`--from-image`，并内置库级 Split BTF 解析基础；ARM64 或无 BTF 镜像自动校验复用精确本地 ISF）。
 - **纯 Rust DWARF 后端**：`symbols-generate` 默认使用 `dwarf2json`，另提供实验性纯 Rust 转换后端 `--converter native-dwarf`（无需 Go）。
 - **Windows 精确符号**：按内核／模块 RSDS PDB GUID 与 Age 自动从 Microsoft 符号服务器或 Volatility 官方符号包按需获取并本地转换。
 
@@ -202,7 +202,7 @@ zero mcp
 | 维度 | 当前覆盖与已验证边界 |
 | --- | --- |
 | **镜像与容器** | RAW、LiME（含 AVML / AVML Snappy v2）、Linux `kdump`（zlib/LZO/Zstd/Snappy）、AFF4（ZIP/Turtle/Bevy/Map）、QEMU ELF core、VMware `.vmem`+快照、Windows crash/bitmap/triage/minidump、已识别布局休眠文件、`.gz`/`.zst`/`.xz` |
-| **符号格式与来源** | ISF JSON / JSON.XZ / ZIP；本地库、[volatility3-symbols](https://github.com/Abyss-W4tcher/volatility3-symbols)、Microsoft PDB、Volatility 官方 Windows 符号包、官方 HTTPS `debuginfod`、Ubuntu/Debian/Kali 官方调试包、镜像内置 BTF（含 Split BTF）+ kallsyms、`dwarf2json` 与实验性 `native-dwarf` |
+| **符号格式与来源** | ISF JSON / JSON.XZ / ZIP；本地库、[volatility3-symbols](https://github.com/Abyss-W4tcher/volatility3-symbols)、Microsoft PDB、Volatility 官方 Windows 符号包、官方 HTTPS `debuginfod`、Ubuntu/Debian/Kali 官方调试包、x86_64 镜像内置 BTF + kallsyms（含库级 Split BTF 解析基础）、`dwarf2json` 与实验性 `native-dwarf` |
 | **Linux 架构** | x86_64 4 级 / 5 级（LA57）页表（含 KASLR）、ARM64 4 KiB 页（39 / 48-bit VA）；实机验收覆盖 Debian 3.2、Debian 13 6.12 与 Kali 6.8.11 ARM64；Linux32/PAE 仅含内部参考测试，公开入口保持关闭 |
 | **Windows 覆盖** | Server 2003 至 Windows 11 / Server 2025（x86 / x64 / ARM64，逐构建逐插件实机与合成证据见[兼容矩阵](docs/compatibility.md)）。`windows.callstack`、`windows.findevil` 与 `windows.lsass`（NT6+ x86/x64 声明式布局）当前已通过完整合成回归测试，真实样本结果请结合 `complete` 与诊断字段复核 |
 | **取证口径** | 恶意检测（`findevil`/`malfind`/`etwpatch` 等）与容器异常（`linux.containers`）均输出**待人工复核的结构线索**，不直接作自动化恶意定论；休眠文件与压缩 store 部分路径、LA57 与原生 DWARF 转换后端仍以合成验证为主 |
@@ -210,7 +210,7 @@ zero mcp
 <details>
 <summary>关于从镜像内置 BTF + kallsyms 生成符号（<code>--from-image</code>）</summary>
 
-启用 `CONFIG_DEBUG_INFO_BTF` 与 `CONFIG_KALLSYMS_ALL` 的 Linux 镜像（支持 x86_64 与 ARM64 及 Split BTF）可直接通过 `zero --offline symbols-generate --image <IMG> --from-image`（TUI `F8`）生成本地 ISF：结构与枚举取自内置 BTF，符号地址取自内存核心 kallsyms，KASLR 偏移取自一致的 VMCOREINFO，且须通过完整页表校验才会保存。由于 BTF 仅记录 per-cpu 全局变量类型，依赖其他全局变量类型的插件（如 `check_syscall`、`check_afinfo`、`boottime`、模块 taint 列）会明确报告不支持或部分结果而不猜测；元数据 `metadata.zero.source = "image"` 标明来源。在 Debian 13 `6.12.74+deb13+1-cloud-amd64` 实机镜像上与官方调试 ELF 的 `dwarf2json` 对比：149,228 个符号地址全部一致，8,701 个具名结构中 8,691 个完全一致，56 个 Linux 插件中 50 个输出逐行一致。
+启用 `CONFIG_DEBUG_INFO_BTF` 与 `CONFIG_KALLSYMS_ALL` 的 Linux x86_64 镜像可直接通过 `zero --offline symbols-generate --image <IMG> --from-image`（TUI `F8`）生成本地 ISF：结构与枚举取自内置 BTF，符号地址取自内存核心 kallsyms，KASLR 偏移取自一致的 VMCOREINFO，且须通过完整页表校验才会保存。ARM64 或缺少前置条件的镜像不会猜测类型，而是明确提示并仅校验复用精确本地 ISF；内核模块 Split BTF 解析与转换基础位于 `src/prepare/btf.rs`，尚未接入 `--from-image` 模块类型合并。由于 BTF 仅记录 per-cpu 全局变量类型，依赖其他全局变量类型的插件（如 `check_syscall`、`check_afinfo`、`boottime`、模块 taint 列）会明确报告不支持或部分结果而不猜测；元数据 `metadata.zero.source = "image"` 标明来源。在 Debian 13 `6.12.74+deb13+1-cloud-amd64` 实机镜像上与官方调试 ELF 的 `dwarf2json` 对比：149,228 个符号地址全部一致，8,701 个具名结构中 8,691 个完全一致，56 个 Linux 插件中 50 个输出逐行一致。
 
 </details>
 

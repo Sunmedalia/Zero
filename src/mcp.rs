@@ -436,6 +436,14 @@ fn call(
                 !refresh || settings.remote_symbols,
                 "离线模式不能强制刷新官方索引"
             );
+            if debuginfod {
+                zero_tui::prepare::debuginfod::validate_request(
+                    a.build_id.as_deref(),
+                    a.debuginfod_urls.as_deref().unwrap_or(&[]),
+                    &cache_dir,
+                    settings.remote_symbols,
+                )?;
+            }
             let image = session.prepare_image(&path(root, &a.image), &cache_dir, job)?;
             let library = zero_tui::prepare::symbol_library(root, &settings.symbols);
             let tool = if from_image || converter == zero_tui::prepare::IsfConverter::NativeDwarf {

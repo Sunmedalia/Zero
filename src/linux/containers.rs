@@ -577,10 +577,19 @@ impl Linux<'_> {
 
     fn cgroup_path(&self, cgrp: u64, job: &Job) -> Result<String> {
         ensure!(cgrp != 0, "cgroup 指针为空");
-        if self.isf.field("cgroup", "kn").is_ok()
-            && self.isf.field("kernfs_node", "name").is_ok()
-            && self.isf.field("kernfs_node", "parent").is_ok()
-        {
+        if self.isf.field("cgroup", "kn").is_ok() {
+            // Linux 6.13+ renamed `kernfs_node.parent` to RCU-annotated `__parent`.
+            let parent_field = if self.isf.field("kernfs_node", "parent").is_ok() {
+                "parent"
+            } else if self.isf.field("kernfs_node", "__parent").is_ok() {
+                "__parent"
+            } else {
+                bail!("ISF 缺少 kernfs_node.parent / kernfs_node.__parent 字段");
+            };
+            ensure!(
+                self.isf.field("kernfs_node", "name").is_ok(),
+                "ISF 缺少 kernfs_node.name 字段"
+            );
             let mut kn = self.number(cgrp, "cgroup", "kn")?;
             ensure!(kn != 0, "cgroup.kn 为空");
             let mut parts = Vec::new();
@@ -588,7 +597,7 @@ impl Linux<'_> {
             for _ in 0..DEPTH_LIMIT {
                 job.check()?;
                 ensure!(seen.insert(kn), "kernfs_node 父链循环 @ {}", hex(kn));
-                let parent = self.number(kn, "kernfs_node", "parent")?;
+                let parent = self.number(kn, "kernfs_node", parent_field)?;
                 let name_ptr = self.number(kn, "kernfs_node", "name")?;
                 if name_ptr != 0 {
                     let name = self.kernel_text(name_ptr, 256)?;
@@ -2253,6 +2262,55 @@ mod tests {
             res2.diagnostics.iter().any(|d| d.contains("ovl_fs.config")),
             "{:?}",
             res2.diagnostics
+        );
+    }
+
+    #[test]
+    fn resolves_cgroup_paths_with_linux_6_13_kernfs_node_double_underscore_parent() {
+        let (b, orig_isf) = container_fixture();
+        let img = image(&b);
+        let expected = engine(&img, &orig_isf)
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(expected.complete, "{:?}", expected.diagnostics);
+
+        // Linux 6.13+ / 7.0 renamed `kernfs_node.parent` to `__parent`.
+        let mut isf = orig_isf;
+        isf.data["user_types"]["kernfs_node"] = json!({
+            "size": 16,
+            "fields": {
+                "__parent": {"offset": 0, "type": {"kind": "pointer"}},
+                "name": {"offset": 8, "type": {"kind": "pointer"}}
+            }
+        });
+        let linux = engine(&img, &isf);
+        let res = linux
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(res.complete, "{:?}", res.diagnostics);
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        assert_eq!(res.rows, expected.rows);
+        assert_eq!(res.kernel_identity, expected.kernel_identity);
+
+        // Missing both `parent` and `__parent` reports an explicit kernfs_node diagnostic.
+        isf.data["user_types"]["kernfs_node"] = json!({
+            "size": 16,
+            "fields": {
+                "name": {"offset": 8, "type": {"kind": "pointer"}}
+            }
+        });
+        let linux_missing = engine(&img, &isf);
+        let missing = linux_missing
+            .linux_containers(&Options::default(), &Job::default())
+            .unwrap();
+        assert!(!missing.complete);
+        assert!(
+            missing
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("kernfs_node.parent / kernfs_node.__parent")),
+            "{:?}",
+            missing.diagnostics
         );
     }
 }

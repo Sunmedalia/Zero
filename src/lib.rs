@@ -39,8 +39,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-// Add linux.containers cloud-native container forensics and windows.lsass offline credential analysis with --reveal-secrets.
-pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-140");
+// Support Linux 6.13+/7.0 kernfs_node.__parent in linux.containers cgroup path resolution.
+pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-native-141");
 #[derive(Clone)]
 pub struct Job {
     pub cancel: Arc<AtomicBool>,
